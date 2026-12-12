@@ -1,0 +1,475 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"tickd/internal/model"
+)
+
+//go:embed migrations/*.sql
+var migrationFS embed.FS
+
+// SQLiteStore persists tasks, runs and schedule state in SQLite.
+type SQLiteStore struct {
+	db *sql.DB
+}
+
+// Open opens, configures and migrates a SQLite database.
+func Open(ctx context.Context, path string) (*SQLiteStore, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("database path is required")
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve database path: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o750); err != nil {
+		return nil, fmt.Errorf("create database directory: %w", err)
+	}
+
+	u := url.URL{Scheme: "file", Path: absPath}
+	q := u.Query()
+	q.Add("_txlock", "immediate")
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "synchronous(NORMAL)")
+	u.RawQuery = q.Encode()
+
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, fmt.Errorf("open database: %w", err)
+	}
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(4)
+	db.SetConnMaxLifetime(time.Hour)
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("ping database: %w", err)
+	}
+
+	s := &SQLiteStore{db: db}
+	if err := s.migrate(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate database: %w", err)
+	}
+	if err := chmodDatabaseFiles(absPath); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func chmodDatabaseFiles(path string) error {
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		err := os.Chmod(path+suffix, 0o600)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("restrict permissions on %s: %w", path+suffix, err)
+		}
+	}
+	return nil
+}
+
+func (s *SQLiteStore) migrate(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version    INTEGER PRIMARY KEY,
+			applied_at INTEGER NOT NULL
+		)`); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+
+	entries, err := fs.ReadDir(migrationFS, "migrations")
+	if err != nil {
+		return fmt.Errorf("read migrations: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		version, err := migrationVersion(entry.Name())
+		if err != nil {
+			return err
+		}
+		var applied int
+		if err := s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version).Scan(&applied); err != nil {
+			return fmt.Errorf("check migration %s: %w", entry.Name(), err)
+		}
+		if applied > 0 {
+			continue
+		}
+		script, err := migrationFS.ReadFile("migrations/" + entry.Name())
+		if err != nil {
+			return fmt.Errorf("read migration %s: %w", entry.Name(), err)
+		}
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration %s: %w", entry.Name(), err)
+		}
+		if _, err := tx.ExecContext(ctx, string(script)); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("apply migration %s: %w", entry.Name(), err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+			version, time.Now().UTC().UnixMilli()); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("record migration %s: %w", entry.Name(), err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %s: %w", entry.Name(), err)
+		}
+	}
+	return nil
+}
+
+func migrationVersion(name string) (int, error) {
+	prefix, _, ok := strings.Cut(name, "_")
+	if !ok {
+		return 0, fmt.Errorf("migration %q must start with a numeric version", name)
+	}
+	version, err := strconv.Atoi(prefix)
+	if err != nil {
+		return 0, fmt.Errorf("invalid migration version %q: %w", name, err)
+	}
+	return version, nil
+}
+
+// Close closes the underlying database.
+func (s *SQLiteStore) Close() error { return s.db.Close() }
+
+// Ping verifies that the database is reachable.
+func (s *SQLiteStore) Ping(ctx context.Context) error {
+	var one int
+	return s.db.QueryRowContext(ctx, `SELECT 1`).Scan(&one)
+}
+
+func (s *SQLiteStore) CreateTask(ctx context.Context, task *model.Task) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO tasks (
+			id, name, description, type, config_json, schedule_kind, cron_expr,
+			interval_seconds, run_at, timezone, enabled, next_run_at,
+			misfire_policy, concurrency_policy, timeout_seconds, max_attempts,
+			retry_backoff_seconds, jitter_seconds, idempotent, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		task.ID, task.Name, task.Description, string(task.Type), string(task.Config),
+		string(task.ScheduleKind), nullString(task.CronExpr), nullInt(task.IntervalSeconds),
+		nullTimeMillis(task.RunAt), task.Timezone, boolToInt(task.Enabled), nullTimeMillis(task.NextRunAt),
+		string(task.MisfirePolicy), string(task.ConcurrencyPolicy), task.TimeoutSeconds, task.MaxAttempts,
+		task.RetryBackoffSeconds, task.JitterSeconds, boolToInt(task.Idempotent),
+		timeToMillis(task.CreatedAt), timeToMillis(task.UpdatedAt),
+	)
+	return mapConstraintError(err)
+}
+
+func (s *SQLiteStore) GetTask(ctx context.Context, id string) (*model.Task, error) {
+	row := s.db.QueryRowContext(ctx, taskSelect+` WHERE id = ? AND deleted_at IS NULL`, id)
+	task, err := scanTask(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return task, err
+}
+
+func (s *SQLiteStore) ListTasks(ctx context.Context, filter TaskFilter) (Page[model.Task], error) {
+	filter.Page, filter.PageSize = normalizePage(filter.Page, filter.PageSize)
+	where := []string{"deleted_at IS NULL"}
+	args := make([]any, 0, 4)
+	if filter.Enabled != nil {
+		where = append(where, "enabled = ?")
+		args = append(args, boolToInt(*filter.Enabled))
+	}
+	if filter.Type != "" {
+		where = append(where, "type = ?")
+		args = append(args, filter.Type)
+	}
+	if filter.Query != "" {
+		where = append(where, "name LIKE ?")
+		args = append(args, "%"+filter.Query+"%")
+	}
+	clause := strings.Join(where, " AND ")
+
+	var total int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE `+clause, args...).Scan(&total); err != nil {
+		return Page[model.Task]{}, fmt.Errorf("count tasks: %w", err)
+	}
+
+	query := taskSelect + ` WHERE ` + clause + ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+	rows, err := s.db.QueryContext(ctx, query, append(args, filter.PageSize, (filter.Page-1)*filter.PageSize)...)
+	if err != nil {
+		return Page[model.Task]{}, fmt.Errorf("list tasks: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]model.Task, 0, filter.PageSize)
+	for rows.Next() {
+		task, err := scanTask(rows)
+		if err != nil {
+			return Page[model.Task]{}, fmt.Errorf("scan task: %w", err)
+		}
+		items = append(items, *task)
+	}
+	if err := rows.Err(); err != nil {
+		return Page[model.Task]{}, fmt.Errorf("list tasks: %w", err)
+	}
+	return Page[model.Task]{Items: items, Total: total, Page: filter.Page, PageSize: filter.PageSize}, nil
+}
+
+// UpdateTask updates a task if its next_run_at still matches expectedNext.
+func (s *SQLiteStore) UpdateTask(ctx context.Context, task *model.Task, expectedNext *time.Time) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE tasks SET
+			name = ?, description = ?, type = ?, config_json = ?, schedule_kind = ?,
+			cron_expr = ?, interval_seconds = ?, run_at = ?, timezone = ?,
+			enabled = ?, next_run_at = ?, misfire_policy = ?, concurrency_policy = ?,
+			timeout_seconds = ?, max_attempts = ?, retry_backoff_seconds = ?,
+			jitter_seconds = ?, idempotent = ?, updated_at = ?
+		WHERE id = ? AND deleted_at IS NULL AND next_run_at IS ?`,
+		task.Name, task.Description, string(task.Type), string(task.Config), string(task.ScheduleKind),
+		nullString(task.CronExpr), nullInt(task.IntervalSeconds), nullTimeMillis(task.RunAt), task.Timezone,
+		boolToInt(task.Enabled), nullTimeMillis(task.NextRunAt), string(task.MisfirePolicy),
+		string(task.ConcurrencyPolicy), task.TimeoutSeconds, task.MaxAttempts,
+		task.RetryBackoffSeconds, task.JitterSeconds, boolToInt(task.Idempotent),
+		timeToMillis(task.UpdatedAt), task.ID, nullTimeMillis(expectedNext),
+	)
+	if err != nil {
+		return mapConstraintError(err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update task: %w", err)
+	}
+	if affected == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// SoftDeleteTask marks a task deleted and cancels its queued runs.
+func (s *SQLiteStore) SoftDeleteTask(ctx context.Context, id string, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete task: %w", err)
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE tasks SET deleted_at = ?, updated_at = ?, enabled = 0 WHERE id = ? AND deleted_at IS NULL`,
+		timeToMillis(now), timeToMillis(now), id)
+	if err != nil {
+		tx.Rollback()
+		return fmt.Errorf("delete task: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		tx.Rollback()
+		return fmt.Errorf("delete task: %w", err)
+	}
+	if affected == 0 {
+		tx.Rollback()
+		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE task_runs
+		SET status = 'canceled', finished_at = ?, duration_ms = 0, reason = 'task_deleted'
+		WHERE task_id = ? AND status = 'queued'`,
+		timeToMillis(now), id); err != nil {
+		tx.Rollback()
+		return fmt.Errorf("cancel queued runs: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit delete task: %w", err)
+	}
+	return nil
+}
+
+func (s *SQLiteStore) ListDueTasks(ctx context.Context, now time.Time, limit int) ([]model.Task, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx, taskSelect+`
+		WHERE enabled = 1 AND deleted_at IS NULL
+		  AND next_run_at IS NOT NULL AND next_run_at <= ?
+		ORDER BY next_run_at ASC, id ASC LIMIT ?`, timeToMillis(now), limit)
+	if err != nil {
+		return nil, fmt.Errorf("list due tasks: %w", err)
+	}
+	defer rows.Close()
+	tasks := make([]model.Task, 0)
+	for rows.Next() {
+		task, err := scanTask(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan due task: %w", err)
+		}
+		tasks = append(tasks, *task)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list due tasks: %w", err)
+	}
+	return tasks, nil
+}
+
+// AdvanceTaskSchedule advances next_run_at with a compare-and-swap.
+func (s *SQLiteStore) AdvanceTaskSchedule(ctx context.Context, taskID string, expectedNext time.Time, next *time.Time, enabled bool) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE tasks SET next_run_at = ?, enabled = ?
+		WHERE id = ? AND enabled = 1 AND deleted_at IS NULL AND next_run_at = ?`,
+		nullTimeMillis(next), boolToInt(enabled), taskID, timeToMillis(expectedNext))
+	if err != nil {
+		return false, fmt.Errorf("advance task schedule: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("advance task schedule: %w", err)
+	}
+	return affected == 1, nil
+}
+
+// SkipQueuedRuns marks all queued runs of a task as skipped.
+func (s *SQLiteStore) SkipQueuedRuns(ctx context.Context, taskID, reason string, now time.Time) (int, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE task_runs
+		SET status = 'skipped', reason = ?, finished_at = ?, duration_ms = 0
+		WHERE task_id = ? AND status = 'queued'`,
+		reason, timeToMillis(now), taskID)
+	if err != nil {
+		return 0, fmt.Errorf("skip queued runs: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("skip queued runs: %w", err)
+	}
+	return int(affected), nil
+}
+
+const taskSelect = `SELECT
+		id, name, description, type, config_json, schedule_kind, cron_expr,
+		interval_seconds, run_at, timezone, enabled, next_run_at,
+		misfire_policy, concurrency_policy, timeout_seconds, max_attempts,
+		retry_backoff_seconds, jitter_seconds, idempotent, created_at, updated_at, deleted_at
+		FROM tasks`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanTask(scanner rowScanner) (*model.Task, error) {
+	var (
+		task         model.Task
+		taskType     string
+		config       string
+		scheduleKind string
+		cronExpr     sql.NullString
+		interval     sql.NullInt64
+		runAt        sql.NullInt64
+		enabled      int
+		nextRunAt    sql.NullInt64
+		misfire      string
+		concurrency  string
+		idempotent   int
+		createdAt    int64
+		updatedAt    int64
+		deletedAt    sql.NullInt64
+	)
+	err := scanner.Scan(
+		&task.ID, &task.Name, &task.Description, &taskType, &config, &scheduleKind, &cronExpr,
+		&interval, &runAt, &task.Timezone, &enabled, &nextRunAt,
+		&misfire, &concurrency, &task.TimeoutSeconds, &task.MaxAttempts,
+		&task.RetryBackoffSeconds, &task.JitterSeconds, &idempotent, &createdAt, &updatedAt, &deletedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	task.Type = model.TaskType(taskType)
+	task.Config = json.RawMessage(config)
+	task.ScheduleKind = model.ScheduleKind(scheduleKind)
+	task.CronExpr = cronExpr.String
+	task.IntervalSeconds = int(interval.Int64)
+	task.RunAt = timePtrFromNull(runAt)
+	task.Enabled = enabled != 0
+	task.NextRunAt = timePtrFromNull(nextRunAt)
+	task.MisfirePolicy = model.MisfirePolicy(misfire)
+	task.ConcurrencyPolicy = model.ConcurrencyPolicy(concurrency)
+	task.Idempotent = idempotent != 0
+	task.CreatedAt = timeFromMillis(createdAt)
+	task.UpdatedAt = timeFromMillis(updatedAt)
+	task.DeletedAt = timePtrFromNull(deletedAt)
+	return &task, nil
+}
+
+func normalizePage(page, pageSize int) (int, int) {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 {
+		pageSize = 20
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+	return page, pageSize
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func nullString(v string) any {
+	if v == "" {
+		return nil
+	}
+	return v
+}
+
+func nullInt(v int) any {
+	if v == 0 {
+		return nil
+	}
+	return v
+}
+
+func timeToMillis(t time.Time) int64 { return t.UTC().UnixMilli() }
+
+func timeFromMillis(ms int64) time.Time { return time.UnixMilli(ms).UTC() }
+
+func nullTimeMillis(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return timeToMillis(*t)
+}
+
+func timePtrFromNull(v sql.NullInt64) *time.Time {
+	if !v.Valid {
+		return nil
+	}
+	t := timeFromMillis(v.Int64)
+	return &t
+}
+
+func mapConstraintError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "constraint failed") {
+		return fmt.Errorf("%w: %v", ErrConflict, err)
+	}
+	return err
+}

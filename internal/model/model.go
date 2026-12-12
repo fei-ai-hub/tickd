@@ -1,0 +1,139 @@
+package model
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// TaskType identifies the executor used for a task.
+type TaskType string
+
+const (
+	TaskTypeShell TaskType = "shell"
+	TaskTypeHTTP  TaskType = "http"
+)
+
+// ScheduleKind identifies how a task's next run time is calculated.
+type ScheduleKind string
+
+const (
+	ScheduleCron     ScheduleKind = "cron"
+	ScheduleInterval ScheduleKind = "interval"
+	ScheduleOnce     ScheduleKind = "once"
+)
+
+// MisfirePolicy controls what happens when the scheduler has been down.
+type MisfirePolicy string
+
+const (
+	MisfireSkip    MisfirePolicy = "skip"
+	MisfireRunOnce MisfirePolicy = "run_once"
+)
+
+// ConcurrencyPolicy controls overlapping executions of the same task.
+type ConcurrencyPolicy string
+
+const (
+	ConcurrencyForbid ConcurrencyPolicy = "forbid"
+	ConcurrencyAllow  ConcurrencyPolicy = "allow"
+)
+
+// RunTrigger identifies what caused a run to be created.
+type RunTrigger string
+
+const (
+	TriggerSchedule RunTrigger = "schedule"
+	TriggerManual   RunTrigger = "manual"
+	TriggerRetry    RunTrigger = "retry"
+)
+
+// RunStatus is the lifecycle state of a run.
+type RunStatus string
+
+const (
+	RunQueued      RunStatus = "queued"
+	RunRunning     RunStatus = "running"
+	RunSucceeded   RunStatus = "succeeded"
+	RunFailed      RunStatus = "failed"
+	RunTimedOut    RunStatus = "timed_out"
+	RunCanceled    RunStatus = "canceled"
+	RunSkipped     RunStatus = "skipped"
+	RunInterrupted RunStatus = "interrupted"
+)
+
+// Terminal reports whether s is a terminal run status.
+func (s RunStatus) Terminal() bool {
+	switch s {
+	case RunSucceeded, RunFailed, RunTimedOut, RunCanceled, RunSkipped, RunInterrupted:
+		return true
+	default:
+		return false
+	}
+}
+
+// Task is a persisted task definition.
+type Task struct {
+	ID                  string
+	Name                string
+	Description         string
+	Type                TaskType
+	Config              json.RawMessage
+	ScheduleKind        ScheduleKind
+	CronExpr            string
+	IntervalSeconds     int
+	RunAt               *time.Time
+	Timezone            string
+	Enabled             bool
+	NextRunAt           *time.Time
+	MisfirePolicy       MisfirePolicy
+	ConcurrencyPolicy   ConcurrencyPolicy
+	TimeoutSeconds      int
+	MaxAttempts         int
+	RetryBackoffSeconds int
+	JitterSeconds       int
+	Idempotent          bool
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+	DeletedAt           *time.Time
+}
+
+// RunSnapshot is the immutable execution configuration captured when a run is
+// created. Retries reuse the snapshot of the run they retry.
+type RunSnapshot struct {
+	TaskID              string            `json:"task_id"`
+	TaskName            string            `json:"task_name"`
+	TaskType            TaskType          `json:"task_type"`
+	Config              json.RawMessage   `json:"config"`
+	TimeoutSeconds      int               `json:"timeout_seconds"`
+	MaxAttempts         int               `json:"max_attempts"`
+	RetryBackoffSeconds int               `json:"retry_backoff_seconds"`
+	Idempotent          bool              `json:"idempotent"`
+	ConcurrencyPolicy   ConcurrencyPolicy `json:"concurrency_policy"`
+}
+
+// TaskRun is one attempt to execute a task.
+type TaskRun struct {
+	ID              string
+	TaskID          string
+	TaskName        string
+	TaskType        TaskType
+	Trigger         RunTrigger
+	Status          RunStatus
+	Attempt         int
+	RetryOfRunID    *string
+	ScheduledAt     time.Time
+	StartedAt       *time.Time
+	FinishedAt      *time.Time
+	DurationMS      int64
+	ExitCode        *int
+	HTTPStatus      *int
+	Error           string
+	Reason          string
+	Misfire         bool
+	ConfigSnapshot  json.RawMessage
+	LogPath         string
+	LogSize         int64
+	LogTruncated    bool
+	CancelRequested bool
+	CreatedAt       time.Time
+}

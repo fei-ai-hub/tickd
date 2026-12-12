@@ -1,0 +1,199 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"tickd/internal/clock"
+	"tickd/internal/config"
+	"tickd/internal/model"
+	"tickd/internal/runstate"
+	"tickd/internal/snapshot"
+	"tickd/internal/store"
+)
+
+func newRunnerTest(t *testing.T) (*Runner, *store.SQLiteStore, *clock.Fake) {
+	t.Helper()
+	st, err := store.Open(context.Background(), t.TempDir()+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	clk := &clock.Fake{T: now}
+	cfg := config.Config{
+		MaxWorkers:     2,
+		MaxQueue:       100,
+		DefaultTimeout: 10 * time.Second,
+		MaxTimeout:     60 * time.Second,
+		WorkDir:        t.TempDir(),
+		LogDir:         t.TempDir(),
+		LogMaxBytes:    1 << 20,
+	}
+	r := New(st, cfg, clk, nil, nil, nil, runstate.New(), nil)
+	return r, st, clk
+}
+
+func runnerTask(t *testing.T, command string, maxAttempts, timeoutSeconds int) *model.Task {
+	t.Helper()
+	now := time.Now().UTC()
+	return &model.Task{
+		ID:                  uuid.NewString(),
+		Name:                "task-" + uuid.NewString(),
+		Type:                model.TaskTypeShell,
+		Config:              json.RawMessage(`{"command":` + strconv.Quote(command) + `}`),
+		ScheduleKind:        model.ScheduleInterval,
+		IntervalSeconds:     60,
+		Timezone:            "UTC",
+		Enabled:             true,
+		MisfirePolicy:       model.MisfireSkip,
+		ConcurrencyPolicy:   model.ConcurrencyForbid,
+		TimeoutSeconds:      timeoutSeconds,
+		MaxAttempts:         maxAttempts,
+		RetryBackoffSeconds: 1,
+		CreatedAt:           now,
+		UpdatedAt:           now,
+	}
+}
+
+func claimNewRun(t *testing.T, st *store.SQLiteStore, task *model.Task, now time.Time) *model.TaskRun {
+	t.Helper()
+	snap, err := snapshot.Build(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := &model.TaskRun{
+		ID:             uuid.NewString(),
+		TaskID:         task.ID,
+		TaskName:       task.Name,
+		TaskType:       task.Type,
+		Trigger:        model.TriggerManual,
+		Attempt:        1,
+		ScheduledAt:    now,
+		ConfigSnapshot: snap,
+		CreatedAt:      now,
+	}
+	if err := st.CreateManualRun(context.Background(), run, 100); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := st.ClaimNextRun(context.Background(), now)
+	if err != nil || claimed == nil {
+		t.Fatalf("claim: %+v err=%v", claimed, err)
+	}
+	return claimed
+}
+
+func TestExecuteSucceedsAndWritesLog(t *testing.T) {
+	ctx := context.Background()
+	r, st, clk := newRunnerTest(t)
+	task := runnerTask(t, "echo hello", 1, 5)
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	run := claimNewRun(t, st, task, clk.T)
+	r.execute(run)
+	got, err := st.GetRun(ctx, run.ID)
+	if err != nil || got.Status != model.RunSucceeded {
+		t.Fatalf("run %+v err=%v", got, err)
+	}
+	if got.LogPath == "" || got.LogSize == 0 {
+		t.Fatalf("log path=%q size=%d", got.LogPath, got.LogSize)
+	}
+	full := r.cfg.LogDir + "/" + got.LogPath
+	data, err := os.ReadFile(full)
+	if err != nil || len(data) == 0 {
+		t.Fatalf("read log: %v", err)
+	}
+}
+
+func TestExecuteTimeout(t *testing.T) {
+	ctx := context.Background()
+	r, st, clk := newRunnerTest(t)
+	task := runnerTask(t, "sleep 5", 1, 1)
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	run := claimNewRun(t, st, task, clk.T)
+	start := time.Now()
+	r.execute(run)
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Fatalf("timeout took %s", elapsed)
+	}
+	got, err := st.GetRun(ctx, run.ID)
+	if err != nil || got.Status != model.RunTimedOut {
+		t.Fatalf("run %+v err=%v", got, err)
+	}
+}
+
+func TestExecuteFailureCreatesRetry(t *testing.T) {
+	ctx := context.Background()
+	r, st, clk := newRunnerTest(t)
+	task := runnerTask(t, "exit 3", 2, 5)
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	run := claimNewRun(t, st, task, clk.T)
+	r.execute(run)
+	got, err := st.GetRun(ctx, run.ID)
+	if err != nil || got.Status != model.RunFailed {
+		t.Fatalf("first run %+v err=%v", got, err)
+	}
+	page, err := st.ListRuns(ctx, store.RunFilter{TaskID: task.ID, Page: 1, PageSize: 10})
+	if err != nil || page.Total != 2 {
+		t.Fatalf("runs = %+v err=%v", page, err)
+	}
+	var retry *model.TaskRun
+	for i := range page.Items {
+		if page.Items[i].Trigger == model.TriggerRetry {
+			retry = &page.Items[i]
+		}
+	}
+	if retry == nil || retry.Attempt != 2 || retry.Status != model.RunQueued {
+		t.Fatalf("retry = %+v", retry)
+	}
+}
+
+func TestExecuteCancel(t *testing.T) {
+	ctx := context.Background()
+	r, st, clk := newRunnerTest(t)
+	task := runnerTask(t, "sleep 5", 1, 10)
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	run := claimNewRun(t, st, task, clk.T)
+	done := make(chan struct{})
+	go func() {
+		r.execute(run)
+		close(done)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got, err := st.GetRun(ctx, run.ID)
+		if err == nil && got.Status == model.RunRunning {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("run did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := st.RequestCancel(ctx, run.ID, clk.T); err != nil {
+		t.Fatal(err)
+	}
+	r.state.Cancel(run.ID)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancel did not stop the run")
+	}
+	got, err := st.GetRun(ctx, run.ID)
+	if err != nil || got.Status != model.RunCanceled {
+		t.Fatalf("run %+v err=%v", got, err)
+	}
+}

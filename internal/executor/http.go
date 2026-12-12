@@ -1,0 +1,215 @@
+package executor
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"syscall"
+	"time"
+
+	"tickd/internal/model"
+)
+
+const (
+	httpResponseLogBytes = 64 << 10
+	httpDialTimeout      = 10 * time.Second
+	maxRedirects         = 5
+)
+
+// HTTPExecutor performs an HTTP request and records a compact transcript.
+type HTTPExecutor struct {
+	AllowedHosts []string
+}
+
+// Execute implements Executor.
+func (e *HTTPExecutor) Execute(ctx context.Context, snapshot model.RunSnapshot, log io.Writer) Result {
+	parsed, err := ParseConfig(model.TaskTypeHTTP, snapshot.Config)
+	if err != nil {
+		return Result{Err: err}
+	}
+	cfg := parsed.(HTTPConfig)
+
+	rawURL, err := ExpandEnvRefs(cfg.URL, LookupEnv)
+	if err != nil {
+		return Result{Err: err}
+	}
+	headers, err := ExpandEnvMap(cfg.Headers, LookupEnv)
+	if err != nil {
+		return Result{Err: err}
+	}
+	body, err := ExpandEnvRefs(cfg.Body, LookupEnv)
+	if err != nil {
+		return Result{Err: err}
+	}
+	if err := validateURL(rawURL, e.AllowedHosts); err != nil {
+		return Result{Err: err}
+	}
+	u, _ := url.Parse(rawURL)
+
+	method := strings.ToUpper(strings.TrimSpace(cfg.Method))
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), reader)
+	if err != nil {
+		return Result{Err: fmt.Errorf("build http request: %w", err)}
+	}
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", "tickd/0.1")
+	}
+
+	dialer := &net.Dialer{Timeout: httpDialTimeout, KeepAlive: 30 * time.Second}
+	if !cfg.AllowPrivateNetworks {
+		dialer.Control = func(network, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				host = address
+			}
+			ip := net.ParseIP(host)
+			if ip == nil {
+				return fmt.Errorf("refusing to dial unresolved address %q", host)
+			}
+			if isDeniedIP(ip) {
+				return fmt.Errorf("refusing to connect to private or reserved address %s", ip)
+			}
+			return nil
+		}
+	}
+	transport := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          4,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   httpDialTimeout,
+		ExpectContinueTimeout: time.Second,
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{Transport: transport}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !cfg.FollowRedirects {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= maxRedirects {
+			return fmt.Errorf("stopped after %d redirects", maxRedirects)
+		}
+		if err := validateURL(req.URL.String(), e.AllowedHosts); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	fmt.Fprintf(log, "[tickd] http request %s %s\n", method, safeURL(u))
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return Result{Err: err, Retryable: true}
+		}
+		return Result{Err: fmt.Errorf("http request failed: %w", err), Retryable: true}
+	}
+	defer resp.Body.Close()
+
+	status := resp.StatusCode
+	fmt.Fprintf(log, "[tickd] http response status=%d duration_ms=%d\n", status, time.Since(start).Milliseconds())
+
+	limited := io.LimitReader(resp.Body, httpResponseLogBytes+1)
+	data, readErr := io.ReadAll(limited)
+	if readErr != nil {
+		return Result{HTTPStatus: &status, Retryable: true, Err: fmt.Errorf("read response body: %w", readErr)}
+	}
+	truncated := len(data) > httpResponseLogBytes
+	if truncated {
+		data = data[:httpResponseLogBytes]
+	}
+	if len(data) > 0 {
+		_, _ = log.Write(data)
+		if data[len(data)-1] != '\n' {
+			_, _ = io.WriteString(log, "\n")
+		}
+	}
+	if truncated {
+		fmt.Fprintf(log, "[tickd] response body truncated at %d bytes\n", httpResponseLogBytes)
+	}
+
+	if !expectedStatus(status, cfg.ExpectedStatus) {
+		retryable := status == http.StatusTooManyRequests || status >= 500
+		return Result{
+			HTTPStatus: &status,
+			Retryable:  retryable,
+			Err:        fmt.Errorf("unexpected http status %d", status),
+		}
+	}
+	return Result{HTTPStatus: &status}
+}
+
+func expectedStatus(status int, expected []int) bool {
+	if len(expected) == 0 {
+		return status >= 200 && status <= 299
+	}
+	for _, code := range expected {
+		if status == code {
+			return true
+		}
+	}
+	return false
+}
+
+func safeURL(u *url.URL) string {
+	clone := *u
+	clone.User = nil
+	if clone.RawQuery != "" {
+		clone.RawQuery = "..."
+	}
+	clone.Fragment = ""
+	return clone.String()
+}
+
+var deniedCIDRs = mustCIDRs(
+	"100.64.0.0/10", // carrier-grade NAT
+	"192.0.0.0/24",  // IETF protocol assignments
+	"198.18.0.0/15", // benchmarking
+	"240.0.0.0/4",   // reserved
+	"2001:db8::/32", // documentation
+)
+
+func mustCIDRs(raw ...string) []*net.IPNet {
+	out := make([]*net.IPNet, 0, len(raw))
+	for _, entry := range raw {
+		_, network, err := net.ParseCIDR(entry)
+		if err != nil {
+			panic(err)
+		}
+		out = append(out, network)
+	}
+	return out
+}
+
+func isDeniedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
+		ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return true
+	}
+	for _, network := range deniedCIDRs {
+		if network.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}

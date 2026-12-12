@@ -1,0 +1,171 @@
+# tickd
+
+单机自托管的定时任务执行系统。通过 API 管理 Shell / HTTP 任务，支持 cron、固定间隔和一次性调度，记录每次运行的日志和结果，失败时可通过 Webhook 告警。
+
+当前版本：`0.1.0`（API 优先；Web UI 计划在 v0.2 提供，DAG 暂不排期）。
+
+## 特性
+
+- 任务类型：Shell 命令、HTTP 请求
+- 调度方式：5 字段 cron、固定间隔、一次性
+- 任务时区、misfire（错过触发）策略
+- 全局 worker 池、任务级并发策略、队列上限
+- 超时、进程组终止、失败重试与指数退避
+- 手动触发、暂停/恢复、取消运行
+- 运行历史、日志文件、日志尾部查询
+- SQLite 持久化，WAL 模式，无外部数据库依赖
+- API Key 鉴权（管理员 / 运维两种权限）、限流、认证失败限流
+- 通用 Webhook 告警，支持 HMAC-SHA256 签名
+- Prometheus 指标、健康检查、优雅停机
+- Docker Compose 单容器部署，镜像固定版本
+
+## 快速开始
+
+```bash
+cp .env.example .env
+chmod 600 .env
+# 编辑 .env，把 TICKD_ADMIN_KEY 换成至少 32 字符的随机值
+# 可用：openssl rand -hex 32
+
+docker compose up -d --build
+docker compose ps
+curl http://127.0.0.1:8080/healthz
+curl http://127.0.0.1:8080/readyz
+```
+
+`compose.yaml` 默认只把端口绑定到 `127.0.0.1`。需要从其他机器访问时，请在前面部署 TLS 反向代理，不要直接暴露明文 HTTP。
+
+## 创建任务
+
+```bash
+export TICKD_API=http://127.0.0.1:8080
+export TICKD_KEY='替换为 .env 中的 TICKD_ADMIN_KEY'
+
+curl -s -X POST "$TICKD_API/api/v1/tasks" \
+  -H "X-API-Key: $TICKD_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "hello",
+    "description": "每分钟打印一次时间",
+    "type": "shell",
+    "schedule": {
+      "kind": "cron",
+      "cron": "* * * * *",
+      "timezone": "Asia/Shanghai"
+    },
+    "config": {
+      "command": "echo hello; date"
+    },
+    "timeout_seconds": 30,
+    "max_attempts": 2,
+    "retry_backoff_seconds": 10,
+    "concurrency_policy": "forbid",
+    "misfire_policy": "skip"
+  }'
+```
+
+手动触发并查看运行：
+
+```bash
+TASK_ID='替换为创建接口返回的 id'
+curl -s -X POST "$TICKD_API/api/v1/tasks/$TASK_ID/run" \
+  -H "X-API-Key: $TICKD_KEY"
+
+RUN_ID='替换为触发接口返回的 run_id'
+curl -s "$TICKD_API/api/v1/runs/$RUN_ID" -H "X-API-Key: $TICKD_KEY"
+curl -s "$TICKD_API/api/v1/runs/$RUN_ID/log?tail_lines=200" -H "X-API-Key: $TICKD_KEY"
+```
+
+HTTP 任务示例：
+
+```json
+{
+  "name": "webhook-ping",
+  "type": "http",
+  "schedule": {"kind": "interval", "interval_seconds": 300},
+  "config": {
+    "method": "POST",
+    "url": "https://example.com/hook",
+    "headers": {"Authorization": "Bearer ${ENV:HOOK_TOKEN}"},
+    "body": "{\"event\":\"tick\"}",
+    "expected_status": [200, 201, 204]
+  }
+}
+```
+
+敏感值建议使用 `${ENV:NAME}` 引用容器环境变量，不要直接写在任务配置里。
+
+## API 摘要
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/v1/tasks` | 创建任务（管理员） |
+| GET | `/api/v1/tasks` | 任务列表 |
+| GET/PATCH/DELETE | `/api/v1/tasks/{id}` | 详情 / 修改 / 软删除 |
+| POST | `/api/v1/tasks/{id}/run` | 手动触发 |
+| POST | `/api/v1/tasks/{id}/pause`、`/resume` | 暂停 / 恢复 |
+| GET | `/api/v1/runs` | 运行列表，支持 `task_id`、`status`、`from`、`to` |
+| GET | `/api/v1/runs/{id}` | 运行详情 |
+| GET | `/api/v1/runs/{id}/log` | 日志 tail，`text/plain` |
+| POST | `/api/v1/runs/{id}/cancel` | 取消运行 |
+| GET | `/healthz`、`/readyz`、`/metrics` | 健康检查与指标 |
+
+鉴权支持 `X-API-Key: <key>` 或 `Authorization: Bearer <key>`。管理员密钥拥有全部权限；可选的运维密钥只能读、触发和取消，不能创建或修改任务。
+
+完整设计见 [`docs/design.md`](docs/design.md)，接口细节见 [`docs/api.md`](docs/api.md)。
+
+## 配置
+
+常用环境变量：
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `TICKD_ADMIN_KEY` | 必填 | 管理员密钥，至少 32 字符 |
+| `TICKD_OPERATOR_KEY` | 空 | 运维密钥，可选 |
+| `TICKD_MAX_WORKERS` | `4` | 全局并发执行数 |
+| `TICKD_MAX_QUEUE` | `1000` | 待执行队列上限 |
+| `TICKD_DEFAULT_TIMEOUT` | `300s` | 默认单次超时 |
+| `TICKD_MAX_TIMEOUT` | `3600s` | 单次超时硬上限 |
+| `TICKD_RETENTION_DAYS` | `30` | 运行记录保留天数 |
+| `TICKD_ALERT_WEBHOOK_URL` | 空 | 告警 Webhook |
+| `TICKD_HTTP_ALLOWED_HOSTS` | 空 | HTTP 任务域名白名单 |
+| `TICKD_AUTH_FAILURE_LIMIT` | `10` | 每 IP 每分钟认证失败上限 |
+
+完整列表和语义见设计文档。
+
+## 本地开发
+
+需要 Go 1.27：
+
+```bash
+export TICKD_ADMIN_KEY="$(openssl rand -hex 32)"
+export TICKD_DB_PATH=./data/tickd.db
+export TICKD_LOG_DIR=./data/logs
+export TICKD_WORK_DIR=./data/work
+export TICKD_LOG_FORMAT=text
+
+go run ./cmd/tickd
+```
+
+测试与检查：
+
+```bash
+gofmt -l .
+go vet ./...
+go test -race ./...
+```
+
+## 安全说明
+
+- **能创建 Shell 任务等同于能在容器内执行任意命令。** 管理员密钥必须按高敏感凭据保管。
+- API 默认只绑定 `127.0.0.1`；公网访问必须加 TLS 反向代理。
+- 容器以非 root 运行，只读根文件系统，仅 `/data` 和 `/tmp` 可写，并移除全部 capabilities。
+- HTTP 任务默认拒绝回环、私网、链路本地和保留地址，防止 SSRF；确需访问内网时在任务配置中显式设置 `allow_private_networks: true`。
+- 任务日志可能包含业务敏感信息，运维密钥也拥有日志读取权限。
+- 数据目录必须放在本地文件系统，不要使用 NFS/SMB 等网络卷。
+
+## 版本规划
+
+- `v0.1`：API、Shell/HTTP、调度、重试、日志、告警、指标
+- `v0.2`：内置 Web UI（同源、会话 Cookie + CSRF）
+- DAG / 任务依赖：暂不排期，若后续确认将使用独立的工作流模型

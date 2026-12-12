@@ -1,0 +1,364 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"tickd/internal/executor"
+	"tickd/internal/model"
+	"tickd/internal/schedule"
+	"tickd/internal/snapshot"
+	"tickd/internal/store"
+)
+
+var taskNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$`)
+
+// CreateTask creates and validates a new task.
+func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (*model.Task, error) {
+	now := s.clock.Now().UTC()
+	task := &model.Task{
+		ID:                  newID(),
+		Name:                strings.TrimSpace(input.Name),
+		Description:         strings.TrimSpace(input.Description),
+		Type:                input.Type,
+		Config:              append(json.RawMessage(nil), input.Config...),
+		ScheduleKind:        input.Schedule.Kind,
+		CronExpr:            strings.TrimSpace(input.Schedule.Cron),
+		IntervalSeconds:     input.Schedule.IntervalSeconds,
+		RunAt:               input.Schedule.RunAt,
+		Timezone:            input.Schedule.Timezone,
+		Enabled:             true,
+		MisfirePolicy:       model.MisfireSkip,
+		ConcurrencyPolicy:   model.ConcurrencyForbid,
+		TimeoutSeconds:      int(s.cfg.DefaultTimeout.Seconds()),
+		MaxAttempts:         1,
+		RetryBackoffSeconds: 30,
+		JitterSeconds:       0,
+		CreatedAt:           now,
+		UpdatedAt:           now,
+	}
+	if task.Timezone == "" {
+		task.Timezone = "UTC"
+	}
+	if input.TimeoutSeconds != nil {
+		task.TimeoutSeconds = *input.TimeoutSeconds
+	}
+	if input.MaxAttempts != nil {
+		task.MaxAttempts = *input.MaxAttempts
+	}
+	if input.RetryBackoffSeconds != nil {
+		task.RetryBackoffSeconds = *input.RetryBackoffSeconds
+	}
+	if input.JitterSeconds != nil {
+		task.JitterSeconds = *input.JitterSeconds
+	}
+	if input.ConcurrencyPolicy != nil {
+		task.ConcurrencyPolicy = *input.ConcurrencyPolicy
+	}
+	if input.MisfirePolicy != nil {
+		task.MisfirePolicy = *input.MisfirePolicy
+	}
+	if input.Idempotent != nil {
+		task.Idempotent = *input.Idempotent
+	}
+	if task.RunAt != nil {
+		t := task.RunAt.UTC()
+		task.RunAt = &t
+	}
+
+	if err := s.validateTask(task); err != nil {
+		return nil, err
+	}
+	next, err := s.computeNext(task, now)
+	if err != nil {
+		return nil, err
+	}
+	task.NextRunAt = &next
+	if err := s.store.CreateTask(ctx, task); err != nil {
+		return nil, err
+	}
+	s.logger.Info("task created", "task_id", task.ID, "name", task.Name, "type", task.Type)
+	s.wakeDispatcher()
+	return task, nil
+}
+
+// UpdateTask applies a partial update using an optimistic next_run_at check.
+func (s *Service) UpdateTask(ctx context.Context, id string, input UpdateTaskInput) (*model.Task, error) {
+	current, err := s.store.GetTask(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	updated := *current
+	updated.UpdatedAt = s.clock.Now().UTC()
+
+	if input.Name != nil {
+		updated.Name = strings.TrimSpace(*input.Name)
+	}
+	if input.Description != nil {
+		updated.Description = strings.TrimSpace(*input.Description)
+	}
+	if input.Type != nil {
+		updated.Type = *input.Type
+	}
+	if input.Schedule != nil {
+		updated.ScheduleKind = input.Schedule.Kind
+		updated.CronExpr = strings.TrimSpace(input.Schedule.Cron)
+		updated.IntervalSeconds = input.Schedule.IntervalSeconds
+		updated.RunAt = input.Schedule.RunAt
+		if updated.RunAt != nil {
+			t := updated.RunAt.UTC()
+			updated.RunAt = &t
+		}
+		updated.Timezone = input.Schedule.Timezone
+		if updated.Timezone == "" {
+			updated.Timezone = "UTC"
+		}
+	}
+	if input.Config != nil {
+		updated.Config = append(json.RawMessage(nil), (*input.Config)...)
+	}
+	if input.TimeoutSeconds != nil {
+		updated.TimeoutSeconds = *input.TimeoutSeconds
+	}
+	if input.MaxAttempts != nil {
+		updated.MaxAttempts = *input.MaxAttempts
+	}
+	if input.RetryBackoffSeconds != nil {
+		updated.RetryBackoffSeconds = *input.RetryBackoffSeconds
+	}
+	if input.JitterSeconds != nil {
+		updated.JitterSeconds = *input.JitterSeconds
+	}
+	if input.ConcurrencyPolicy != nil {
+		updated.ConcurrencyPolicy = *input.ConcurrencyPolicy
+	}
+	if input.MisfirePolicy != nil {
+		updated.MisfirePolicy = *input.MisfirePolicy
+	}
+	if input.Idempotent != nil {
+		updated.Idempotent = *input.Idempotent
+	}
+
+	wasEnabled := current.Enabled
+	if input.Enabled != nil {
+		updated.Enabled = *input.Enabled
+	}
+	if err := s.validateTask(&updated); err != nil {
+		return nil, err
+	}
+
+	recompute := input.Schedule != nil || (!wasEnabled && updated.Enabled) || (updated.NextRunAt == nil && updated.Enabled)
+	if recompute {
+		next, err := s.computeNext(&updated, updated.UpdatedAt)
+		if err != nil {
+			return nil, err
+		}
+		updated.NextRunAt = &next
+	}
+	if err := s.store.UpdateTask(ctx, &updated, current.NextRunAt); err != nil {
+		return nil, err
+	}
+	if wasEnabled && !updated.Enabled {
+		if _, err := s.store.SkipQueuedRuns(ctx, updated.ID, "task_disabled", updated.UpdatedAt); err != nil {
+			return nil, err
+		}
+	}
+	s.logger.Info("task updated", "task_id", updated.ID, "name", updated.Name)
+	s.wakeDispatcher()
+	return &updated, nil
+}
+
+// GetTask returns one active task.
+func (s *Service) GetTask(ctx context.Context, id string) (*model.Task, error) {
+	return s.store.GetTask(ctx, id)
+}
+
+// ListTasks returns a page of active tasks.
+func (s *Service) ListTasks(ctx context.Context, filter store.TaskFilter) (store.Page[model.Task], error) {
+	return s.store.ListTasks(ctx, filter)
+}
+
+// DeleteTask soft-deletes a task and cancels its queued runs.
+func (s *Service) DeleteTask(ctx context.Context, id string) error {
+	now := s.clock.Now().UTC()
+	if err := s.store.SoftDeleteTask(ctx, id, now); err != nil {
+		return err
+	}
+	s.logger.Info("task deleted", "task_id", id)
+	s.wakeDispatcher()
+	return nil
+}
+
+// PauseTask stops future scheduled runs and skips queued runs.
+func (s *Service) PauseTask(ctx context.Context, id string) (*model.Task, error) {
+	current, err := s.store.GetTask(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !current.Enabled {
+		return current, nil
+	}
+	now := s.clock.Now().UTC()
+	updated := *current
+	updated.Enabled = false
+	updated.UpdatedAt = now
+	if err := s.store.UpdateTask(ctx, &updated, current.NextRunAt); err != nil {
+		return nil, err
+	}
+	if _, err := s.store.SkipQueuedRuns(ctx, id, "task_disabled", now); err != nil {
+		return nil, err
+	}
+	s.logger.Info("task paused", "task_id", id)
+	s.wakeDispatcher()
+	return &updated, nil
+}
+
+// ResumeTask enables a task and computes the next run from now without a
+// catch-up run.
+func (s *Service) ResumeTask(ctx context.Context, id string) (*model.Task, error) {
+	current, err := s.store.GetTask(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if current.Enabled {
+		return current, nil
+	}
+	now := s.clock.Now().UTC()
+	updated := *current
+	updated.Enabled = true
+	updated.UpdatedAt = now
+	next, err := s.computeNext(&updated, now)
+	if err != nil {
+		return nil, err
+	}
+	updated.NextRunAt = &next
+	if err := s.store.UpdateTask(ctx, &updated, current.NextRunAt); err != nil {
+		return nil, err
+	}
+	s.logger.Info("task resumed", "task_id", id)
+	s.wakeDispatcher()
+	return &updated, nil
+}
+
+// TriggerTask creates a manual run using the current task definition.
+func (s *Service) TriggerTask(ctx context.Context, id string) (*model.TaskRun, error) {
+	task, err := s.store.GetTask(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	now := s.clock.Now().UTC()
+	snapshot, err := snapshot.Build(task)
+	if err != nil {
+		return nil, err
+	}
+	run := &model.TaskRun{
+		ID:             newID(),
+		TaskID:         task.ID,
+		TaskName:       task.Name,
+		TaskType:       task.Type,
+		Trigger:        model.TriggerManual,
+		Status:         model.RunQueued,
+		Attempt:        1,
+		ScheduledAt:    now,
+		ConfigSnapshot: snapshot,
+		CreatedAt:      now,
+	}
+	if err := s.store.CreateManualRun(ctx, run, s.cfg.MaxQueue); err != nil {
+		return nil, err
+	}
+	s.wakeDispatcher()
+	s.logger.Info("manual run queued", "task_id", task.ID, "run_id", run.ID)
+	return run, nil
+}
+
+func (s *Service) validateTask(task *model.Task) error {
+	if !taskNamePattern.MatchString(task.Name) {
+		return invalid("name", "name must be 1-64 characters using letters, numbers, dot, dash or underscore, and must not start with a dot")
+	}
+	if len(task.Description) > 4096 {
+		return invalid("description", "description must not exceed 4096 characters")
+	}
+	if task.Type != model.TaskTypeShell && task.Type != model.TaskTypeHTTP {
+		return invalid("type", "type must be shell or http")
+	}
+	if task.Timezone == "" {
+		task.Timezone = "UTC"
+	}
+	if _, err := time.LoadLocation(task.Timezone); err != nil {
+		return invalidSchedule("schedule.timezone", fmt.Sprintf("invalid timezone %q", task.Timezone))
+	}
+	switch task.ScheduleKind {
+	case model.ScheduleCron:
+		if strings.TrimSpace(task.CronExpr) == "" {
+			return invalidSchedule("schedule.cron", "cron expression is required")
+		}
+		if len(task.CronExpr) > 256 {
+			return invalidSchedule("schedule.cron", "cron expression is too long")
+		}
+		if _, err := schedule.ParseCron(task.CronExpr, time.UTC); err != nil {
+			return invalidSchedule("schedule.cron", err.Error())
+		}
+	case model.ScheduleInterval:
+		if task.IntervalSeconds < 1 || task.IntervalSeconds > 365*24*3600 {
+			return invalidSchedule("schedule.interval_seconds", "interval_seconds must be between 1 and 31536000")
+		}
+	case model.ScheduleOnce:
+		if task.RunAt == nil {
+			return invalidSchedule("schedule.run_at", "run_at is required for once schedules")
+		}
+	default:
+		return invalidSchedule("schedule.kind", "schedule kind must be cron, interval or once")
+	}
+	maxTimeout := int(s.cfg.MaxTimeout.Seconds())
+	if task.TimeoutSeconds < 1 || task.TimeoutSeconds > maxTimeout {
+		return invalid("timeout_seconds", fmt.Sprintf("timeout_seconds must be between 1 and %d", maxTimeout))
+	}
+	if task.MaxAttempts < 1 || task.MaxAttempts > 10 {
+		return invalid("max_attempts", "max_attempts must be between 1 and 10")
+	}
+	if task.RetryBackoffSeconds < 0 || task.RetryBackoffSeconds > 3600 {
+		return invalid("retry_backoff_seconds", "retry_backoff_seconds must be between 0 and 3600")
+	}
+	if task.JitterSeconds < 0 || task.JitterSeconds > 3600 {
+		return invalid("jitter_seconds", "jitter_seconds must be between 0 and 3600")
+	}
+	if task.ConcurrencyPolicy != model.ConcurrencyForbid && task.ConcurrencyPolicy != model.ConcurrencyAllow {
+		return invalid("concurrency_policy", "concurrency_policy must be forbid or allow")
+	}
+	if task.MisfirePolicy != model.MisfireSkip && task.MisfirePolicy != model.MisfireRunOnce {
+		return invalid("misfire_policy", "misfire_policy must be skip or run_once")
+	}
+	if len(task.Config) == 0 || string(task.Config) == "null" {
+		return invalid("config", "config is required")
+	}
+	if err := executor.ValidateConfig(task.Type, task.Config, s.cfg.WorkDir, s.cfg.HTTPAllowedHosts); err != nil {
+		return invalid("config", err.Error())
+	}
+	return nil
+}
+
+func (s *Service) computeNext(task *model.Task, now time.Time) (time.Time, error) {
+	sched, err := schedule.New(*task)
+	if err != nil {
+		return time.Time{}, invalidSchedule("schedule", err.Error())
+	}
+	next, err := sched.FirstAfter(now)
+	if err != nil {
+		return time.Time{}, invalidSchedule("schedule", err.Error())
+	}
+	return next.UTC(), nil
+}
+
+func newID() string {
+	id, err := uuid.NewV7()
+	if err != nil {
+		return uuid.NewString()
+	}
+	return id.String()
+}

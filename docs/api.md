@@ -1,0 +1,330 @@
+# tickd API 参考
+
+- Base URL：`http://127.0.0.1:8080`
+- API 前缀：`/api/v1`
+- Content-Type：`application/json; charset=utf-8`
+- 时间：RFC3339 UTC，例如 `2026-12-12T02:00:00Z`
+
+## 鉴权
+
+支持两种 Header：
+
+```http
+X-API-Key: <key>
+```
+
+或：
+
+```http
+Authorization: Bearer <key>
+```
+
+| 密钥 | 权限 |
+|---|---|
+| `TICKD_ADMIN_KEY` | 全部权限 |
+| `TICKD_OPERATOR_KEY` | 读取任务和运行、手动触发、取消运行、读取日志；不能创建、修改、删除、暂停/恢复任务 |
+
+认证失败按客户端 IP 限流。响应头 `X-Request-ID` 可用于排查。
+
+## 错误格式
+
+```json
+{
+  "error": {
+    "code": "invalid_schedule",
+    "message": "invalid cron expression",
+    "field": "schedule.cron",
+    "request_id": "d6a24a77-0366-4709-9b8e-91783f30ef27"
+  }
+}
+```
+
+| HTTP | code | 场景 |
+|---|---|---|
+| 400 | `invalid_request` | JSON 或字段不合法 |
+| 401 | `unauthorized` | 缺少或错误的密钥 |
+| 403 | `forbidden` | 密钥权限不足 |
+| 404 | `not_found` / `log_not_found` | 资源或日志不存在 |
+| 409 | `conflict` | 并发冲突、重名、任务正在运行、运行已结束 |
+| 409 | `queue_full` | 手动触发时队列已满 |
+| 413 | `payload_too_large` | 请求体超过 1 MiB |
+| 422 | `invalid_schedule` | cron、时区、run_at 不合法 |
+| 429 | `rate_limited` | 请求或认证失败过多 |
+| 500 | `internal` | 未预期错误 |
+| 503 | `shutting_down` | 进程正在停机 |
+
+## 任务对象
+
+```json
+{
+  "id": "01a26a7f-be79-761a-9563-e267d0b8f4f6",
+  "name": "backup",
+  "description": "每日全量备份",
+  "type": "shell",
+  "schedule": {
+    "kind": "cron",
+    "cron": "0 3 * * *",
+    "timezone": "Asia/Shanghai"
+  },
+  "config": {
+    "command": "./backup.sh --full"
+  },
+  "enabled": true,
+  "next_run_at": "2026-12-12T19:00:00Z",
+  "timeout_seconds": 1800,
+  "max_attempts": 3,
+  "retry_backoff_seconds": 60,
+  "jitter_seconds": 0,
+  "concurrency_policy": "forbid",
+  "misfire_policy": "skip",
+  "idempotent": false,
+  "created_at": "2026-12-12T10:00:00Z",
+  "updated_at": "2026-12-12T10:00:00Z"
+}
+```
+
+## 调度配置
+
+### cron
+
+```json
+{"kind": "cron", "cron": "0 3 * * *", "timezone": "Asia/Shanghai"}
+```
+
+标准 5 字段 cron（分钟级）。支持 `*`、范围、列表、步长和月份/星期名称；不接受 `@every` 等描述符。时区使用 IANA 名称，默认 `UTC`。
+
+### interval
+
+```json
+{"kind": "interval", "interval_seconds": 300, "timezone": "UTC"}
+```
+
+首次执行在创建后一个间隔；后续按计划时间推进，不随执行耗时漂移。
+
+### once
+
+```json
+{"kind": "once", "run_at": "2026-12-13T03:00:00Z"}
+```
+
+`run_at` 必须是未来时间。执行完成后任务自动禁用。
+
+## 任务接口
+
+### 创建任务
+
+`POST /api/v1/tasks`（管理员）
+
+```json
+{
+  "name": "backup",
+  "description": "每日全量备份",
+  "type": "shell",
+  "schedule": {"kind": "cron", "cron": "0 3 * * *", "timezone": "Asia/Shanghai"},
+  "config": {"command": "./backup.sh --full", "workdir": "/data/work/backup"},
+  "timeout_seconds": 1800,
+  "max_attempts": 3,
+  "retry_backoff_seconds": 60,
+  "jitter_seconds": 0,
+  "concurrency_policy": "forbid",
+  "misfire_policy": "skip",
+  "idempotent": false
+}
+```
+
+成功返回 `201` 和任务对象。
+
+字段：
+
+| 字段 | 必填 | 默认值 | 说明 |
+|---|---|---|---|
+| `name` | 是 | | 1~64 字符，字母/数字/`.`/`-`/`_`，不能以 `.` 开头 |
+| `type` | 是 | | `shell` 或 `http` |
+| `schedule` | 是 | | 见上文 |
+| `config` | 是 | | 见下文 |
+| `timeout_seconds` | 否 | `300` | 1 到 `TICKD_MAX_TIMEOUT` |
+| `max_attempts` | 否 | `1` | 1~10，包含首次执行 |
+| `retry_backoff_seconds` | 否 | `30` | 0~3600，指数退避基数 |
+| `jitter_seconds` | 否 | `0` | 0~3600 |
+| `concurrency_policy` | 否 | `forbid` | `forbid` / `allow` |
+| `misfire_policy` | 否 | `skip` | `skip` / `run_once` |
+| `idempotent` | 否 | `false` | 崩溃恢复时是否允许自动重试 |
+
+### 任务列表
+
+`GET /api/v1/tasks`
+
+查询参数：`enabled=true|false`、`type=shell|http`、`q=<name>`、`page`、`page_size`（最大 100）。
+
+```json
+{"items": [], "page": 1, "page_size": 20, "total": 0}
+```
+
+### 任务详情
+
+`GET /api/v1/tasks/{id}`
+
+### 修改任务
+
+`PATCH /api/v1/tasks/{id}`（管理员）
+
+请求体可以只包含要修改的字段，支持创建接口的全部字段以及 `enabled`。修改调度后会从当前时间重新计算 `next_run_at`，不会补跑旧周期。
+
+```json
+{
+  "timeout_seconds": 600,
+  "schedule": {"kind": "cron", "cron": "0 4 * * *", "timezone": "Asia/Shanghai"}
+}
+```
+
+### 删除任务
+
+`DELETE /api/v1/tasks/{id}`（管理员）
+
+软删除，返回 `204`。排队中的运行会被取消，运行中的任务允许结束。
+
+### 暂停 / 恢复
+
+- `POST /api/v1/tasks/{id}/pause`：停止未来调度，排队中的运行标记为 `skipped(task_disabled)`。
+- `POST /api/v1/tasks/{id}/resume`：从当前时间重算下一次，不补跑暂停期间。
+
+### 手动触发
+
+`POST /api/v1/tasks/{id}/run`
+
+返回 `202`：
+
+```json
+{"run_id": "01a26a80-6ccb-79dc-92f3-ec81f39a7178", "status": "queued"}
+```
+
+任务使用当前配置快照。`forbid` 策略下正在运行时返回 `409 conflict`；队列满返回 `409 queue_full`。已暂停任务允许手动触发。
+
+## 执行配置
+
+### Shell
+
+```json
+{
+  "command": "./backup.sh --full",
+  "workdir": "/data/work/backup",
+  "env": {"MODE": "full", "TOKEN": "${ENV:BACKUP_TOKEN}"},
+  "shell": "/bin/sh"
+}
+```
+
+- `command` 必填，通过 `<shell> -lc <command>` 执行。
+- `workdir` 必须在 `TICKD_WORK_DIR` 下；不存在时自动创建。
+- `shell` 默认 `/bin/sh`。
+- 支持 `${ENV:NAME}` 引用进程环境变量；缺失会直接失败。
+
+### HTTP
+
+```json
+{
+  "method": "POST",
+  "url": "https://example.com/hook",
+  "headers": {"Authorization": "Bearer ${ENV:HOOK_TOKEN}"},
+  "body": "{\"event\":\"tick\"}",
+  "expected_status": [200, 201, 204],
+  "follow_redirects": false,
+  "allow_private_networks": false
+}
+```
+
+- 默认期望 `200-299`。
+- 默认拒绝回环、私网、链路本地和保留地址；内网请求需显式设置 `allow_private_networks: true`。
+- `TICKD_HTTP_ALLOWED_HOSTS` 可进一步限制域名；`.example.com` 匹配其子域名。
+- 默认不跟随重定向；开启后最多 5 跳，每一跳都重新检查地址。
+- 响应体最多记录 64 KiB。
+
+## 运行接口
+
+### 运行列表
+
+`GET /api/v1/runs`
+
+查询参数：`task_id`、`status`、`trigger`、`from`、`to`（RFC3339）、`page`、`page_size`。
+
+### 运行详情
+
+`GET /api/v1/runs/{id}`
+
+```json
+{
+  "id": "01a26a80-5887-70f5-8cca-5575822c636e",
+  "task_id": "01a26a80-4ce5-76af-b13e-9aba0eec5580",
+  "task_name": "hello",
+  "task_type": "shell",
+  "trigger": "schedule",
+  "status": "succeeded",
+  "attempt": 1,
+  "scheduled_at": "2026-12-12T13:45:25Z",
+  "started_at": "2026-12-12T13:45:25Z",
+  "finished_at": "2026-12-12T13:45:25Z",
+  "duration_ms": 6,
+  "exit_code": 0,
+  "misfire": false,
+  "log_available": true,
+  "log_size": 291,
+  "log_truncated": false,
+  "created_at": "2026-12-12T13:45:25Z"
+}
+```
+
+状态：`queued`、`running`、`succeeded`、`failed`、`timed_out`、`canceled`、`skipped`、`interrupted`。
+
+### 日志 tail
+
+`GET /api/v1/runs/{id}/log?tail_lines=200`
+
+返回 `text/plain`。`tail_lines` 默认 200，最大 5000；日志不存在返回 `404 log_not_found`。
+
+### 取消运行
+
+`POST /api/v1/runs/{id}/cancel`
+
+- 排队中：直接取消，返回 `200`。
+- 运行中：请求取消，返回 `202`；最终状态为 `canceled`。
+- 已终态：返回 `409 conflict`。
+- 取消后不进入重试。
+
+## 系统接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/healthz` | 进程存活 |
+| GET | `/readyz` | 数据库可读且调度器心跳正常 |
+| GET | `/metrics` | Prometheus 文本格式 |
+
+`/metrics` 未鉴权，应只允许内网访问。
+
+## curl 示例
+
+```bash
+export API=http://127.0.0.1:8080
+export KEY='<admin key>'
+
+# 创建任务
+curl -s -X POST "$API/api/v1/tasks" \
+  -H "X-API-Key: $KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "hello",
+    "type": "shell",
+    "schedule": {"kind": "interval", "interval_seconds": 60},
+    "config": {"command": "echo hello"}
+  }'
+
+# 手动触发
+curl -s -X POST "$API/api/v1/tasks/<task-id>/run" -H "X-API-Key: $KEY"
+
+# 查看运行
+curl -s "$API/api/v1/runs?task_id=<task-id>" -H "X-API-Key: $KEY"
+
+# 查看日志
+curl -s "$API/api/v1/runs/<run-id>/log?tail_lines=100" -H "X-API-Key: $KEY"
+
+# 取消
+curl -s -X POST "$API/api/v1/runs/<run-id>/cancel" -H "X-API-Key: $KEY"
+```

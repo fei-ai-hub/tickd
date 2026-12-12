@@ -1,0 +1,742 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"tickd/internal/model"
+)
+
+const runSelect = `SELECT
+		id, task_id, task_name, task_type, trigger, status, attempt, retry_of_run_id,
+		scheduled_at, started_at, finished_at, duration_ms, exit_code, http_status,
+		error, reason, misfire, config_snapshot_json, log_path, log_size,
+		log_truncated, cancel_requested, created_at
+		FROM task_runs`
+
+// GetRun fetches a run by ID.
+func (s *SQLiteStore) GetRun(ctx context.Context, id string) (*model.TaskRun, error) {
+	row := s.db.QueryRowContext(ctx, runSelect+` WHERE id = ?`, id)
+	run, err := scanRun(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return run, err
+}
+
+// ListRuns returns a paginated run listing.
+func (s *SQLiteStore) ListRuns(ctx context.Context, filter RunFilter) (Page[model.TaskRun], error) {
+	filter.Page, filter.PageSize = normalizePage(filter.Page, filter.PageSize)
+	where := []string{"1 = 1"}
+	args := make([]any, 0, 6)
+	if filter.TaskID != "" {
+		where = append(where, "task_id = ?")
+		args = append(args, filter.TaskID)
+	}
+	if filter.Status != "" {
+		where = append(where, "status = ?")
+		args = append(args, filter.Status)
+	}
+	if filter.Trigger != "" {
+		where = append(where, "trigger = ?")
+		args = append(args, filter.Trigger)
+	}
+	if filter.From != nil {
+		where = append(where, "created_at >= ?")
+		args = append(args, timeToMillis(*filter.From))
+	}
+	if filter.To != nil {
+		where = append(where, "created_at <= ?")
+		args = append(args, timeToMillis(*filter.To))
+	}
+	clause := strings.Join(where, " AND ")
+
+	var total int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_runs WHERE `+clause, args...).Scan(&total); err != nil {
+		return Page[model.TaskRun]{}, fmt.Errorf("count runs: %w", err)
+	}
+	rows, err := s.db.QueryContext(ctx, runSelect+` WHERE `+clause+` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+		append(args, filter.PageSize, (filter.Page-1)*filter.PageSize)...)
+	if err != nil {
+		return Page[model.TaskRun]{}, fmt.Errorf("list runs: %w", err)
+	}
+	defer rows.Close()
+	items := make([]model.TaskRun, 0, filter.PageSize)
+	for rows.Next() {
+		run, err := scanRun(rows)
+		if err != nil {
+			return Page[model.TaskRun]{}, fmt.Errorf("scan run: %w", err)
+		}
+		items = append(items, *run)
+	}
+	if err := rows.Err(); err != nil {
+		return Page[model.TaskRun]{}, fmt.Errorf("list runs: %w", err)
+	}
+	return Page[model.TaskRun]{Items: items, Total: total, Page: filter.Page, PageSize: filter.PageSize}, nil
+}
+
+// EnqueueScheduledRun atomically advances a task schedule and records its run.
+func (s *SQLiteStore) EnqueueScheduledRun(ctx context.Context, taskID string, expectedNext time.Time, next *time.Time, enabled bool, run *model.TaskRun, maxQueue int) (bool, model.RunStatus, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, "", fmt.Errorf("begin schedule run: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE tasks SET next_run_at = ?, enabled = ?
+		WHERE id = ? AND enabled = 1 AND deleted_at IS NULL AND next_run_at = ?`,
+		nullTimeMillis(next), boolToInt(enabled), taskID, timeToMillis(expectedNext))
+	if err != nil {
+		tx.Rollback()
+		return false, "", fmt.Errorf("advance task schedule: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		tx.Rollback()
+		return false, "", fmt.Errorf("advance task schedule: %w", err)
+	}
+	if affected == 0 {
+		tx.Rollback()
+		return false, "", nil
+	}
+
+	queued, err := countQueuedTx(ctx, tx)
+	if err != nil {
+		tx.Rollback()
+		return false, "", err
+	}
+	if queued >= maxQueue {
+		run.Status = model.RunSkipped
+		run.Reason = "queue_full"
+		run.FinishedAt = timePtr(run.CreatedAt)
+		run.DurationMS = 0
+	} else {
+		run.Status = model.RunQueued
+	}
+	if err := insertRunTx(ctx, tx, run); err != nil {
+		tx.Rollback()
+		return false, "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, "", fmt.Errorf("commit scheduled run: %w", err)
+	}
+	return true, run.Status, nil
+}
+
+// CreateManualRun queues an explicit run, enforcing overlap and queue limits.
+func (s *SQLiteStore) CreateManualRun(ctx context.Context, run *model.TaskRun, maxQueue int) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin manual run: %w", err)
+	}
+	var (
+		deletedAt   sql.NullInt64
+		concurrency string
+	)
+	err = tx.QueryRowContext(ctx,
+		`SELECT deleted_at, concurrency_policy FROM tasks WHERE id = ?`, run.TaskID).Scan(&deletedAt, &concurrency)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && deletedAt.Valid) {
+		tx.Rollback()
+		return ErrNotFound
+	}
+	if err != nil {
+		tx.Rollback()
+		return fmt.Errorf("load task for manual run: %w", err)
+	}
+	if model.ConcurrencyPolicy(concurrency) == model.ConcurrencyForbid {
+		var running int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM task_runs WHERE task_id = ? AND status = 'running'`, run.TaskID).Scan(&running); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("count running runs: %w", err)
+		}
+		if running > 0 {
+			tx.Rollback()
+			return ErrOverlap
+		}
+	}
+	queued, err := countQueuedTx(ctx, tx)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	if queued >= maxQueue {
+		tx.Rollback()
+		return ErrQueueFull
+	}
+	run.Status = model.RunQueued
+	if err := insertRunTx(ctx, tx, run); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit manual run: %w", err)
+	}
+	return nil
+}
+
+// CreateRetryRun queues a retry if the task is still active. The caller owns
+// retry policy; this method only enforces deletion/disable and queue limits.
+func (s *SQLiteStore) CreateRetryRun(ctx context.Context, run *model.TaskRun, maxQueue int) (bool, model.RunStatus, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, "", fmt.Errorf("begin retry run: %w", err)
+	}
+	var enabled int
+	var deletedAt sql.NullInt64
+	err = tx.QueryRowContext(ctx,
+		`SELECT enabled, deleted_at FROM tasks WHERE id = ?`, run.TaskID).Scan(&enabled, &deletedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		tx.Rollback()
+		return false, "", nil
+	}
+	if err != nil {
+		tx.Rollback()
+		return false, "", fmt.Errorf("load task for retry: %w", err)
+	}
+	if deletedAt.Valid || enabled == 0 {
+		tx.Rollback()
+		return false, "", nil
+	}
+	queued, err := countQueuedTx(ctx, tx)
+	if err != nil {
+		tx.Rollback()
+		return false, "", err
+	}
+	if queued >= maxQueue {
+		run.Status = model.RunSkipped
+		run.Reason = "queue_full"
+		run.FinishedAt = timePtr(run.CreatedAt)
+		run.DurationMS = 0
+	} else {
+		run.Status = model.RunQueued
+	}
+	if err := insertRunTx(ctx, tx, run); err != nil {
+		tx.Rollback()
+		return false, "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, "", fmt.Errorf("commit retry run: %w", err)
+	}
+	return true, run.Status, nil
+}
+
+// ClaimNextRun claims the oldest due queued run for execution. Runs belonging
+// to deleted tasks or overlapping forbidden runs are marked skipped inline.
+func (s *SQLiteStore) ClaimNextRun(ctx context.Context, now time.Time) (*model.TaskRun, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin claim run: %w", err)
+	}
+	defer tx.Rollback()
+
+	for attempts := 0; attempts < 100; attempts++ {
+		row := tx.QueryRowContext(ctx, `
+			SELECT r.id, r.task_id, r.task_name, r.task_type, r.trigger, r.status,
+			       r.attempt, r.retry_of_run_id, r.scheduled_at, r.started_at,
+			       r.finished_at, r.duration_ms, r.exit_code, r.http_status,
+			       r.error, r.reason, r.misfire, r.config_snapshot_json,
+			       r.log_path, r.log_size, r.log_truncated, r.cancel_requested,
+			       r.created_at, t.deleted_at, t.enabled
+			FROM task_runs r JOIN tasks t ON t.id = r.task_id
+			WHERE r.status = 'queued' AND r.scheduled_at <= ?
+			ORDER BY r.scheduled_at ASC, r.created_at ASC
+			LIMIT 1`, timeToMillis(now))
+		run, deletedAt, enabled, err := scanClaimedRun(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			if err := tx.Commit(); err != nil {
+				return nil, fmt.Errorf("commit claim run: %w", err)
+			}
+			return nil, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("claim run: %w", err)
+		}
+
+		if deletedAt.Valid {
+			if err := markSkippedTx(ctx, tx, run.ID, "task_deleted", now); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if enabled == 0 && run.Trigger != model.TriggerManual {
+			if err := markSkippedTx(ctx, tx, run.ID, "task_disabled", now); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if run.CancelRequested {
+			if err := markCanceledTx(ctx, tx, run.ID, "manual_cancel", now); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		var snapshot model.RunSnapshot
+		if err := json.Unmarshal(run.ConfigSnapshot, &snapshot); err != nil {
+			if err := markSkippedTx(ctx, tx, run.ID, "invalid_snapshot", now); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if snapshot.ConcurrencyPolicy == "" {
+			snapshot.ConcurrencyPolicy = model.ConcurrencyForbid
+		}
+		if snapshot.ConcurrencyPolicy == model.ConcurrencyForbid {
+			var running int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM task_runs WHERE task_id = ? AND status = 'running'`, run.TaskID).Scan(&running); err != nil {
+				return nil, fmt.Errorf("count running runs: %w", err)
+			}
+			if running > 0 {
+				if err := markSkippedTx(ctx, tx, run.ID, "overlap", now); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
+		res, err := tx.ExecContext(ctx, `
+			UPDATE task_runs SET status = 'running', started_at = ?
+			WHERE id = ? AND status = 'queued'`, timeToMillis(now), run.ID)
+		if err != nil {
+			return nil, fmt.Errorf("mark run running: %w", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return nil, fmt.Errorf("mark run running: %w", err)
+		}
+		if affected != 1 {
+			continue
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("commit claim run: %w", err)
+		}
+		run.Status = model.RunRunning
+		run.StartedAt = timePtr(now)
+		return run, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit claim run: %w", err)
+	}
+	return nil, nil
+}
+
+// FinishRun writes the terminal state of a running attempt.
+func (s *SQLiteStore) FinishRun(ctx context.Context, runID string, finish RunFinish) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE task_runs SET
+			status = ?, finished_at = ?, duration_ms = ?, exit_code = ?,
+			http_status = ?, error = ?, reason = ?, log_path = ?, log_size = ?, log_truncated = ?
+		WHERE id = ? AND status = 'running'`,
+		string(finish.Status), timeToMillis(finish.FinishedAt), finish.DurationMS,
+		nullIntPtr(finish.ExitCode), nullIntPtr(finish.HTTPStatus), finish.Error, finish.Reason,
+		finish.LogPath, finish.LogSize, boolToInt(finish.LogTruncated), runID)
+	if err != nil {
+		return fmt.Errorf("finish run: %w", err)
+	}
+	return nil
+}
+
+// RequestCancel cancels a queued run or requests cancellation of a running one.
+func (s *SQLiteStore) RequestCancel(ctx context.Context, runID string, now time.Time) (model.RunStatus, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", fmt.Errorf("begin cancel run: %w", err)
+	}
+	defer tx.Rollback()
+
+	var status string
+	err = tx.QueryRowContext(ctx, `SELECT status FROM task_runs WHERE id = ?`, runID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("load run for cancel: %w", err)
+	}
+	switch model.RunStatus(status) {
+	case model.RunQueued:
+		if err := markCanceledTx(ctx, tx, runID, "manual_cancel", now); err != nil {
+			return "", err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", fmt.Errorf("commit cancel run: %w", err)
+		}
+		return model.RunCanceled, nil
+	case model.RunRunning:
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE task_runs SET cancel_requested = 1 WHERE id = ?`, runID); err != nil {
+			return "", fmt.Errorf("request run cancellation: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return "", fmt.Errorf("commit cancel request: %w", err)
+		}
+		return model.RunRunning, nil
+	default:
+		return "", ErrConflict
+	}
+}
+
+// RecoverRunning marks runs left running by a previous process as interrupted
+// and returns them for optional idempotent retry scheduling.
+func (s *SQLiteStore) RecoverRunning(ctx context.Context, now time.Time) ([]model.TaskRun, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin recovery: %w", err)
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, runSelect+` WHERE status = 'running'`)
+	if err != nil {
+		return nil, fmt.Errorf("list running runs: %w", err)
+	}
+	var runs []model.TaskRun
+	for rows.Next() {
+		run, err := scanRun(rows)
+		if err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan running run: %w", err)
+		}
+		runs = append(runs, *run)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close running runs: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list running runs: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE task_runs
+		SET status = 'interrupted', finished_at = ?,
+		    duration_ms = CASE WHEN started_at IS NULL THEN 0 ELSE ? - started_at END,
+		    reason = 'process_restart'
+		WHERE status = 'running'`, timeToMillis(now), timeToMillis(now)); err != nil {
+		return nil, fmt.Errorf("mark interrupted runs: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit recovery: %w", err)
+	}
+	return runs, nil
+}
+
+// MarkRunningInterrupted records runs still running at shutdown as interrupted.
+func (s *SQLiteStore) MarkRunningInterrupted(ctx context.Context, reason string, now time.Time) (int, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE task_runs
+		SET status = 'interrupted', finished_at = ?, reason = ?,
+		    duration_ms = CASE WHEN started_at IS NULL THEN 0 ELSE ? - started_at END
+		WHERE status = 'running'`, timeToMillis(now), reason, timeToMillis(now))
+	if err != nil {
+		return 0, fmt.Errorf("mark interrupted runs: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("mark interrupted runs: %w", err)
+	}
+	return int(affected), nil
+}
+
+// CountQueued returns the number of queued runs.
+func (s *SQLiteStore) CountQueued(ctx context.Context) (int, error) {
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_runs WHERE status = 'queued'`).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count queued runs: %w", err)
+	}
+	return count, nil
+}
+
+// CountRunning returns the number of running runs.
+func (s *SQLiteStore) CountRunning(ctx context.Context) (int, error) {
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_runs WHERE status = 'running'`).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count running runs: %w", err)
+	}
+	return count, nil
+}
+
+// CountRunningByTask returns the number of running runs for one task.
+func (s *SQLiteStore) CountRunningByTask(ctx context.Context, taskID string) (int, error) {
+	var count int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM task_runs WHERE task_id = ? AND status = 'running'`, taskID).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count running runs for task: %w", err)
+	}
+	return count, nil
+}
+
+// CountTasks returns the number of active tasks, optionally filtered by
+// enabled state.
+func (s *SQLiteStore) CountTasks(ctx context.Context, enabled *bool) (int, error) {
+	query := `SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL`
+	args := []any{}
+	if enabled != nil {
+		query += ` AND enabled = ?`
+		args = append(args, boolToInt(*enabled))
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count tasks: %w", err)
+	}
+	return count, nil
+}
+
+// PurgeRuns deletes terminal runs older than cutoff or beyond maxPerTask and
+// returns their relative log paths. A zero cutoff disables age-based deletion.
+func (s *SQLiteStore) PurgeRuns(ctx context.Context, cutoff time.Time, maxPerTask, limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	if maxPerTask < 1 {
+		maxPerTask = 1
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin purge runs: %w", err)
+	}
+	defer tx.Rollback()
+
+	query := `
+		SELECT id, log_path FROM task_runs
+		WHERE status NOT IN ('queued', 'running') AND finished_at IS NOT NULL`
+	args := []any{}
+	if !cutoff.IsZero() {
+		query += ` AND (finished_at < ? OR id IN (
+			SELECT id FROM (
+				SELECT id, ROW_NUMBER() OVER (
+					PARTITION BY task_id ORDER BY created_at DESC, id DESC
+				) AS rn
+				FROM task_runs WHERE status NOT IN ('queued', 'running')
+			) ranked WHERE ranked.rn > ?
+		))`
+		args = append(args, timeToMillis(cutoff), maxPerTask)
+	} else {
+		query += ` AND id IN (
+			SELECT id FROM (
+				SELECT id, ROW_NUMBER() OVER (
+					PARTITION BY task_id ORDER BY created_at DESC, id DESC
+				) AS rn
+				FROM task_runs WHERE status NOT IN ('queued', 'running')
+			) ranked WHERE ranked.rn > ?
+		)`
+		args = append(args, maxPerTask)
+	}
+	query += ` ORDER BY finished_at ASC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("select purge runs: %w", err)
+	}
+	var ids []string
+	var paths []string
+	for rows.Next() {
+		var id, path string
+		if err := rows.Scan(&id, &path); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan purge run: %w", err)
+		}
+		ids = append(ids, id)
+		paths = append(paths, path)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close purge runs: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("select purge runs: %w", err)
+	}
+	if len(ids) == 0 {
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("commit purge runs: %w", err)
+		}
+		return nil, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	deleteArgs := make([]any, len(ids))
+	for i, id := range ids {
+		deleteArgs[i] = id
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM task_runs WHERE id IN (`+placeholders+`)`, deleteArgs...); err != nil {
+		return nil, fmt.Errorf("delete purge runs: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit purge runs: %w", err)
+	}
+	return paths, nil
+}
+
+// RunExists reports whether a run ID is still present.
+func (s *SQLiteStore) RunExists(ctx context.Context, id string) (bool, error) {
+	var exists int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM task_runs WHERE id = ?`, id).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check run exists: %w", err)
+	}
+	return true, nil
+}
+
+func insertRunTx(ctx context.Context, tx *sql.Tx, run *model.TaskRun) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO task_runs (
+			id, task_id, task_name, task_type, trigger, status, attempt,
+			retry_of_run_id, scheduled_at, started_at, finished_at, duration_ms,
+			exit_code, http_status, error, reason, misfire, config_snapshot_json,
+			log_path, log_size, log_truncated, cancel_requested, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		run.ID, run.TaskID, run.TaskName, string(run.TaskType), string(run.Trigger),
+		string(run.Status), run.Attempt, run.RetryOfRunID, timeToMillis(run.ScheduledAt),
+		nullTimeMillis(run.StartedAt), nullTimeMillis(run.FinishedAt), run.DurationMS,
+		nullIntPtr(run.ExitCode), nullIntPtr(run.HTTPStatus), run.Error, run.Reason,
+		boolToInt(run.Misfire), string(run.ConfigSnapshot), run.LogPath, run.LogSize,
+		boolToInt(run.LogTruncated), boolToInt(run.CancelRequested), timeToMillis(run.CreatedAt),
+	)
+	return mapConstraintError(err)
+}
+
+func countQueuedTx(ctx context.Context, tx *sql.Tx) (int, error) {
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_runs WHERE status = 'queued'`).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count queued runs: %w", err)
+	}
+	return count, nil
+}
+
+func markSkippedTx(ctx context.Context, tx *sql.Tx, runID, reason string, now time.Time) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE task_runs SET status = 'skipped', reason = ?, finished_at = ?, duration_ms = 0
+		WHERE id = ? AND status = 'queued'`, reason, timeToMillis(now), runID)
+	if err != nil {
+		return fmt.Errorf("mark run skipped: %w", err)
+	}
+	return nil
+}
+
+func markCanceledTx(ctx context.Context, tx *sql.Tx, runID, reason string, now time.Time) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE task_runs SET status = 'canceled', reason = ?, finished_at = ?, duration_ms = 0
+		WHERE id = ? AND status = 'queued'`, reason, timeToMillis(now), runID)
+	if err != nil {
+		return fmt.Errorf("mark run canceled: %w", err)
+	}
+	return nil
+}
+
+func scanRun(scanner rowScanner) (*model.TaskRun, error) {
+	var (
+		run          model.TaskRun
+		taskType     string
+		trigger      string
+		status       string
+		retryOf      sql.NullString
+		scheduledAt  int64
+		startedAt    sql.NullInt64
+		finishedAt   sql.NullInt64
+		exitCode     sql.NullInt64
+		httpStatus   sql.NullInt64
+		misfire      int
+		snapshot     string
+		logTruncated int
+		cancelReq    int
+		createdAt    int64
+	)
+	err := scanner.Scan(
+		&run.ID, &run.TaskID, &run.TaskName, &taskType, &trigger, &status, &run.Attempt,
+		&retryOf, &scheduledAt, &startedAt, &finishedAt, &run.DurationMS, &exitCode,
+		&httpStatus, &run.Error, &run.Reason, &misfire, &snapshot, &run.LogPath,
+		&run.LogSize, &logTruncated, &cancelReq, &createdAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	run.TaskType = model.TaskType(taskType)
+	run.Trigger = model.RunTrigger(trigger)
+	run.Status = model.RunStatus(status)
+	run.RetryOfRunID = nullStringPtr(retryOf)
+	run.ScheduledAt = timeFromMillis(scheduledAt)
+	run.StartedAt = timePtrFromNull(startedAt)
+	run.FinishedAt = timePtrFromNull(finishedAt)
+	run.ExitCode = intPtrFromNull(exitCode)
+	run.HTTPStatus = intPtrFromNull(httpStatus)
+	run.Misfire = misfire != 0
+	run.ConfigSnapshot = json.RawMessage(snapshot)
+	run.LogTruncated = logTruncated != 0
+	run.CancelRequested = cancelReq != 0
+	run.CreatedAt = timeFromMillis(createdAt)
+	return &run, nil
+}
+
+func scanClaimedRun(scanner rowScanner) (*model.TaskRun, sql.NullInt64, int, error) {
+	var (
+		run          model.TaskRun
+		taskType     string
+		trigger      string
+		status       string
+		retryOf      sql.NullString
+		scheduledAt  int64
+		startedAt    sql.NullInt64
+		finishedAt   sql.NullInt64
+		exitCode     sql.NullInt64
+		httpStatus   sql.NullInt64
+		misfire      int
+		snapshot     string
+		logTruncated int
+		cancelReq    int
+		createdAt    int64
+		deletedAt    sql.NullInt64
+		enabled      int
+	)
+	err := scanner.Scan(
+		&run.ID, &run.TaskID, &run.TaskName, &taskType, &trigger, &status, &run.Attempt,
+		&retryOf, &scheduledAt, &startedAt, &finishedAt, &run.DurationMS, &exitCode,
+		&httpStatus, &run.Error, &run.Reason, &misfire, &snapshot, &run.LogPath,
+		&run.LogSize, &logTruncated, &cancelReq, &createdAt, &deletedAt, &enabled,
+	)
+	if err != nil {
+		return nil, sql.NullInt64{}, 0, err
+	}
+	run.TaskType = model.TaskType(taskType)
+	run.Trigger = model.RunTrigger(trigger)
+	run.Status = model.RunStatus(status)
+	run.RetryOfRunID = nullStringPtr(retryOf)
+	run.ScheduledAt = timeFromMillis(scheduledAt)
+	run.StartedAt = timePtrFromNull(startedAt)
+	run.FinishedAt = timePtrFromNull(finishedAt)
+	run.ExitCode = intPtrFromNull(exitCode)
+	run.HTTPStatus = intPtrFromNull(httpStatus)
+	run.Misfire = misfire != 0
+	run.ConfigSnapshot = json.RawMessage(snapshot)
+	run.LogTruncated = logTruncated != 0
+	run.CancelRequested = cancelReq != 0
+	run.CreatedAt = timeFromMillis(createdAt)
+	return &run, deletedAt, enabled, nil
+}
+
+func nullIntPtr(v *int) any {
+	if v == nil {
+		return nil
+	}
+	return *v
+}
+
+func intPtrFromNull(v sql.NullInt64) *int {
+	if !v.Valid {
+		return nil
+	}
+	value := int(v.Int64)
+	return &value
+}
+
+func nullStringPtr(v sql.NullString) *string {
+	if !v.Valid {
+		return nil
+	}
+	return &v.String
+}
+
+func timePtr(t time.Time) *time.Time {
+	return &t
+}

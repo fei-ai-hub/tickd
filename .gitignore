@@ -1,0 +1,9 @@
+.env
+/bin/
+/data/
+/tickd
+*.db
+*.db-wal
+*.db-shm
+*.db.lock
+coverage.out

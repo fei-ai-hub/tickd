@@ -1,0 +1,188 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"time"
+
+	"tickd/internal/model"
+)
+
+type scheduleRequest struct {
+	Kind            string `json:"kind"`
+	Cron            string `json:"cron,omitempty"`
+	IntervalSeconds *int   `json:"interval_seconds,omitempty"`
+	RunAt           string `json:"run_at,omitempty"`
+	Timezone        string `json:"timezone,omitempty"`
+}
+
+type createTaskRequest struct {
+	Name                string          `json:"name"`
+	Description         string          `json:"description,omitempty"`
+	Type                string          `json:"type"`
+	Schedule            scheduleRequest `json:"schedule"`
+	Config              json.RawMessage `json:"config"`
+	TimeoutSeconds      *int            `json:"timeout_seconds,omitempty"`
+	MaxAttempts         *int            `json:"max_attempts,omitempty"`
+	RetryBackoffSeconds *int            `json:"retry_backoff_seconds,omitempty"`
+	JitterSeconds       *int            `json:"jitter_seconds,omitempty"`
+	ConcurrencyPolicy   *string         `json:"concurrency_policy,omitempty"`
+	MisfirePolicy       *string         `json:"misfire_policy,omitempty"`
+	Idempotent          *bool           `json:"idempotent,omitempty"`
+}
+
+type patchTaskRequest struct {
+	Name                *string          `json:"name,omitempty"`
+	Description         *string          `json:"description,omitempty"`
+	Type                *string          `json:"type,omitempty"`
+	Schedule            *scheduleRequest `json:"schedule,omitempty"`
+	Config              *json.RawMessage `json:"config,omitempty"`
+	TimeoutSeconds      *int             `json:"timeout_seconds,omitempty"`
+	MaxAttempts         *int             `json:"max_attempts,omitempty"`
+	RetryBackoffSeconds *int             `json:"retry_backoff_seconds,omitempty"`
+	JitterSeconds       *int             `json:"jitter_seconds,omitempty"`
+	ConcurrencyPolicy   *string          `json:"concurrency_policy,omitempty"`
+	MisfirePolicy       *string          `json:"misfire_policy,omitempty"`
+	Idempotent          *bool            `json:"idempotent,omitempty"`
+	Enabled             *bool            `json:"enabled,omitempty"`
+}
+
+type scheduleDTO struct {
+	Kind            string  `json:"kind"`
+	Cron            string  `json:"cron,omitempty"`
+	IntervalSeconds *int    `json:"interval_seconds,omitempty"`
+	RunAt           *string `json:"run_at,omitempty"`
+	Timezone        string  `json:"timezone,omitempty"`
+}
+
+type taskDTO struct {
+	ID                  string          `json:"id"`
+	Name                string          `json:"name"`
+	Description         string          `json:"description"`
+	Type                model.TaskType  `json:"type"`
+	Schedule            scheduleDTO     `json:"schedule"`
+	Config              json.RawMessage `json:"config"`
+	Enabled             bool            `json:"enabled"`
+	NextRunAt           *string         `json:"next_run_at"`
+	TimeoutSeconds      int             `json:"timeout_seconds"`
+	MaxAttempts         int             `json:"max_attempts"`
+	RetryBackoffSeconds int             `json:"retry_backoff_seconds"`
+	JitterSeconds       int             `json:"jitter_seconds"`
+	ConcurrencyPolicy   string          `json:"concurrency_policy"`
+	MisfirePolicy       string          `json:"misfire_policy"`
+	Idempotent          bool            `json:"idempotent"`
+	CreatedAt           string          `json:"created_at"`
+	UpdatedAt           string          `json:"updated_at"`
+}
+
+type taskListResponse struct {
+	Items    []taskDTO `json:"items"`
+	Page     int       `json:"page"`
+	PageSize int       `json:"page_size"`
+	Total    int       `json:"total"`
+}
+
+type runDTO struct {
+	ID           string  `json:"id"`
+	TaskID       string  `json:"task_id"`
+	TaskName     string  `json:"task_name"`
+	TaskType     string  `json:"task_type"`
+	Trigger      string  `json:"trigger"`
+	Status       string  `json:"status"`
+	Attempt      int     `json:"attempt"`
+	RetryOfRunID *string `json:"retry_of_run_id,omitempty"`
+	ScheduledAt  string  `json:"scheduled_at"`
+	StartedAt    *string `json:"started_at,omitempty"`
+	FinishedAt   *string `json:"finished_at,omitempty"`
+	DurationMS   int64   `json:"duration_ms"`
+	ExitCode     *int    `json:"exit_code,omitempty"`
+	HTTPStatus   *int    `json:"http_status,omitempty"`
+	Error        string  `json:"error,omitempty"`
+	Reason       string  `json:"reason,omitempty"`
+	Misfire      bool    `json:"misfire"`
+	LogAvailable bool    `json:"log_available"`
+	LogSize      int64   `json:"log_size"`
+	LogTruncated bool    `json:"log_truncated"`
+	CreatedAt    string  `json:"created_at"`
+}
+
+type runListResponse struct {
+	Items    []runDTO `json:"items"`
+	Page     int      `json:"page"`
+	PageSize int      `json:"page_size"`
+	Total    int      `json:"total"`
+}
+
+type runIDResponse struct {
+	RunID  string `json:"run_id"`
+	Status string `json:"status,omitempty"`
+}
+
+func taskToDTO(task *model.Task) taskDTO {
+	dto := taskDTO{
+		ID:                  task.ID,
+		Name:                task.Name,
+		Description:         task.Description,
+		Type:                task.Type,
+		Config:              task.Config,
+		Enabled:             task.Enabled,
+		NextRunAt:           formatTimePtr(task.NextRunAt),
+		TimeoutSeconds:      task.TimeoutSeconds,
+		MaxAttempts:         task.MaxAttempts,
+		RetryBackoffSeconds: task.RetryBackoffSeconds,
+		JitterSeconds:       task.JitterSeconds,
+		ConcurrencyPolicy:   string(task.ConcurrencyPolicy),
+		MisfirePolicy:       string(task.MisfirePolicy),
+		Idempotent:          task.Idempotent,
+		CreatedAt:           formatTime(task.CreatedAt),
+		UpdatedAt:           formatTime(task.UpdatedAt),
+		Schedule: scheduleDTO{
+			Kind:     string(task.ScheduleKind),
+			Cron:     task.CronExpr,
+			RunAt:    formatTimePtr(task.RunAt),
+			Timezone: task.Timezone,
+		},
+	}
+	if task.ScheduleKind == model.ScheduleInterval {
+		seconds := task.IntervalSeconds
+		dto.Schedule.IntervalSeconds = &seconds
+	}
+	return dto
+}
+
+func runToDTO(run *model.TaskRun) runDTO {
+	return runDTO{
+		ID:           run.ID,
+		TaskID:       run.TaskID,
+		TaskName:     run.TaskName,
+		TaskType:     string(run.TaskType),
+		Trigger:      string(run.Trigger),
+		Status:       string(run.Status),
+		Attempt:      run.Attempt,
+		RetryOfRunID: run.RetryOfRunID,
+		ScheduledAt:  formatTime(run.ScheduledAt),
+		StartedAt:    formatTimePtr(run.StartedAt),
+		FinishedAt:   formatTimePtr(run.FinishedAt),
+		DurationMS:   run.DurationMS,
+		ExitCode:     run.ExitCode,
+		HTTPStatus:   run.HTTPStatus,
+		Error:        run.Error,
+		Reason:       run.Reason,
+		Misfire:      run.Misfire,
+		LogAvailable: run.LogPath != "",
+		LogSize:      run.LogSize,
+		LogTruncated: run.LogTruncated,
+		CreatedAt:    formatTime(run.CreatedAt),
+	}
+}
+
+func formatTime(t time.Time) string {
+	return t.UTC().Format(time.RFC3339)
+}
+
+func formatTimePtr(t *time.Time) *string {
+	if t == nil {
+		return nil
+	}
+	value := formatTime(*t)
+	return &value
+}

@@ -1,0 +1,306 @@
+package config
+
+import (
+	"fmt"
+	"log/slog"
+	"math"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config holds runtime configuration loaded from TICKD_* environment variables.
+type Config struct {
+	HTTPAddr string
+	DBPath   string
+	LogDir   string
+	WorkDir  string
+
+	AdminKey    string
+	OperatorKey string
+
+	LogLevel  slog.Level
+	LogFormat string
+
+	MaxWorkers     int
+	MaxQueue       int
+	DefaultTimeout time.Duration
+	MaxTimeout     time.Duration
+	MisfireGrace   time.Duration
+
+	ShutdownTimeout time.Duration
+	RetentionDays   int
+	MaxRunsPerTask  int
+	LogMaxBytes     int64
+
+	AlertWebhookURL    string
+	AlertWebhookSecret string
+	AlertTimeout       time.Duration
+	AlertOnInterrupted bool
+
+	RateLimitRPS     float64
+	RateLimitBurst   int
+	AuthFailureLimit int
+	TrustedProxies   []string
+
+	HTTPAllowedHosts []string
+}
+
+// Load reads and validates configuration from the environment.
+func Load() (Config, error) {
+	adminKey, err := loadSecret("TICKD_ADMIN_KEY", "TICKD_ADMIN_KEY_FILE")
+	if err != nil {
+		return Config{}, err
+	}
+	if len(adminKey) < 32 {
+		return Config{}, fmt.Errorf("TICKD_ADMIN_KEY must be at least 32 characters")
+	}
+
+	operatorKey, err := loadSecret("TICKD_OPERATOR_KEY", "TICKD_OPERATOR_KEY_FILE")
+	if err != nil {
+		return Config{}, err
+	}
+	if operatorKey != "" && len(operatorKey) < 32 {
+		return Config{}, fmt.Errorf("TICKD_OPERATOR_KEY must be at least 32 characters")
+	}
+	if operatorKey != "" && operatorKey == adminKey {
+		return Config{}, fmt.Errorf("TICKD_OPERATOR_KEY must differ from TICKD_ADMIN_KEY")
+	}
+
+	cfg := Config{
+		HTTPAddr:           strings.TrimSpace(getenv("TICKD_HTTP_ADDR", ":8080")),
+		DBPath:             strings.TrimSpace(getenv("TICKD_DB_PATH", "./data/tickd.db")),
+		LogDir:             strings.TrimSpace(getenv("TICKD_LOG_DIR", "./data/logs")),
+		WorkDir:            strings.TrimSpace(getenv("TICKD_WORK_DIR", "./data/work")),
+		AdminKey:           adminKey,
+		OperatorKey:        operatorKey,
+		LogFormat:          strings.ToLower(strings.TrimSpace(getenv("TICKD_LOG_FORMAT", "text"))),
+		RetentionDays:      0,
+		RateLimitRPS:       0,
+		RateLimitBurst:     0,
+		AlertOnInterrupted: true,
+	}
+	if cfg.HTTPAddr == "" {
+		return Config{}, fmt.Errorf("TICKD_HTTP_ADDR must not be empty")
+	}
+	if cfg.DBPath == "" || cfg.LogDir == "" || cfg.WorkDir == "" {
+		return Config{}, fmt.Errorf("TICKD_DB_PATH, TICKD_LOG_DIR and TICKD_WORK_DIR must not be empty")
+	}
+	if cfg.LogFormat != "text" && cfg.LogFormat != "json" {
+		return Config{}, fmt.Errorf("TICKD_LOG_FORMAT must be \"text\" or \"json\", got %q", cfg.LogFormat)
+	}
+
+	level := slog.LevelInfo
+	if err := level.UnmarshalText([]byte(strings.ToUpper(strings.TrimSpace(getenv("TICKD_LOG_LEVEL", "info"))))); err != nil {
+		return Config{}, fmt.Errorf("invalid TICKD_LOG_LEVEL: %w", err)
+	}
+	cfg.LogLevel = level
+
+	if cfg.MaxWorkers, err = parseInt("TICKD_MAX_WORKERS", "4", 1, 1024); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxQueue, err = parseInt("TICKD_MAX_QUEUE", "1000", 1, 1_000_000); err != nil {
+		return Config{}, err
+	}
+	if cfg.DefaultTimeout, err = parseDuration("TICKD_DEFAULT_TIMEOUT", "300s"); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxTimeout, err = parseDuration("TICKD_MAX_TIMEOUT", "3600s"); err != nil {
+		return Config{}, err
+	}
+	if cfg.DefaultTimeout > cfg.MaxTimeout {
+		return Config{}, fmt.Errorf("TICKD_DEFAULT_TIMEOUT must not exceed TICKD_MAX_TIMEOUT")
+	}
+	if cfg.MisfireGrace, err = parseDuration("TICKD_MISFIRE_GRACE", "60s"); err != nil {
+		return Config{}, err
+	}
+	if cfg.ShutdownTimeout, err = parseDuration("TICKD_SHUTDOWN_TIMEOUT", "30s"); err != nil {
+		return Config{}, err
+	}
+	if cfg.ShutdownTimeout < 10*time.Second {
+		return Config{}, fmt.Errorf("TICKD_SHUTDOWN_TIMEOUT must be at least 10s")
+	}
+
+	if cfg.RetentionDays, err = parseInt("TICKD_RETENTION_DAYS", "30", 0, 3650); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxRunsPerTask, err = parseInt("TICKD_MAX_RUNS_PER_TASK", "1000", 1, 1_000_000); err != nil {
+		return Config{}, err
+	}
+
+	cfg.LogMaxBytes, err = parseInt64("TICKD_LOG_MAX_BYTES", "10485760", 1024, 1<<30)
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg.AlertWebhookURL = strings.TrimSpace(getenv("TICKD_ALERT_WEBHOOK_URL", ""))
+	cfg.AlertWebhookSecret = strings.TrimSpace(getenv("TICKD_ALERT_WEBHOOK_SECRET", ""))
+	if cfg.AlertWebhookURL != "" {
+		u, err := url.Parse(cfg.AlertWebhookURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return Config{}, fmt.Errorf("TICKD_ALERT_WEBHOOK_URL must be an absolute http or https URL")
+		}
+	}
+	if cfg.AlertTimeout, err = parseDuration("TICKD_ALERT_TIMEOUT", "10s"); err != nil {
+		return Config{}, err
+	}
+	cfg.AlertOnInterrupted, err = parseBool("TICKD_ALERT_ON_INTERRUPTED", true)
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg.RateLimitRPS, err = parseFloat("TICKD_RATE_LIMIT_RPS", "20")
+	if err != nil {
+		return Config{}, err
+	}
+	if cfg.RateLimitRPS < 0 {
+		return Config{}, fmt.Errorf("TICKD_RATE_LIMIT_RPS must not be negative")
+	}
+	if cfg.RateLimitBurst, err = parseInt("TICKD_RATE_LIMIT_BURST", "40", 0, 1_000_000); err != nil {
+		return Config{}, err
+	}
+	if cfg.RateLimitRPS > 0 && cfg.RateLimitBurst == 0 {
+		return Config{}, fmt.Errorf("TICKD_RATE_LIMIT_BURST must be positive when rate limiting is enabled")
+	}
+	if cfg.AuthFailureLimit, err = parseInt("TICKD_AUTH_FAILURE_LIMIT", "10", 0, 10000); err != nil {
+		return Config{}, err
+	}
+
+	cfg.TrustedProxies, err = parseTrustedProxies(getenv("TICKD_TRUSTED_PROXIES", ""))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.HTTPAllowedHosts = parseList(getenv("TICKD_HTTP_ALLOWED_HOSTS", ""))
+
+	// Normalize paths so task workdir containment checks and log paths are
+	// stable regardless of how the process was started.
+	if cfg.DBPath, err = filepath.Abs(cfg.DBPath); err != nil {
+		return Config{}, fmt.Errorf("resolve TICKD_DB_PATH: %w", err)
+	}
+	if cfg.LogDir, err = filepath.Abs(cfg.LogDir); err != nil {
+		return Config{}, fmt.Errorf("resolve TICKD_LOG_DIR: %w", err)
+	}
+	if cfg.WorkDir, err = filepath.Abs(cfg.WorkDir); err != nil {
+		return Config{}, fmt.Errorf("resolve TICKD_WORK_DIR: %w", err)
+	}
+
+	return cfg, nil
+}
+
+func loadSecret(keyEnv, fileEnv string) (string, error) {
+	value := strings.TrimSpace(os.Getenv(keyEnv))
+	path := strings.TrimSpace(os.Getenv(fileEnv))
+	if value != "" && path != "" {
+		return "", fmt.Errorf("%s and %s are mutually exclusive", keyEnv, fileEnv)
+	}
+	if path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return "", fmt.Errorf("read %s: %w", fileEnv, err)
+		}
+		value = strings.TrimSpace(string(data))
+	}
+	return value, nil
+}
+
+func parseInt(key, fallback string, min, max int) (int, error) {
+	raw := strings.TrimSpace(getenv(key, fallback))
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s: %w", key, err)
+	}
+	if value < min || value > max {
+		return 0, fmt.Errorf("%s must be between %d and %d", key, min, max)
+	}
+	return value, nil
+}
+
+func parseInt64(key, fallback string, min, max int64) (int64, error) {
+	raw := strings.TrimSpace(getenv(key, fallback))
+	value, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s: %w", key, err)
+	}
+	if value < min || value > max {
+		return 0, fmt.Errorf("%s must be between %d and %d", key, min, max)
+	}
+	return value, nil
+}
+
+func parseFloat(key, fallback string) (float64, error) {
+	raw := strings.TrimSpace(getenv(key, fallback))
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s: %w", key, err)
+	}
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, fmt.Errorf("invalid %s: must be a finite number", key)
+	}
+	return value, nil
+}
+
+func parseBool(key string, fallback bool) (bool, error) {
+	raw := strings.TrimSpace(getenv(key, strconv.FormatBool(fallback)))
+	value, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("invalid %s: %w", key, err)
+	}
+	return value, nil
+}
+
+func parseDuration(key, fallback string) (time.Duration, error) {
+	d, err := time.ParseDuration(strings.TrimSpace(getenv(key, fallback)))
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s: %w", key, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%s must be positive", key)
+	}
+	return d, nil
+}
+
+func parseList(raw string) []string {
+	var values []string
+	seen := make(map[string]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		value := strings.TrimSpace(part)
+		if value == "" {
+			continue
+		}
+		key := strings.ToLower(value)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		values = append(values, value)
+	}
+	return values
+}
+
+func parseTrustedProxies(raw string) ([]string, error) {
+	var proxies []string
+	for _, part := range strings.Split(raw, ",") {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		if net.ParseIP(entry) == nil {
+			if _, _, err := net.ParseCIDR(entry); err != nil {
+				return nil, fmt.Errorf("invalid TICKD_TRUSTED_PROXIES entry %q: must be an IP address or CIDR", entry)
+			}
+		}
+		proxies = append(proxies, entry)
+	}
+	return proxies, nil
+}
+
+func getenv(key, fallback string) string {
+	if v, ok := os.LookupEnv(key); ok {
+		return v
+	}
+	return fallback
+}

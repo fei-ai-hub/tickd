@@ -1,0 +1,1008 @@
+# tickd 定时任务执行系统设计方案
+
+| 项 | 内容 |
+|---|---|
+| 状态 | v0.1 实现版 |
+| 版本 | v0.1.0 |
+| 日期 | 2026-12-12 |
+| 项目 | tickd（独立项目） |
+| 阶段 | 已实现，随代码提交 |
+
+---
+
+## 0. 摘要
+
+- **定位**：单机自托管的定时任务服务，API 优先，独立项目。
+- **能力**：Shell / HTTP 任务，cron / interval / once 调度，超时、重试、并发控制、手动触发、取消、运行历史和日志。
+- **可靠性**：SQLite 作为持久队列，调度与执行解耦；重启后恢复队列，运行中崩溃默认标记为 `interrupted`，不自动重跑非幂等任务。
+- **运维**：单容器 Compose，SQLite + 本地日志，通用 Webhook 告警，Prometheus 指标。
+- **安全边界**：能创建 Shell 任务等同于容器内任意命令执行，API 必须限制在内网并妥善保管密钥。
+- **首版不做**：多节点、多租户、DAG（暂定，暂不排期）；Web UI 放到 v0.2，首版只提供 API。
+
+## 1. 背景与目标
+
+当前机器上的定时任务主要散落在 crontab 和各类脚本里，存在以下问题：
+
+- 任务定义分散，没有统一入口，修改和排查依赖登录机器。
+- 执行结果不可见，失败后只能靠翻日志或人工发现。
+- 没有超时、重试、并发控制和运行历史。
+- 进程重启或机器重启后，无法判断哪些任务执行到一半。
+
+tickd 的目标是提供一个**单机自托管、API 优先**的定时任务执行系统：
+
+- 统一管理任务定义和调度周期。
+- 每次执行都有状态、耗时、退出码和日志。
+- 支持 Shell 命令和 HTTP 请求两类任务。
+- 具备超时、重试、并发控制、错过触发处理和崩溃恢复。
+- 单容器部署，数据落本地 SQLite，零外部依赖。
+- 失败可通过通用 Webhook 告警，不绑定特定通知系统。
+
+## 2. 范围
+
+### 2.1 v1 包含
+
+- 任务类型：`shell`、`http`
+- 调度方式：5 字段 cron、固定间隔、一次性
+- 任务时区、错过触发（misfire）策略
+- 任务级并发策略、全局 worker 池、队列上限
+- 单次执行超时、失败重试与指数退避
+- 手动触发、暂停/恢复、取消运行
+- 运行历史、日志文件、日志尾部查询
+- 历史数据与日志的定期清理
+- API Key 鉴权、请求限流、审计日志
+- 通用 Webhook 告警，支持 HMAC 签名
+- Prometheus 指标、健康检查、优雅停机
+- Docker Compose 单容器部署，镜像固定版本
+
+### 2.2 v1 不包含
+
+- 多节点调度、选主、分布式锁、故障转移
+- exactly-once 语义；DAG/任务依赖/工作流编排暂定，不纳入当前版本
+- 多租户与细粒度 RBAC
+- 秒级 cron（固定间隔任务可以到秒级）
+- 内置 Web 管理界面（v0.2 计划提供；v1 只提供 API）
+- 指定容器/镜像内执行任务（v1 只在 tickd 容器内执行）
+- 跨机器分发任务
+
+## 3. 技术选型
+
+| 项 | 选择 | 理由 |
+|---|---|---|
+| 语言 | Go 1.27 | 单二进制、并发模型适合调度、部署简单 |
+| HTTP 框架 | Gin | 与现有项目风格一致，中间件生态成熟 |
+| 数据库 | SQLite（modernc.org/sqlite，WAL） | 单机零依赖，事务可靠，纯 Go 驱动 |
+| 日志 | 标准库 `log/slog` | 结构化 JSON，无额外依赖 |
+| Cron 解析 | `robfig/cron/v3` | 成熟稳定，支持时区 |
+| 指标 | `prometheus/client_golang` | 标准 Prometheus 文本格式 |
+| ID | UUIDv7 | 可按时间排序，便于分页和排查 |
+| 部署 | Docker Compose，固定镜像 tag | 符合现有部署规范 |
+
+这是一个**独立项目**：独立目录、独立进程、独立数据库，不依赖 notify-hub 的代码或数据。告警只定义通用 Webhook 契约；如果部署环境里有 notify-hub，可以由使用方自行把 Webhook 接到 notify-hub 的接收渠道。
+
+## 4. 总体架构
+
+```text
+                      ┌──────────────────────────────┐
+ API Clients ────────►│ HTTP API (Gin)               │
+                      │ 鉴权 / 限流 / 任务 CRUD      │
+                      └──────────────┬───────────────┘
+                                     │
+                          Task Service / Run Service
+                                     │
+          ┌──────────────────────────┼──────────────────────────┐
+          ▼                          ▼                          ▼
+   Scheduler (1s tick)        Dispatcher                 Maintenance
+   到期任务 -> queued          queued -> running          清理 / 告警投递
+          │                          │
+          └────────────┬─────────────┘
+                       ▼
+                 SQLite (WAL)
+                       │
+              data/logs/<run_id>.log
+```
+
+组件职责：
+
+- **API 层**：任务与运行的增删改查、手动触发、取消、日志查询。
+- **Task/Run Service**：参数校验、状态机约束、事务边界。
+- **Scheduler**：轮询到期任务，在事务内生成 `queued` 运行记录并推进 `next_run_at`。
+- **Dispatcher**：从数据库领取 `queued` 运行，按并发策略交给 worker 执行。
+- **Executor**：Shell 与 HTTP 两种执行器，向上返回统一结果。
+- **Maintenance**：历史清理、Webhook 告警投递、孤儿日志清理。
+- **SQLite**：任务、运行记录和状态的唯一事实来源；日志正文写在文件系统。
+
+调度与执行解耦，进程重启后 `queued` 运行可以继续被领取，`running` 运行按崩溃恢复规则处理。
+
+## 5. 关键设计决策
+
+| # | 决策 | 说明 | 主要备选方案 |
+|---|---|---|---|
+| D1 | 数据库作为唯一事实来源和持久队列 | 调度、状态流转、崩溃恢复都依赖 DB | 内存队列，重启丢任务 |
+| D2 | 单实例 + 数据目录文件锁 | SQLite 单写者，避免双实例重复调度 | 多实例 + Postgres + 选主 |
+| D3 | 调度与执行解耦 | Scheduler 只写 `queued`，Dispatcher 负责执行 | 调度协程直接执行，易阻塞 |
+| D4 | 每次尝试一条运行记录 | 重试历史清晰，日志按次独立 | 单条记录多个 attempt，日志混杂 |
+| D5 | 崩溃时 `running` 转为 `interrupted`，默认不自动重跑 | 避免副作用重复；幂等任务可显式配置重试 | 一律自动重跑，可能重复副作用 |
+| D6 | API 优先，Web UI 放到 v0.2 | 首版降低复杂度和攻击面；UI 与 API 同源部署，复用同一套 API | 同步实现 UI |
+| D7 | 通用 Webhook 告警 | 独立项目不绑定 notify-hub | 直接调用 notify-hub API |
+| D8 | Shell 使用独立进程组，两级信号终止 | 保证子进程被清理，避免孤儿进程 | 只 kill 父进程 |
+| D9 | 时间统一存 UTC，调度按任务时区计算 | 避免跨时区和夏令时歧义 | 全部存本地时间 |
+| D10 | Web UI 使用同源会话认证 | 浏览器登录后使用 HttpOnly Cookie + CSRF，不把 API Key 放进 localStorage | 前端保存 API Key |
+
+## 6. 详细设计
+
+### 6.1 领域模型
+
+**Task（任务）**
+
+任务定义和调度配置，包含：
+
+- 基本信息：名称、描述、类型、启用状态。
+- 调度配置：cron / interval / once，时区，misfire 策略。
+- 执行配置：Shell 命令或 HTTP 请求参数。
+- 运行约束：超时、最大尝试次数、退避、并发策略、jitter。
+- 调度状态：`next_run_at`。
+
+任务配置在生成运行记录时做快照写入运行记录；已排队和运行中的任务都不受后续编辑影响。
+
+**Run（运行）**
+
+一次具体执行。每次重试生成一条新的 Run，`attempt` 递增，`retry_of_run_id` 指向被重试的运行。
+
+**Schedule（调度）**
+
+三种调度方式：
+
+| kind | 配置 | 说明 |
+|---|---|---|
+| `cron` | `cron` + `timezone` | 标准 5 字段 cron，分钟级 |
+| `interval` | `interval_seconds` | 固定间隔，最小 1 秒，按计划时间推进防漂移 |
+| `once` | `run_at` | 一次性任务，执行完成后自动禁用 |
+
+**Executor（执行器）**
+
+统一接口，输入运行上下文，输出退出码 / HTTP 状态码 / 错误，日志写入指定 writer。
+
+### 6.2 调度器
+
+调度器每秒执行一次 tick，也支持 API 修改任务后主动唤醒。
+
+单次 tick 流程：
+
+```text
+now = clock.Now()
+tasks = SELECT * FROM tasks
+        WHERE enabled = 1 AND deleted_at IS NULL AND next_run_at <= now
+        ORDER BY next_run_at
+        LIMIT 100
+
+for task in tasks:
+    due = task.next_run_at
+    latest = 从 due 开始，找到 <= now 的最近一次计划时间
+    lag = now - due
+
+    decision = 不执行
+    if lag <= misfire_grace:
+        decision = 执行(scheduled_at=latest, misfire=false)
+    else if task.misfire_policy == "run_once":
+        decision = 执行(scheduled_at=latest, misfire=true)
+        // 多个错过的周期合并为最近一次
+    // "skip" 策略保持不执行
+
+    next = 第一个 > now 的计划时间
+    transaction:
+        UPDATE tasks SET next_run_at = next
+        WHERE id = task.id AND next_run_at = task.next_run_at
+        // CAS 失败说明已被其他流程修改，回滚并跳过
+
+        if decision == 执行:
+            if queued_count >= max_queue:
+                INSERT task_runs(status='skipped', reason='queue_full', ...)
+            else:
+                INSERT task_runs(status='queued', ...)
+    commit
+```
+
+关键点：
+
+- `next_run_at` 从**计划时间**推进，不是从当前时间推进，避免长期漂移。
+- 停机错过多个周期时只补最近一次，绝不重放全部周期，避免恢复瞬间雪崩。
+- 回溯计算设有最大迭代次数；超出后直接按 `skip` 处理并记录日志。
+- 所有到期任务的处理放在短事务内，使用 `BEGIN IMMEDIATE` + CAS 更新，避免重复调度。
+- 队列上限在入队时检查；达到上限的到期运行记为 `skipped(queue_full)`，不进入待执行队列。
+- 单实例通过数据目录上的文件锁保证；第二个实例启动失败并退出。该机制要求数据目录位于本地文件系统，不支持 NFS。
+- 调度器每秒 tick 是精度上限；cron 本身是分钟级，interval 最小 1 秒。
+
+**下次时间计算**
+
+- cron：在任务时区内用 `schedule.Next` 计算；夏令时不存在的时间跳过，重复的时间只保留一次。
+- interval：`latest + interval`，循环直到大于 `now`。
+- once：没有下一次，执行完成后 `next_run_at = NULL` 并禁用任务。
+
+**任务变更语义**
+
+| 操作 | 行为 |
+|---|---|
+| 创建 cron 任务 | `next_run_at` = 当前时间之后的下一个 cron 点 |
+| 创建 interval 任务 | 首次执行在 `now + interval` |
+| 创建 once 任务 | `run_at` 必须大于当前时间，否则返回 422 |
+| 修改调度 | 立即按新调度重算下一次，不补跑旧周期 |
+| 暂停 | `enabled = 0`，不再产生计划运行；已排队运行标记为 `skipped` |
+| 恢复 | `enabled = 1`，按当前时间重算下一次，不补跑暂停期间 |
+| 删除 | 软删除；排队和重试中的运行标记 `canceled`，运行中的允许结束；Dispatcher 若仍领取到，标记 `skipped(task_deleted)` |
+| 手动触发已暂停任务 | 允许，属于显式操作，仍受并发策略限制 |
+
+### 6.3 运行状态机
+
+```text
+queued ──► running ──► succeeded
+                    ├─► failed
+                    ├─► timed_out
+                    └─► canceled
+
+queued ──► skipped        （并发冲突 / 队列满 / 任务暂停或删除）
+queued ──► canceled       （排队期间人工取消或任务删除）
+running ─► interrupted    （进程崩溃，启动恢复时写入）
+```
+
+状态说明：
+
+| 状态 | 含义 |
+|---|---|
+| `queued` | 已生成，等待 worker |
+| `running` | 已领取，进程或请求执行中 |
+| `succeeded` | Shell 退出码为 0 / HTTP 状态码符合预期 |
+| `failed` | 执行完成但结果不符合预期 |
+| `timed_out` | 超过任务超时时间被终止 |
+| `canceled` | 人工取消，或任务删除导致排队运行取消 |
+| `skipped` | 未执行，原因写入 `reason`（overlap、queue_full、task_disabled 等） |
+| `interrupted` | 进程崩溃或强制停机导致状态不明，默认不自动重跑 |
+
+状态流转只允许上述方向；终态不可修改。所有状态变更都带 `finished_at` / `duration_ms`。
+
+### 6.4 Dispatcher 与并发控制
+
+Dispatcher 是单协程，负责全局决策，worker 只执行：
+
+```text
+for {
+    等待空闲 worker 槽位
+    transaction (BEGIN IMMEDIATE):
+        取最早的一条 queued 运行
+        if 运行对应任务已删除:
+            mark skipped(reason=task_deleted)
+            continue
+        if 运行触发不是 manual and 任务已暂停:
+            mark skipped(reason=task_disabled)
+            continue
+        if 运行快照的 concurrency_policy == "forbid" and 该任务已有 running:
+            mark skipped(reason=overlap)
+            continue
+        UPDATE task_runs SET status='running', started_at=now
+        WHERE id=? AND status='queued'
+    commit
+    if affected == 1:
+        go worker(run)
+}
+```
+
+- 使用 `BEGIN IMMEDIATE` 事务领取，`UPDATE ... WHERE status='queued'` 影响行数为 1 才执行，避免重复领取。
+- 全局 worker 数默认 4，可配置。
+- 每个任务默认 `forbid`：同一任务不允许重叠执行，重叠时跳过并记录原因。
+- `allow`：允许同一任务并发执行，仍受全局 worker 上限约束。
+- 队列上限默认 1000，在**入队时**检查；达到上限的到期运行记为 `skipped(queue_full)`，避免无限堆积。
+- 手动触发时如果 `forbid` 且任务正在运行，API 预检查返回 409；Dispatcher 仍保留二次检查作为兜底。
+- 可选 jitter：生成运行记录时把 0~N 秒随机偏移加到 `scheduled_at`，`next_run_at` 保留 cron/interval 基准；Dispatcher 只领取 `scheduled_at <= now` 的运行，不阻塞 worker，也不改变调度基准。
+- Worker 顶层执行 `recover`；执行器 panic 记录为 `failed` 并写入日志，不允许拖垮整个进程。
+
+### 6.5 Shell 执行器
+
+配置示例：
+
+```json
+{
+  "command": "./backup.sh --full",
+  "workdir": "/data/work",
+  "env": {
+    "MODE": "full",
+    "API_TOKEN": "${ENV:BACKUP_API_TOKEN}"
+  },
+  "shell": "/bin/sh"
+}
+```
+
+执行规则：
+
+- 使用 `<shell> -lc <command>` 执行，默认 `/bin/sh`，可配置为 `/bin/bash`。
+- 合并任务 env 与进程 env；任务 env 优先。
+- 工作目录默认 `/data/work`，必须位于 `TICKD_WORK_DIR` 之下；不存在的子目录在执行前自动创建。`TICKD_WORK_DIR` 本身由服务启动时创建。
+- 使用独立进程组：`SysProcAttr.Setpgid = true`。
+- 超时或取消时先向整个进程组发送 `SIGTERM`，宽限 5 秒后发送 `SIGKILL`。
+- stdout 和 stderr 合并写入运行日志文件。
+- 成功条件：退出码为 0。
+- 退出码、启动失败、信号终止信息写入运行记录。
+
+安全说明：Shell 执行器本质上允许管理员在容器内执行任意命令，API Key 等同于容器内的命令执行权限，必须按高敏感凭据管理。
+
+### 6.6 HTTP 执行器
+
+配置示例：
+
+```json
+{
+  "method": "POST",
+  "url": "https://example.com/hook",
+  "headers": {
+    "Content-Type": "application/json",
+    "Authorization": "Bearer ${ENV:HOOK_TOKEN}"
+  },
+  "body": "{\"event\":\"tick\"}",
+  "expected_status": [200, 201, 204],
+  "follow_redirects": false,
+  "allow_private_networks": false
+}
+```
+
+执行规则：
+
+- 默认期望状态码为 `200-299`，可显式配置列表。
+- 默认不跟随重定向；开启后最多跟随 5 次，且每一跳都重新做 SSRF 检查。
+- 响应体最多读取 64 KiB 写入日志，超出部分截断并标记。
+- 超时覆盖连接、读取和重定向全过程。
+- 成功条件：最终状态码在期望列表中。
+- 失败分类：
+  - 传输错误、DNS 失败、连接超时：可重试。
+  - `429`、`5xx`：可重试。
+  - 其他非期望 `4xx`：不可重试。
+- SSRF 防护：
+  - 默认拒绝回环、私网、链路本地、组播、保留地址。
+  - 在自定义 `DialContext` 中对解析后的 IP 做检查，防止 DNS rebinding。
+  - 可配置 host 白名单；`allow_private_networks` 只能由管理员在任务配置中显式开启。
+  - 重定向后的目标同样检查。
+- TLS 证书默认严格校验；v1 不提供“跳过证书校验”选项。需要私有 CA 时通过容器挂载 CA 文件并配置系统信任。
+
+### 6.7 超时、重试与退避
+
+- 每次尝试独立计时，默认超时 300 秒，任务可配置，硬上限默认 3600 秒。
+- 最大尝试次数默认 1（即不重试），可配置。
+- 重试只针对 `failed`、`timed_out` 和可重试的 HTTP 失败；`canceled` 不重试。
+- 退避公式：`min(max_backoff, base * 2^(attempt-1))`，叠加 0~20% 随机抖动。
+- 重试生成新的 `queued` 运行，`attempt = 上一次 + 1`，`retry_of_run_id` 指向上一跳。
+- 重试沿用上一跳运行的配置快照，不读取最新任务配置，保证同一轮重试的语义一致。
+- 重试与 cron 下一次计划触发相互独立；如果同时到期，仍按任务并发策略处理。
+- 暂停任务时，已排队的运行（含重试）立即标记为 `skipped(task_disabled)`；运行中的任务允许结束。
+
+### 6.8 日志
+
+- 每次运行一个日志文件：`data/logs/YYYY/MM/DD/<run_id>.log`。
+- 文件头写入运行元信息：run_id、task_id、attempt、开始时间。
+- stdout/stderr 原样追加；HTTP 执行器写入请求摘要（不含敏感 Header）和响应体摘要。
+- 单文件默认上限 10 MiB，超出后写入截断标记并停止写入，`log_truncated = 1`。
+- 数据库只存相对路径、大小、截断标记和错误摘要，不存日志正文。
+- API 支持按行 tail，默认 200 行，最大 5000 行；不支持全文检索。
+- 日志可能包含业务敏感信息，日志读取权限仅授予管理员和运维密钥。
+- 磁盘写满或日志写入失败时，运行标记为 `failed`，错误摘要写入 `error` 字段。
+- 清理运行记录时同步删除日志文件；启动时清理“数据库无记录且超过 24 小时”的孤儿日志。
+
+### 6.9 崩溃恢复与优雅停机
+
+**启动恢复**
+
+1. 获取数据目录文件锁；失败则退出。
+2. 执行数据库迁移。
+3. 将所有 `running` 运行标记为 `interrupted`，记录恢复时间。
+4. 如果任务配置了 `idempotent = true` 且未超过 `max_attempts`，为 `interrupted` 运行创建一次重试；否则保持终态，等待人工处理。
+5. 启动 Scheduler、Dispatcher、Maintenance。
+6. `queued` 运行保持原状，由 Dispatcher 继续领取。
+
+**语义说明**
+
+- 调度触发语义为 at-least-once：数据库提交后即使进程崩溃，运行记录仍然存在。
+- 执行语义对 `interrupted` 为 at-most-once：无法确认是否已执行，默认不自动重跑，避免重复副作用。
+- 需要自动恢复的非幂等任务，应把业务逻辑设计成幂等，或显式配置 `idempotent = true`。
+
+**优雅停机**
+
+1. 停止接受新 HTTP 请求（返回 503），停止调度新任务。
+2. 等待运行中的 worker，最长 `shutdown_timeout`（默认 30 秒）。
+3. 超时后取消剩余运行：Shell 进程组发 `SIGTERM`，5 秒后 `SIGKILL`；HTTP 取消请求上下文。
+4. 将未完成运行标记为 `interrupted`，写 `reason = shutdown`。
+5. 关闭数据库，释放文件锁。
+
+Compose 的 `stop_grace_period` 必须大于 `shutdown_timeout` 加上进程终止宽限。
+
+### 6.10 历史清理
+
+Maintenance 每小时执行一次：
+
+- 删除 `finished_at` 早于 `now - retention_days` 的终态运行，默认保留 30 天。
+- 每个任务最多保留 `max_runs_per_task` 条终态运行，默认 1000 条。
+- 永不删除 `queued` 和 `running`。
+- 先删除数据库记录，再删除日志文件；文件删除失败由孤儿清理兜底。
+- 启动时做一次孤儿日志清理。
+- 清理操作记录日志和指标，单次删除分批进行，避免长事务阻塞调度。
+
+### 6.11 Webhook 告警
+
+告警是**尽力而为**，不阻塞任务状态流转。
+
+触发条件：
+
+- 运行最终失败（`failed` / `timed_out` 且重试耗尽），事件名 `run_failed`。
+- 运行被标记为 `interrupted`，事件名 `run_interrupted`，由 `TICKD_ALERT_ON_INTERRUPTED` 控制，默认开启。
+- v0.2 可选：任务连续失败 N 次。
+
+请求格式：
+
+```json
+{
+  "event": "run_failed",
+  "occurred_at": "2026-12-12T10:00:00Z",
+  "task": {
+    "id": "0193...",
+    "name": "backup",
+    "type": "shell"
+  },
+  "run": {
+    "id": "0193...",
+    "status": "failed",
+    "attempt": 3,
+    "exit_code": 1,
+    "duration_ms": 1234,
+    "misfire": false
+  },
+  "log_tail": "最后 4 KiB 日志"
+}
+```
+
+- 使用 `POST`，`Content-Type: application/json`。
+- 配置 `alert_webhook_secret` 时，增加 `X-Tickd-Timestamp` 和 `X-Tickd-Signature`：
+  - 签名内容：`timestamp + "." + body`
+  - 算法：HMAC-SHA256，十六进制输出
+  - 接收方应校验时间戳偏差（建议 5 分钟）防重放。
+- 投递失败重试 3 次，指数退避；仍失败则丢弃并记录日志和指标，不无限重试。
+- 告警队列有上限，满时丢弃最旧告警并计数。
+
+## 7. 数据模型
+
+数据库使用 SQLite，开启 WAL、外键和 busy timeout。所有时间字段为 UTC 毫秒时间戳，API 输出 RFC3339 UTC 字符串。
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+PRAGMA synchronous = NORMAL;
+
+CREATE TABLE schema_migrations (
+    version     INTEGER PRIMARY KEY,
+    applied_at  INTEGER NOT NULL
+);
+
+CREATE TABLE tasks (
+    id                      TEXT PRIMARY KEY,
+    name                    TEXT NOT NULL,
+    description             TEXT NOT NULL DEFAULT '',
+    type                    TEXT NOT NULL CHECK (type IN ('shell', 'http')),
+    config_json             TEXT NOT NULL,
+    schedule_kind           TEXT NOT NULL CHECK (schedule_kind IN ('cron', 'interval', 'once')),
+    cron_expr               TEXT,
+    interval_seconds        INTEGER,
+    run_at                  INTEGER,
+    timezone                TEXT NOT NULL DEFAULT 'UTC',
+    enabled                 INTEGER NOT NULL DEFAULT 1,
+    next_run_at             INTEGER,
+    misfire_policy          TEXT NOT NULL DEFAULT 'skip'
+                            CHECK (misfire_policy IN ('skip', 'run_once')),
+    concurrency_policy      TEXT NOT NULL DEFAULT 'forbid'
+                            CHECK (concurrency_policy IN ('forbid', 'allow')),
+    timeout_seconds         INTEGER NOT NULL DEFAULT 300,
+    max_attempts            INTEGER NOT NULL DEFAULT 1,
+    retry_backoff_seconds   INTEGER NOT NULL DEFAULT 30,
+    jitter_seconds          INTEGER NOT NULL DEFAULT 0,
+    idempotent              INTEGER NOT NULL DEFAULT 0,
+    created_at              INTEGER NOT NULL,
+    updated_at              INTEGER NOT NULL,
+    deleted_at              INTEGER
+);
+
+CREATE UNIQUE INDEX ux_tasks_active_name
+    ON tasks(name) WHERE deleted_at IS NULL;
+
+CREATE INDEX ix_tasks_due
+    ON tasks(next_run_at) WHERE enabled = 1 AND deleted_at IS NULL;
+
+CREATE TABLE task_runs (
+    id                    TEXT PRIMARY KEY,
+    task_id               TEXT NOT NULL REFERENCES tasks(id),
+    task_name             TEXT NOT NULL,
+    task_type             TEXT NOT NULL CHECK (task_type IN ('shell', 'http')),
+    trigger               TEXT NOT NULL CHECK (trigger IN ('schedule', 'manual', 'retry')),
+    status                TEXT NOT NULL CHECK (status IN (
+                              'queued', 'running', 'succeeded', 'failed',
+                              'timed_out', 'canceled', 'skipped', 'interrupted')),
+    attempt               INTEGER NOT NULL DEFAULT 1,
+    retry_of_run_id       TEXT REFERENCES task_runs(id) ON DELETE SET NULL,
+    scheduled_at          INTEGER NOT NULL,
+    started_at            INTEGER,
+    finished_at           INTEGER,
+    duration_ms           INTEGER NOT NULL DEFAULT 0,
+    exit_code             INTEGER,
+    http_status           INTEGER,
+    error                 TEXT NOT NULL DEFAULT '',
+    reason                TEXT NOT NULL DEFAULT '',
+    misfire               INTEGER NOT NULL DEFAULT 0,
+    config_snapshot_json  TEXT NOT NULL,
+    log_path              TEXT NOT NULL DEFAULT '',
+    log_size              INTEGER NOT NULL DEFAULT 0,
+    log_truncated         INTEGER NOT NULL DEFAULT 0,
+    cancel_requested      INTEGER NOT NULL DEFAULT 0,
+    created_at            INTEGER NOT NULL
+);
+
+CREATE INDEX ix_runs_dispatch
+    ON task_runs(status, scheduled_at);
+
+CREATE INDEX ix_runs_task_created
+    ON task_runs(task_id, created_at DESC);
+
+CREATE INDEX ix_runs_finished
+    ON task_runs(finished_at);
+```
+
+补充约束：
+
+- 任务名称长度 1~64，允许字母、数字、`-`、`_`、`.`，不能以 `.` 开头。
+- `cron_expr` 与 `schedule_kind = 'cron'` 时必须存在，且能解析。
+- `interval_seconds` 最小 1，最大 365 天。
+- `timeout_seconds` 在 1 到全局硬上限之间。
+- `max_attempts` 在 1~10 之间，退避上限 1 小时。
+- `config_json` 按任务类型做结构校验，未知字段拒绝（避免拼写错误被静默忽略）。
+- `config_snapshot_json` 保存生成运行记录时的完整运行快照，包括任务名称、类型、执行配置、超时、最大尝试次数、退避和幂等标记；敏感值只保留 `${ENV:NAME}` 引用。
+
+## 8. API 设计
+
+### 8.1 通用约定
+
+- 前缀：`/api/v1`
+- 请求/响应：`application/json; charset=utf-8`
+- 鉴权：`Authorization: Bearer <key>` 或 `X-API-Key: <key>`
+- 时间：RFC3339 UTC，例如 `2026-12-12T02:00:00Z`
+- 请求体上限：1 MiB
+- 请求 ID：响应头 `X-Request-ID`
+- 分页：`page`（默认 1）、`page_size`（默认 20，最大 100），响应包含 `total`
+
+错误响应：
+
+```json
+{
+  "error": {
+    "code": "invalid_cron",
+    "message": "cron 表达式无法解析",
+    "request_id": "req_01..."
+  }
+}
+```
+
+常用错误码：
+
+| HTTP | code | 场景 |
+|---|---|---|
+| 400 | `invalid_request` | JSON 结构或字段不合法 |
+| 401 | `unauthorized` | 缺少或无效的凭据 |
+| 403 | `forbidden` | 密钥权限不足 |
+| 404 | `not_found` | 任务或运行不存在 |
+| 409 | `conflict` | 并发冲突、重复名称、运行已结束 |
+| 409 | `queue_full` | 手动触发时待执行队列已满 |
+| 422 | `invalid_schedule` | cron、时区、run_at 不合法 |
+| 429 | `rate_limited` | 超过限流 |
+| 500 | `internal` | 未预期错误 |
+| 503 | `shutting_down` | 进程停机中 |
+
+### 8.2 鉴权与权限
+
+v1 使用环境变量配置两个密钥：
+
+| 密钥 | 权限 |
+|---|---|
+| `TICKD_ADMIN_KEY` | 全部权限：任务 CRUD、暂停/恢复、手动触发、取消、查看日志、查询运行 |
+| `TICKD_OPERATOR_KEY`（可选） | 只读任务与运行、手动触发、取消运行、查看日志；不能创建、修改、删除、暂停任务 |
+
+- 密钥长度至少 32 字符，启动时校验，不满足直接失败。
+- 支持 `TICKD_ADMIN_KEY_FILE` / `TICKD_OPERATOR_KEY_FILE` 从文件读取，适配 Docker Secret。
+- 比较使用恒定时间比较，避免时序侧信道。
+- 认证失败按 IP 限流并记录审计日志。
+- v1 不支持在线创建/轮换密钥，轮换需要更新环境变量并重启。
+
+v0.2 的 Web UI 增加浏览器会话认证：
+
+- 登录接口用管理员/运维密钥换取服务端会话，设置 `HttpOnly` + `SameSite=Strict` Cookie；不把 API Key 存入 localStorage。
+- Cookie 认证的写请求必须携带 CSRF token；API Key 直接认证的请求不涉及 CSRF。
+- 会话只存内存，进程重启后全部失效；登录失败单独限流。
+
+### 8.3 任务接口
+
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| POST | `/tasks` | admin | 创建任务 |
+| GET | `/tasks` | admin/operator | 列表，支持 `enabled`、`type`、`q`、分页 |
+| GET | `/tasks/{id}` | admin/operator | 任务详情 |
+| PATCH | `/tasks/{id}` | admin | 局部更新 |
+| DELETE | `/tasks/{id}` | admin | 软删除 |
+| POST | `/tasks/{id}/run` | admin/operator | 手动触发，返回 run_id |
+| POST | `/tasks/{id}/pause` | admin | 暂停 |
+| POST | `/tasks/{id}/resume` | admin | 恢复 |
+
+创建请求示例：
+
+```json
+{
+  "name": "backup",
+  "description": "每日全量备份",
+  "type": "shell",
+  "schedule": {
+    "kind": "cron",
+    "cron": "0 3 * * *",
+    "timezone": "Asia/Shanghai"
+  },
+  "config": {
+    "command": "./backup.sh --full",
+    "workdir": "/data/work",
+    "env": {
+      "MODE": "full"
+    }
+  },
+  "timeout_seconds": 1800,
+  "max_attempts": 3,
+  "retry_backoff_seconds": 60,
+  "concurrency_policy": "forbid",
+  "misfire_policy": "skip",
+  "jitter_seconds": 0,
+  "idempotent": false
+}
+```
+
+创建成功返回 `201` 和任务对象，任务对象包含计算后的 `next_run_at`。
+
+手动触发成功返回 `202` 和 `{ "run_id": "..." }`，使用当前任务配置快照。`forbid` 且任务正在运行返回 `409 conflict`；队列已满返回 `409 queue_full`。
+
+### 8.4 运行接口
+
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| GET | `/runs` | admin/operator | 全局运行列表，支持 `task_id`、`status`、`trigger`、`from`、`to`、分页 |
+| GET | `/runs/{id}` | admin/operator | 运行详情，含错误摘要和日志元信息 |
+| GET | `/runs/{id}/log` | admin/operator | 日志 tail，`tail_lines` 默认 200，最大 5000，返回 `text/plain` |
+| POST | `/runs/{id}/cancel` | admin/operator | 取消排队中或运行中的任务 |
+
+取消语义：
+
+- `queued`：直接置为 `canceled`。
+- `running`：设置 `cancel_requested = 1`，取消执行上下文；最终状态为 `canceled`。
+- 已终态：返回 `409 conflict`。
+- 取消后不进入重试。
+
+### 8.5 系统接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/healthz` | 进程存活，返回 200 |
+| GET | `/readyz` | 数据库可读 + 调度器心跳正常 + 迁移完成 |
+| GET | `/metrics` | Prometheus 文本格式 |
+
+`/metrics` 默认只允许内网访问；如果绑定公网，必须在反向代理层限制。
+
+### 8.6 Web UI 规划（v0.2）
+
+Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源路由。
+
+- **同源部署**：UI 静态资源通过 `go:embed` 编进二进制，从 `/ui/` 提供，访问 `/` 重定向到 `/ui/`；API 仍在 `/api/v1`，不启用 CORS，不新增前端容器。
+- **页面范围**：任务列表、创建/编辑、详情、暂停/恢复、手动触发；运行列表与筛选；运行详情与日志 tail；取消运行。首版 UI 不提供任务依赖图。
+- **会话接口**：
+  - `POST /api/v1/session`：用 admin/operator API Key 登录，成功返回角色和 CSRF token，并设置 `tickd_session` Cookie。
+  - `GET /api/v1/session`：返回当前角色和 CSRF token。
+  - `DELETE /api/v1/session`：退出登录，服务端销毁会话。
+- **Cookie 属性**：`HttpOnly`、`SameSite=Strict`、`Path=/`；HTTPS 下增加 `Secure`。
+- **CSRF**：Cookie 认证的所有非 GET 请求必须带 `X-CSRF-Token`；API Key 认证的请求不校验 CSRF。
+- **会话生命周期**：256-bit 随机 ID，服务端内存存储；空闲 30 分钟或绝对 12 小时过期；进程重启后全部失效，需要重新登录。
+- **密钥处理**：浏览器只在登录时提交一次 Key，不写入 localStorage/sessionStorage；页面不展示解析后的环境变量。
+- **前端技术栈**：M3 前单独确认（Vue/React/原生均可），当前只约束同源、嵌入式发布和上述安全属性。
+- **DAG**：不在 UI 规划内；若后续确认，单独设计工作流模型和页面，不复用任务详情页强行拼装。
+
+## 9. 配置项
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `TICKD_HTTP_ADDR` | `:8080` | HTTP 监听地址 |
+| `TICKD_DB_PATH` | `./data/tickd.db` | SQLite 路径（Compose 使用 `/data/tickd.db`） |
+| `TICKD_LOG_DIR` | `./data/logs` | 运行日志目录（Compose 使用 `/data/logs`） |
+| `TICKD_WORK_DIR` | `./data/work` | 任务工作目录根，也是默认工作目录（Compose 使用 `/data/work`） |
+| `TICKD_ADMIN_KEY` | 必填 | 管理员密钥，至少 32 字符 |
+| `TICKD_ADMIN_KEY_FILE` | 空 | 管理员密钥文件，二选一 |
+| `TICKD_OPERATOR_KEY` | 空 | 运维密钥 |
+| `TICKD_OPERATOR_KEY_FILE` | 空 | 运维密钥文件 |
+| `TICKD_MAX_WORKERS` | `4` | 全局并发执行数 |
+| `TICKD_MAX_QUEUE` | `1000` | 待执行队列上限 |
+| `TICKD_DEFAULT_TIMEOUT` | `300s` | 默认单次超时 |
+| `TICKD_MAX_TIMEOUT` | `3600s` | 单次超时硬上限 |
+| `TICKD_MISFIRE_GRACE` | `60s` | 判定错过的宽限时间 |
+| `TICKD_SHUTDOWN_TIMEOUT` | `30s` | 优雅停机等待时间 |
+| `TICKD_RETENTION_DAYS` | `30` | 运行记录保留天数 |
+| `TICKD_MAX_RUNS_PER_TASK` | `1000` | 单任务运行记录上限 |
+| `TICKD_LOG_MAX_BYTES` | `10485760` | 单次日志上限（10 MiB） |
+| `TICKD_ALERT_WEBHOOK_URL` | 空 | 告警 Webhook 地址 |
+| `TICKD_ALERT_ON_INTERRUPTED` | `true` | `interrupted` 运行是否触发告警 |
+| `TICKD_ALERT_WEBHOOK_SECRET` | 空 | 告警 HMAC 密钥 |
+| `TICKD_ALERT_TIMEOUT` | `10s` | 告警请求超时 |
+| `TICKD_RATE_LIMIT_RPS` | `20` | 每个认证作用域的请求速率 |
+| `TICKD_RATE_LIMIT_BURST` | `40` | 限流突发容量 |
+| `TICKD_AUTH_FAILURE_LIMIT` | `10` | 每 IP 每分钟认证失败上限，0 关闭 |
+| `TICKD_HTTP_ALLOWED_HOSTS` | 空 | HTTP 任务域名白名单，逗号分隔；`.example.com` 匹配子域名 |
+| `TICKD_TRUSTED_PROXIES` | 空 | 可信反向代理 CIDR，逗号分隔 |
+| `TICKD_LOG_LEVEL` | `info` | `debug/info/warn/error` |
+| `TICKD_LOG_FORMAT` | `text` | `json/text`；Compose 默认 JSON |
+| `TZ` | `UTC` | 容器默认时区，任务仍按自身时区计算 |
+
+启动时做完整配置校验，任何非法值直接失败，避免带病运行。
+
+## 10. 安全设计
+
+### 10.1 威胁模型
+
+系统的主要风险不是调度逻辑，而是**能创建或触发 Shell 任务的人可以在容器内执行任意命令**。
+
+| 威胁 | 缓解 |
+|---|---|
+| API 暴露公网被扫描 | 默认只绑定 `127.0.0.1`，前置 TLS 反向代理；强密钥 |
+| 管理员密钥泄露 | 支持文件挂载 Docker Secret；审计所有写操作；限制容器权限 |
+| 运维密钥泄露 | 只能触发/取消/查看，不能改任务；可单独轮换 |
+| HTTP 任务被用于 SSRF | 默认拒绝私网/回环/链路本地地址，DNS 解析和重定向均检查 |
+| 任务读取宿主机敏感文件 | 容器只挂载 `/data`，只读根文件系统；不挂载 Docker socket |
+| 日志泄露敏感信息 | 日志权限受密钥控制；文档明确提示不要在命令中硬编码密钥 |
+| 恶意 cron 表达式消耗 CPU | 解析失败拒绝；调度回溯有迭代上限；每 tick 限制批量 |
+| 磁盘被日志写满 | 单次日志上限 + 保留策略 + 磁盘监控 |
+
+### 10.2 密钥与敏感配置
+
+- 任务配置中的环境变量值支持 `${ENV:NAME}` 引用，运行时从进程环境解析，解析后的值不写数据库、不写日志。
+- Shell 命令和 HTTP Header 中同样支持 `${ENV:NAME}`；文档明确建议敏感值一律走引用。
+- 创建/更新任务的请求体可能包含明文，必须通过 TLS 传输；服务端不在响应中回显解析后的值。
+- 进程 env 通过 Docker Secret 或 `.env` 注入，`.env` 权限 0600。
+
+### 10.3 容器加固
+
+- 非 root 用户运行（UID/GID 固定）。
+- `no-new-privileges: true`
+- `cap_drop: [ALL]`
+- `read_only: true`，仅 `/data` 卷和 `/tmp` tmpfs 可写
+- 不挂载 Docker socket，不使用 `privileged`
+- 设置 `HOME=/tmp`，避免工具尝试写用户目录
+- 资源限制（CPU/内存）由部署方按需配置
+
+### 10.4 API 防护
+
+- 请求体 1 MiB 上限。
+- 每密钥和每 IP 令牌桶限流。
+- 认证失败单独限流并记录审计日志。
+- 只接受 JSON，拒绝未知字段。
+- 关闭 CORS；Web UI 与 API 同源部署，不开启跨域。
+- Web UI 启用 CSP、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`；Cookie 使用 `HttpOnly` + `SameSite=Strict`，HTTPS 下加 `Secure`；Cookie 认证的写请求校验 CSRF token。
+- 登录接口单独限流，避免 API Key 爆破；日志内容按纯文本渲染，禁止插入 HTML。
+- 所有写操作记录审计日志：时间、请求 ID、密钥角色、客户端 IP、操作对象、结果。
+
+## 11. 可观测性
+
+### 11.1 指标
+
+| 指标 | 类型 | 说明 |
+|---|---|---|
+| `tickd_tasks_total{enabled}` | gauge | 任务数量 |
+| `tickd_runs_total{status,type}` | counter | 运行结果计数 |
+| `tickd_run_duration_seconds{type}` | histogram | 执行耗时 |
+| `tickd_queue_depth` | gauge | 当前 queued 数 |
+| `tickd_running` | gauge | 当前 running 数 |
+| `tickd_scheduler_lag_seconds` | gauge | 到期任务的实际延迟 |
+| `tickd_scheduler_ticks_total` | counter | 调度 tick 次数 |
+| `tickd_worker_busy` | gauge | 忙碌 worker 数 |
+| `tickd_alert_deliveries_total{result}` | counter | 告警投递结果 |
+| `tickd_http_requests_total{method,path,status}` | counter | API 请求量 |
+
+### 11.2 日志
+
+结构化 JSON，字段包括：
+
+- `time`、`level`、`msg`
+- `request_id`
+- `task_id`、`run_id`
+- `trigger`、`attempt`
+- `duration_ms`、`status`
+- `error`
+
+日志不记录 API Key、解析后的环境变量和 HTTP Authorization Header。
+
+### 11.3 健康检查
+
+- `/healthz`：进程存活即可，不检查依赖。
+- `/readyz`：DB 可读、迁移完成、调度器最近一次 tick 在 5 秒内、非停机状态。
+- 启动失败、迁移失败、文件锁被占用时进程退出，由 Compose 重启策略处理。
+
+## 12. 部署方案
+
+### 12.1 镜像
+
+- 多阶段构建：Go builder + 运行时镜像。
+- 运行时包含：`bash`、`ca-certificates`、`tzdata`、`wget`（健康检查）。
+- 基础镜像固定具体版本，不省略 tag。
+- 应用以非 root 用户运行，`/data` 在镜像内预创建并设置属主。
+- 版本号通过构建参数写入二进制，`/healthz` 或启动日志可显示。
+- v0.2 起 Web UI 静态资源嵌入二进制，由同一容器同源提供；不新增前端容器，也不依赖外部 CDN。
+
+### 12.2 Compose 示例
+
+```yaml
+services:
+  tickd:
+    build:
+      context: .
+      args:
+        VERSION: "0.1.0"
+    image: tickd:0.1.0
+    container_name: tickd
+    restart: unless-stopped
+    ports:
+      # 默认只绑定本机，公网访问请在前面加 TLS 反向代理。
+      - "127.0.0.1:${TICKD_PORT:-8080}:8080"
+    environment:
+      TICKD_HTTP_ADDR: ":8080"
+      TICKD_DB_PATH: "/data/tickd.db"
+      TICKD_LOG_DIR: "/data/logs"
+      TICKD_WORK_DIR: "/data/work"
+      # 也可以用 TICKD_ADMIN_KEY_FILE 挂载 Docker Secret。
+      TICKD_ADMIN_KEY: "${TICKD_ADMIN_KEY:?TICKD_ADMIN_KEY must be set in .env}"
+      TICKD_OPERATOR_KEY: "${TICKD_OPERATOR_KEY:-}"
+      TICKD_MAX_WORKERS: "${TICKD_MAX_WORKERS:-4}"
+      TICKD_SHUTDOWN_TIMEOUT: "30s"
+      TICKD_RETENTION_DAYS: "${TICKD_RETENTION_DAYS:-30}"
+      TICKD_ALERT_WEBHOOK_URL: "${TICKD_ALERT_WEBHOOK_URL:-}"
+      TICKD_ALERT_WEBHOOK_SECRET: "${TICKD_ALERT_WEBHOOK_SECRET:-}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - tickd-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # 必须大于 TICKD_SHUTDOWN_TIMEOUT + 进程终止宽限。
+    stop_grace_period: 40s
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/readyz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  tickd-data:
+```
+
+### 12.3 运维要点
+
+- 备份：停止写入或使用 SQLite 在线备份 API；至少定期备份 `/data/tickd.db`。
+- 升级：先看迁移是否向后兼容，滚动升级不适用于单实例，直接停机升级。
+- 磁盘：监控 `/data` 使用率；日志上限和保留策略是兜底，不是无限容量。
+- 时钟：宿主机必须开启 NTP；时钟大幅回拨会影响调度，需要人工检查 `next_run_at`。
+- 镜像：Shell 任务依赖的工具需要自定义镜像；默认镜像只包含基础工具，不承诺完整发行版环境。
+- 存储：数据目录必须放在本地文件系统，不要使用 NFS/SMB 等网络卷，否则文件锁和 SQLite WAL 不可靠。
+
+## 13. 代码组织（实现阶段）
+
+```text
+tickd/
+├── cmd/tickd/              # 程序入口
+├── internal/
+│   ├── api/                # 路由、中间件、处理器
+│   ├── auth/               # API Key 与浏览器会话（v0.2）
+│   ├── alert/              # Webhook 告警
+│   ├── clock/              # 可注入时钟，便于测试
+│   ├── config/             # 环境变量配置与校验
+│   ├── executor/           # shell / http 执行器
+│   ├── instance/           # 单实例文件锁
+│   ├── metrics/            # Prometheus 指标
+│   ├── model/              # 领域模型与状态常量
+│   ├── scheduler/          # 调度与派发
+│   ├── service/            # 任务/运行业务逻辑
+│   ├── store/              # SQLite 存储与迁移
+│   └── webui/              # 静态资源嵌入与页面路由（v0.2）
+├── web/                    # v0.2 Web UI 源码与构建产物（go:embed）
+├── docs/
+│   ├── design.md           # 本文件
+│   └── api.md              # 实现后补
+├── scripts/e2e_test.py     # 端到端测试
+├── compose.yaml
+├── Dockerfile
+├── .env.example
+└── go.mod
+```
+
+所有外部依赖通过接口注入（Clock、Executor、Alert Sender），核心调度逻辑不直接依赖系统时间或网络。
+
+## 14. 测试策略
+
+### 14.1 单元测试
+
+- cron 下次时间计算：跨天、跨月、闰年、时区、夏令时。
+- interval 漂移与错过周期合并。
+- misfire 的 `skip` / `run_once` 行为。
+- 状态机非法流转拒绝。
+- 重试次数、退避、抖动范围。
+- Shell 超时、进程组终止、退出码解析。
+- HTTP 期望状态码、重试分类、响应体截断。
+- SSRF 地址判定、重定向检查、DNS rebinding 防护。
+- 日志截断、tail 行数限制。
+- API 鉴权、权限矩阵、参数校验、错误码。
+- 浏览器会话、Cookie 属性、CSRF 校验、登录限流（v0.2）。
+
+### 14.2 集成测试
+
+- 临时 SQLite + 真实迁移，启动 Scheduler/Dispatcher，使用可注入时钟手动推进时间。
+- 并发触发同一任务，验证 `forbid` 只执行一次、另一次记为 `skipped`。
+- 模拟崩溃：预置 `running` 记录，重启后验证变为 `interrupted`。
+- 优雅停机：运行长任务，触发停机，验证进程被终止并落库。
+- 清理任务：构造过期运行和日志，验证删除顺序与幂等性。
+- Webhook：使用 `httptest` 验证签名、重试和超时。
+
+### 14.3 端到端测试
+
+`scripts/e2e_test.py` 使用 Docker Compose 启动服务：
+
+1. 创建每分钟 cron 的 Shell 任务，等待执行并校验运行记录和日志。
+2. 创建 HTTP 任务，用 mock server 校验成功和失败路径。
+3. 手动触发、取消、暂停/恢复。
+4. 错误密钥、限流、非法参数。
+5. 重启容器，验证历史保留和 `queued` 恢复。
+6. v0.2：Playwright 覆盖登录、任务创建、手动触发、日志查看；验证 Cookie 认证的写请求缺少 CSRF 时被拒绝。
+
+### 14.4 质量门禁
+
+- `gofmt -l` 无输出
+- `go vet ./...`
+- `go test -race ./...`
+- `govulncheck ./...`
+- E2E 通过
+- 容器以非 root 运行，Compose 配置校验通过
+
+## 15. 里程碑
+
+| 阶段 | 内容 | 验收标准 |
+|---|---|---|
+| M1 可用骨架 | 项目骨架、配置、迁移、任务 CRUD、API Key 鉴权、cron/interval/once 调度、Shell/HTTP 执行器、手动触发、运行记录与日志、Compose | 能创建并稳定运行 Shell 和 HTTP 任务，能查询运行与日志 |
+| M2 v0.1 完整 | 超时、重试、misfire、并发策略、取消、崩溃恢复、优雅停机、历史清理、Webhook 告警、限流、指标、API 文档、E2E | 通过全部测试用例；kill -9 后重启状态正确；超时能清理子进程 |
+| M3 v0.2 增强 | Web UI（任务管理、运行记录、日志查看、手动触发/取消/暂停恢复）、任务导入导出、密钥管理改进、私有 CA、更多执行器（按需求） | UI 可完成任务管理、运行查看和日志查看；同源会话、CSRF 和登录限流测试通过 |
+
+v0.1 已实现 M1 + M2；M3（Web UI 等）待做，不阻塞首次上线。Web UI 已确认纳入 v0.2；DAG 暂定，不排期。DAG 如果后续确认，单独设计 `workflows` / `workflow_runs` 模型和迁移，不复用 `tasks` / `task_runs` 的语义。
+
+## 16. 风险与权衡
+
+| 风险 | 影响 | 缓解 |
+|---|---|---|
+| API 被攻破导致任意命令执行 | 容器内完全失守 | 只绑内网、TLS、强密钥、容器加固、最小挂载 |
+| SQLite 写锁竞争 | API 和调度延迟 | 短事务、WAL、busy timeout、单写者模型 |
+| 长时间停机后集中补跑 | 资源被打满 | 只补最近一次、回溯上限、队列上限、jitter |
+| 进程组仍有逃逸子进程 | 残留进程 | 进程组信号、容器 PID 命名空间、停机宽限后 SIGKILL |
+| 日志占满磁盘 | 服务不可用 | 单文件上限、保留策略、磁盘监控 |
+| 崩溃后无法判断是否执行 | 业务重复或漏执行 | 默认不重跑、幂等标记、人工重跑接口 |
+| 时区/DST 计算错误 | 任务在错误时间执行 | 统一 UTC 存储、任务时区、DST 单元测试 |
+| Webhook 接收方不可用 | 告警丢失 | 有限重试、告警队列上限、指标告警 |
+
+## 17. 后续待确认
+
+1. **项目名**：`tickd` 是否可用，还是换一个名字。
+2. **技术栈**：v0.1 已采用 Go 1.27 + Gin + SQLite；如后续换栈需单独评估。
+3. **调度精度**：cron 采用标准 5 字段（分钟级）是否满足；秒级需求是否只用 interval。
+4. **告警契约**：通用 Webhook + HMAC 是否够用，是否需要兼容特定通知系统的格式。
+5. **保留策略**：30 天 / 单任务 1000 条 / 单次日志 10 MiB 是否合适。
+6. **后续范围**：Web UI 已纳入 v0.2；DAG 暂定不排期。如果 DAG 要做，是否接受单独的 `workflows` / `workflow_runs` 模型，而不是改造现有任务表？
+7. **Web UI 技术栈**：M3 前确认用 Vue、React 还是其他方案；当前设计只约束同源部署和嵌入式发布。
+
+v0.1 已按本设计实现；以上为后续版本或运维决策的待确认项。
