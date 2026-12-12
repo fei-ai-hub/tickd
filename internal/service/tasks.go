@@ -40,6 +40,8 @@ func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (*model
 		MaxAttempts:         1,
 		RetryBackoffSeconds: 30,
 		JitterSeconds:       0,
+		Revision:            1,
+		Paused:              false,
 		CreatedAt:           now,
 		UpdatedAt:           now,
 	}
@@ -146,8 +148,10 @@ func (s *Service) UpdateTask(ctx context.Context, id string, input UpdateTaskInp
 	}
 
 	wasEnabled := current.Enabled
+	wasPaused := current.Paused
 	if input.Enabled != nil {
 		updated.Enabled = *input.Enabled
+		updated.Paused = !*input.Enabled
 	}
 	if err := s.validateTask(&updated); err != nil {
 		return nil, err
@@ -161,15 +165,15 @@ func (s *Service) UpdateTask(ctx context.Context, id string, input UpdateTaskInp
 		}
 		updated.NextRunAt = &next
 	}
-	if err := s.store.UpdateTask(ctx, &updated, current.NextRunAt); err != nil {
+	skipReason := ""
+	if updated.Paused && !wasPaused {
+		skipReason = "task_disabled"
+	}
+	if err := s.store.UpdateTask(ctx, &updated, current.Revision, current.NextRunAt, skipReason, updated.UpdatedAt); err != nil {
 		return nil, err
 	}
-	if wasEnabled && !updated.Enabled {
-		if _, err := s.store.SkipQueuedRuns(ctx, updated.ID, "task_disabled", updated.UpdatedAt); err != nil {
-			return nil, err
-		}
-	}
-	s.logger.Info("task updated", "task_id", updated.ID, "name", updated.Name)
+	s.logger.Info("task updated", "task_id", updated.ID, "name", updated.Name,
+		"revision", updated.Revision, "enabled", updated.Enabled, "paused", updated.Paused)
 	s.wakeDispatcher()
 	return &updated, nil
 }
@@ -201,17 +205,15 @@ func (s *Service) PauseTask(ctx context.Context, id string) (*model.Task, error)
 	if err != nil {
 		return nil, err
 	}
-	if !current.Enabled {
+	if current.Paused {
 		return current, nil
 	}
 	now := s.clock.Now().UTC()
 	updated := *current
 	updated.Enabled = false
+	updated.Paused = true
 	updated.UpdatedAt = now
-	if err := s.store.UpdateTask(ctx, &updated, current.NextRunAt); err != nil {
-		return nil, err
-	}
-	if _, err := s.store.SkipQueuedRuns(ctx, id, "task_disabled", now); err != nil {
+	if err := s.store.UpdateTask(ctx, &updated, current.Revision, current.NextRunAt, "task_disabled", now); err != nil {
 		return nil, err
 	}
 	s.logger.Info("task paused", "task_id", id)
@@ -226,19 +228,20 @@ func (s *Service) ResumeTask(ctx context.Context, id string) (*model.Task, error
 	if err != nil {
 		return nil, err
 	}
-	if current.Enabled {
+	if current.Enabled && !current.Paused {
 		return current, nil
 	}
 	now := s.clock.Now().UTC()
 	updated := *current
 	updated.Enabled = true
+	updated.Paused = false
 	updated.UpdatedAt = now
 	next, err := s.computeNext(&updated, now)
 	if err != nil {
 		return nil, err
 	}
 	updated.NextRunAt = &next
-	if err := s.store.UpdateTask(ctx, &updated, current.NextRunAt); err != nil {
+	if err := s.store.UpdateTask(ctx, &updated, current.Revision, current.NextRunAt, "", now); err != nil {
 		return nil, err
 	}
 	s.logger.Info("task resumed", "task_id", id)
@@ -258,16 +261,17 @@ func (s *Service) TriggerTask(ctx context.Context, id string) (*model.TaskRun, e
 		return nil, err
 	}
 	run := &model.TaskRun{
-		ID:             newID(),
-		TaskID:         task.ID,
-		TaskName:       task.Name,
-		TaskType:       task.Type,
-		Trigger:        model.TriggerManual,
-		Status:         model.RunQueued,
-		Attempt:        1,
-		ScheduledAt:    now,
-		ConfigSnapshot: snapshot,
-		CreatedAt:      now,
+		ID:                   newID(),
+		TaskID:               task.ID,
+		TaskName:             task.Name,
+		TaskType:             task.Type,
+		Trigger:              model.TriggerManual,
+		Status:               model.RunQueued,
+		Attempt:              1,
+		ScheduledAt:          now,
+		DispatchWhenDisabled: true,
+		ConfigSnapshot:       snapshot,
+		CreatedAt:            now,
 	}
 	if err := s.store.CreateManualRun(ctx, run, s.cfg.MaxQueue); err != nil {
 		return nil, err

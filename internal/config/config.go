@@ -138,12 +138,19 @@ func Load() (Config, error) {
 	}
 
 	cfg.AlertWebhookURL = strings.TrimSpace(getenv("TICKD_ALERT_WEBHOOK_URL", ""))
-	cfg.AlertWebhookSecret = strings.TrimSpace(getenv("TICKD_ALERT_WEBHOOK_SECRET", ""))
+	alertSecret, err := loadSecret("TICKD_ALERT_WEBHOOK_SECRET", "TICKD_ALERT_WEBHOOK_SECRET_FILE")
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.AlertWebhookSecret = alertSecret
 	if cfg.AlertWebhookURL != "" {
 		u, err := url.Parse(cfg.AlertWebhookURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return Config{}, fmt.Errorf("TICKD_ALERT_WEBHOOK_URL must be an absolute http or https URL")
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			return Config{}, fmt.Errorf("TICKD_ALERT_WEBHOOK_URL must be an absolute http or https URL without userinfo")
 		}
+	}
+	if cfg.AlertWebhookSecret != "" && len(cfg.AlertWebhookSecret) < 16 {
+		return Config{}, fmt.Errorf("TICKD_ALERT_WEBHOOK_SECRET must be at least 16 characters")
 	}
 	if cfg.AlertTimeout, err = parseDuration("TICKD_ALERT_TIMEOUT", "10s"); err != nil {
 		return Config{}, err

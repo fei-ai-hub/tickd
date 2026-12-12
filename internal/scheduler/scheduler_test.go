@@ -170,4 +170,11 @@ func TestOnceTaskDisabledAfterTick(t *testing.T) {
 	if err != nil || runs.Total != 1 {
 		t.Fatalf("runs = %+v err=%v", runs, err)
 	}
+	claimed, err := st.ClaimNextRun(ctx, clk.T)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed == nil || claimed.ID != runs.Items[0].ID || claimed.Status != model.RunRunning {
+		t.Fatalf("once run was not claimable: %+v", claimed)
+	}
 }

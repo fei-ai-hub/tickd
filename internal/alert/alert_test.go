@@ -55,6 +55,31 @@ func TestDeliverSignsPayload(t *testing.T) {
 	}
 }
 
+func TestWebhookRedirectIsNotFollowed(t *testing.T) {
+	targetHit := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit = true
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer source.Close()
+
+	cfg := config.Config{
+		AlertWebhookURL:    source.URL,
+		AlertWebhookSecret: "0123456789abcdef",
+		AlertTimeout:       2 * time.Second,
+	}
+	d := New(cfg, nil, nil)
+	if err := d.post(context.Background(), []byte("{}")); err == nil {
+		t.Fatal("expected redirect to be rejected")
+	}
+	if targetHit {
+		t.Fatal("alert redirect target was contacted")
+	}
+}
+
 func TestEnqueueDisabled(t *testing.T) {
 	d := New(config.Config{}, nil, nil)
 	if d.Enabled() {

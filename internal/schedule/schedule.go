@@ -1,6 +1,7 @@
 package schedule
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -81,7 +82,10 @@ func (s *Schedule) Next(after time.Time) (time.Time, bool) {
 	switch s.kind {
 	case model.ScheduleCron:
 		next := s.cron.Next(after)
-		return next, !next.IsZero()
+		if next.IsZero() {
+			return next, false
+		}
+		return s.skipFallbackDuplicate(after, next), true
 	case model.ScheduleInterval:
 		return after.Add(s.interval), true
 	case model.ScheduleOnce:
@@ -114,7 +118,7 @@ func (s *Schedule) FirstAfter(now time.Time) (time.Time, error) {
 
 // LatestAtOrBefore finds the most recent scheduled time at or before now,
 // starting at from. It coalesces multiple missed occurrences to the latest one.
-func (s *Schedule) LatestAtOrBefore(from, now time.Time) (time.Time, error) {
+func (s *Schedule) LatestAtOrBefore(ctx context.Context, from, now time.Time) (time.Time, error) {
 	if from.After(now) {
 		return time.Time{}, nil
 	}
@@ -129,6 +133,11 @@ func (s *Schedule) LatestAtOrBefore(from, now time.Time) (time.Time, error) {
 		var latest time.Time
 		current := from
 		for i := 0; i < maxCatchUpIterations; i++ {
+			if i%1024 == 0 {
+				if err := ctx.Err(); err != nil {
+					return time.Time{}, err
+				}
+			}
 			if current.After(now) {
 				break
 			}
@@ -151,4 +160,41 @@ func (s *Schedule) LatestAtOrBefore(from, now time.Time) (time.Time, error) {
 // IsOnce reports whether the schedule has no further occurrences.
 func (s *Schedule) IsOnce() bool {
 	return s.kind == model.ScheduleOnce
+}
+
+// skipFallbackDuplicate drops the second occurrence of a wall-clock time
+// during a DST fall-back. robfig/cron yields both instants; the design says an
+// ambiguous local time runs only once.
+func (s *Schedule) skipFallbackDuplicate(after, next time.Time) time.Time {
+	cursor := next
+	for i := 0; i < 200; i++ {
+		cursorLocal := cursor.In(s.location)
+		afterLocal := after.In(s.location)
+		if !sameLocalDate(cursorLocal, afterLocal) || laterLocalWall(cursorLocal, afterLocal) {
+			return cursor
+		}
+		cursor = s.cron.Next(cursor)
+		if cursor.IsZero() {
+			return cursor
+		}
+	}
+	return cursor
+}
+
+func sameLocalDate(a, b time.Time) bool {
+	ay, am, ad := a.Date()
+	by, bm, bd := b.Date()
+	return ay == by && am == bm && ad == bd
+}
+
+func laterLocalWall(a, b time.Time) bool {
+	ah, am, as := a.Clock()
+	bh, bm, bs := b.Clock()
+	if ah != bh {
+		return ah > bh
+	}
+	if am != bm {
+		return am > bm
+	}
+	return as > bs
 }

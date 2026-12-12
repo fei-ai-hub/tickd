@@ -2,7 +2,7 @@
 
 单机自托管的定时任务执行系统。通过 API 管理 Shell / HTTP 任务，支持 cron、固定间隔和一次性调度，记录每次运行的日志和结果，失败时可通过 Webhook 告警。
 
-当前版本：`0.1.0`（API 优先；Web UI 计划在 v0.2 提供，DAG 暂不排期）。
+当前版本：`0.1.1`（API 优先；Web UI 计划在 v0.2 提供，DAG 暂不排期）。
 
 ## 特性
 
@@ -120,8 +120,11 @@ HTTP 任务示例：
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `TICKD_ADMIN_KEY` | 必填 | 管理员密钥，至少 32 字符 |
+| `TICKD_ADMIN_KEY` | 必填（Compose） | 管理员密钥，至少 32 字符 |
+| `TICKD_ADMIN_KEY_FILE` | 与 key 二选一 | 管理员密钥文件，文件必须可被容器 UID 10001 读取 |
 | `TICKD_OPERATOR_KEY` | 空 | 运维密钥，可选 |
+| `TICKD_ALERT_WEBHOOK_SECRET_FILE` | 空 | 告警 HMAC 密钥文件 |
+| `TICKD_ALERT_WEBHOOK_SECRET` | 空 | 告警 HMAC 密钥，至少 16 字符 |
 | `TICKD_MAX_WORKERS` | `4` | 全局并发执行数 |
 | `TICKD_MAX_QUEUE` | `1000` | 待执行队列上限 |
 | `TICKD_DEFAULT_TIMEOUT` | `300s` | 默认单次超时 |
@@ -159,13 +162,17 @@ go test -race ./...
 
 - **能创建 Shell 任务等同于能在容器内执行任意命令。** 管理员密钥必须按高敏感凭据保管。
 - API 默认只绑定 `127.0.0.1`；公网访问必须加 TLS 反向代理。
-- 容器以非 root 运行，只读根文件系统，仅 `/data` 和 `/tmp` 可写，并移除全部 capabilities。
+- `/metrics` 需要管理员或运维 API Key，并受 API 限流保护。
+- 容器以非 root 运行，只读根文件系统，仅 `/data` 和 `/tmp` 可写，并移除全部 capabilities；Compose 默认启用 `init`、PID/内存/CPU 限制和 Docker 日志轮转。
+- 管理员密钥默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE` 和 Docker Secret。告警 HMAC 密钥也支持文件。
 - HTTP 任务默认拒绝回环、私网、链路本地和保留地址，防止 SSRF；确需访问内网时在任务配置中显式设置 `allow_private_networks: true`。
-- 任务日志可能包含业务敏感信息，运维密钥也拥有日志读取权限。
+- HTTP 日志和错误只保留 scheme + host，敏感 URL path/query 会脱敏；Shell 子进程会过滤 `TICKD_*` 环境变量并拒绝 `${ENV:TICKD_*}`，服务进程会清除密钥环境变量并设置 `PR_SET_DUMPABLE=0`。
+- 任务日志可能包含业务敏感信息，运维密钥也拥有日志读取权限。真正的高隔离部署应把 Shell 执行器放到独立 UID/容器。
 - 数据目录必须放在本地文件系统，不要使用 NFS/SMB 等网络卷。
 
 ## 版本规划
 
 - `v0.1`：API、Shell/HTTP、调度、重试、日志、告警、指标
+- `v0.1.1`：修复代码审查发现的一次性任务、并发更新、取消恢复、日志可靠性、密钥泄露和部署加固问题
 - `v0.2`：内置 Web UI（同源、会话 Cookie + CSRF）
 - DAG / 任务依赖：暂不排期，若后续确认将使用独立的工作流模型

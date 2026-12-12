@@ -52,12 +52,17 @@ func accessLogMiddleware(logger *slog.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
 		c.Next()
+		path := c.Request.URL.Path
+		if len(path) > 256 {
+			path = path[:256] + "..."
+		}
 		logger.Info("http request",
 			"method", c.Request.Method,
-			"path", c.Request.URL.Path,
+			"path", path,
 			"status", c.Writer.Status(),
 			"latency_ms", time.Since(start).Milliseconds(),
 			"client_ip", c.ClientIP(),
+			"auth_scope", authScopeFrom(c),
 			"request_id", requestIDFrom(c),
 		)
 	}
@@ -69,8 +74,7 @@ func authMiddleware(adminKey, operatorKey string, allowOperator bool, failures *
 	}
 	if adminKey == "" && operatorKey == "" {
 		return func(c *gin.Context) {
-			c.Set(authScopeKey, authScopeAdmin)
-			c.Next()
+			respondError(c, http.StatusInternalServerError, "auth_not_configured", "authentication is not configured")
 		}
 	}
 	var adminHash, operatorHash [sha256.Size]byte
@@ -95,7 +99,9 @@ func authMiddleware(adminKey, operatorKey string, allowOperator bool, failures *
 			c.Set(authScopeKey, authScopeAdmin)
 			c.Next()
 		case allowOperator && operatorMatch:
-			failures.reset(clientIP)
+			// Do not reset the admin-failure counter on an operator request;
+			// otherwise an operator key could reset admin-key brute-force
+			// protection.
 			c.Set(authScopeKey, authScopeOperator)
 			c.Next()
 		case operatorMatch:
@@ -160,9 +166,16 @@ func metricsMiddleware(m *metrics.Metrics) gin.HandlerFunc {
 		c.Next()
 		path := c.FullPath()
 		if path == "" {
-			path = "unmatched"
+			return
 		}
-		m.HTTPRequests.WithLabelValues(c.Request.Method, path, strconv.Itoa(c.Writer.Status())).Inc()
+		method := c.Request.Method
+		switch method {
+		case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch,
+			http.MethodDelete, http.MethodHead, http.MethodOptions:
+		default:
+			method = "other"
+		}
+		m.HTTPRequests.WithLabelValues(method, path, strconv.Itoa(c.Writer.Status())).Inc()
 	}
 }
 
@@ -231,6 +244,12 @@ func (l *authFailureLimiter) recordFailure(key string, now time.Time) {
 	l.sweep(now)
 	entry, ok := l.entries[key]
 	if !ok || now.Sub(entry.windowStart) >= l.window {
+		if !ok && len(l.entries) >= 10000 {
+			for oldKey := range l.entries {
+				delete(l.entries, oldKey)
+				break
+			}
+		}
 		l.entries[key] = &authFailureEntry{count: 1, windowStart: now}
 		return
 	}
@@ -295,6 +314,12 @@ func (l *rateLimiter) allow(key string, now time.Time) bool {
 	}
 	bucket, ok := l.buckets[key]
 	if !ok {
+		if len(l.buckets) >= 10000 {
+			for oldKey := range l.buckets {
+				delete(l.buckets, oldKey)
+				break
+			}
+		}
 		bucket = &rateBucket{tokens: l.burst, last: now}
 		l.buckets[key] = bucket
 	} else {
@@ -325,7 +350,7 @@ func rateLimitMiddleware(rps float64, burst int) gin.HandlerFunc {
 	}
 	limiter := newRateLimiter(rps, burst)
 	return func(c *gin.Context) {
-		if !limiter.allow(authScopeFrom(c), time.Now()) {
+		if !limiter.allow(c.ClientIP(), time.Now()) {
 			c.Header("Retry-After", strconv.Itoa(limiter.retryAfterSeconds()))
 			respondError(c, http.StatusTooManyRequests, "rate_limited", "too many requests")
 			return

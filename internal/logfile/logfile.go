@@ -200,3 +200,10 @@ func (l *LimitedWriter) Truncated() bool {
 	defer l.mu.Unlock()
 	return l.truncated
 }
+
+// Err reports the first underlying write error.
+func (l *LimitedWriter) Err() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.err
+}

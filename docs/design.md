@@ -2,9 +2,9 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | v0.1 实现版 |
-| 版本 | v0.1.0 |
-| 日期 | 2026-12-12 |
+| 状态 | v0.1.1 修复版 |
+| 版本 | v0.1.1 |
+| 日期 | 2026-12-13 |
 | 项目 | tickd（独立项目） |
 | 阶段 | 已实现，随代码提交 |
 
@@ -156,7 +156,7 @@ tickd 的目标是提供一个**单机自托管、API 优先**的定时任务执
 |---|---|---|
 | `cron` | `cron` + `timezone` | 标准 5 字段 cron，分钟级 |
 | `interval` | `interval_seconds` | 固定间隔，最小 1 秒，按计划时间推进防漂移 |
-| `once` | `run_at` | 一次性任务，执行完成后自动禁用 |
+| `once` | `run_at` | 一次性任务，最后一次运行入队后禁用（该运行仍会执行） |
 
 **Executor（执行器）**
 
@@ -189,16 +189,18 @@ for task in tasks:
     // "skip" 策略保持不执行
 
     next = 第一个 > now 的计划时间
+    has_next = next 存在
     transaction:
-        UPDATE tasks SET next_run_at = next
+        UPDATE tasks SET next_run_at = next, revision = revision + 1
         WHERE id = task.id AND next_run_at = task.next_run_at
         // CAS 失败说明已被其他流程修改，回滚并跳过
 
         if decision == 执行:
+            dispatch_when_disabled = not has_next
             if queued_count >= max_queue:
-                INSERT task_runs(status='skipped', reason='queue_full', ...)
+                INSERT task_runs(status='skipped', reason='queue_full', dispatch_when_disabled=...)
             else:
-                INSERT task_runs(status='queued', ...)
+                INSERT task_runs(status='queued', dispatch_when_disabled=...)
     commit
 ```
 
@@ -216,7 +218,7 @@ for task in tasks:
 
 - cron：在任务时区内用 `schedule.Next` 计算；夏令时不存在的时间跳过，重复的时间只保留一次。
 - interval：`latest + interval`，循环直到大于 `now`。
-- once：没有下一次，执行完成后 `next_run_at = NULL` 并禁用任务。
+- once：没有下一次；最后一次运行入队时 `next_run_at = NULL` 并禁用任务，但该运行仍会执行。
 
 **任务变更语义**
 
@@ -272,6 +274,9 @@ for {
             mark skipped(reason=task_deleted)
             continue
         if 运行触发不是 manual and 任务已暂停:
+            mark skipped(reason=task_paused)
+            continue
+        if 运行触发不是 manual and 任务已禁用 and 运行的 dispatch_when_disabled=0:
             mark skipped(reason=task_disabled)
             continue
         if 运行快照的 concurrency_policy == "forbid" and 该任务已有 running:
@@ -291,6 +296,7 @@ for {
 - `allow`：允许同一任务并发执行，仍受全局 worker 上限约束。
 - 队列上限默认 1000，在**入队时**检查；达到上限的到期运行记为 `skipped(queue_full)`，避免无限堆积。
 - 手动触发时如果 `forbid` 且任务正在运行，API 预检查返回 409；Dispatcher 仍保留二次检查作为兜底。
+- 一次性任务的最后一次运行在任务被禁用（计划耗尽）后仍然可以执行；`dispatch_when_disabled` 区分这种情况和显式暂停。
 - 可选 jitter：生成运行记录时把 0~N 秒随机偏移加到 `scheduled_at`，`next_run_at` 保留 cron/interval 基准；Dispatcher 只领取 `scheduled_at <= now` 的运行，不阻塞 worker，也不改变调度基准。
 - Worker 顶层执行 `recover`；执行器 panic 记录为 `failed` 并写入日志，不允许拖垮整个进程。
 
@@ -345,7 +351,7 @@ for {
 执行规则：
 
 - 默认期望状态码为 `200-299`，可显式配置列表。
-- 默认不跟随重定向；开启后最多跟随 5 次，且每一跳都重新做 SSRF 检查。
+- 默认不跟随重定向；开启后最多跟随 5 次，且只允许同 host、非 HTTPS→HTTP 降级的跳转，每一跳都重新做 SSRF 检查。
 - 响应体最多读取 64 KiB 写入日志，超出部分截断并标记。
 - 超时覆盖连接、读取和重定向全过程。
 - 成功条件：最终状态码在期望列表中。
@@ -359,6 +365,7 @@ for {
   - 可配置 host 白名单；`allow_private_networks` 只能由管理员在任务配置中显式开启。
   - 重定向后的目标同样检查。
 - TLS 证书默认严格校验；v1 不提供“跳过证书校验”选项。需要私有 CA 时通过容器挂载 CA 文件并配置系统信任。
+- v1 HTTP 执行器不读取 `HTTP_PROXY`/`HTTPS_PROXY`，默认直连；代理出口环境请使用 Shell 任务配合 `curl`，或后续版本增加显式代理配置（需同时定义代理场景下的 SSRF 边界）。
 
 ### 6.7 超时、重试与退避
 
@@ -499,6 +506,8 @@ CREATE TABLE tasks (
     retry_backoff_seconds   INTEGER NOT NULL DEFAULT 30,
     jitter_seconds          INTEGER NOT NULL DEFAULT 0,
     idempotent              INTEGER NOT NULL DEFAULT 0,
+    revision                INTEGER NOT NULL DEFAULT 1,
+    paused                  INTEGER NOT NULL DEFAULT 0,
     created_at              INTEGER NOT NULL,
     updated_at              INTEGER NOT NULL,
     deleted_at              INTEGER
@@ -530,6 +539,7 @@ CREATE TABLE task_runs (
     error                 TEXT NOT NULL DEFAULT '',
     reason                TEXT NOT NULL DEFAULT '',
     misfire               INTEGER NOT NULL DEFAULT 0,
+    dispatch_when_disabled INTEGER NOT NULL DEFAULT 0,
     config_snapshot_json  TEXT NOT NULL,
     log_path              TEXT NOT NULL DEFAULT '',
     log_size              INTEGER NOT NULL DEFAULT 0,
@@ -557,6 +567,9 @@ CREATE INDEX ix_runs_finished
 - `max_attempts` 在 1~10 之间，退避上限 1 小时。
 - `config_json` 按任务类型做结构校验，未知字段拒绝（避免拼写错误被静默忽略）。
 - `config_snapshot_json` 保存生成运行记录时的完整运行快照，包括任务名称、类型、执行配置、超时、最大尝试次数、退避和幂等标记；敏感值只保留 `${ENV:NAME}` 引用。
+- `revision` 每次任务写入递增；API 更新使用 revision + next_run_at 双 CAS，避免并发 PATCH 丢更新或把暂停任务重新启用。
+- `paused` 表示显式暂停；一次性任务执行完成后是 `enabled=0, paused=0`，显式暂停是 `enabled=0, paused=1`，两者不能混用。
+- `dispatch_when_disabled` 标记“计划耗尽后的最后一次运行”或手动运行；Dispatcher 允许这类运行在任务因计划耗尽而禁用时执行，但显式暂停仍会阻止非手动运行。
 
 ## 8. API 设计
 
@@ -688,7 +701,7 @@ v0.2 的 Web UI 增加浏览器会话认证：
 | GET | `/readyz` | 数据库可读 + 调度器心跳正常 + 迁移完成 |
 | GET | `/metrics` | Prometheus 文本格式 |
 
-`/metrics` 默认只允许内网访问；如果绑定公网，必须在反向代理层限制。
+`/metrics` 需要管理员或运维 API Key；如果绑定公网，必须在反向代理层限制。
 
 ### 8.6 Web UI 规划（v0.2）
 
@@ -716,7 +729,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 | `TICKD_LOG_DIR` | `./data/logs` | 运行日志目录（Compose 使用 `/data/logs`） |
 | `TICKD_WORK_DIR` | `./data/work` | 任务工作目录根，也是默认工作目录（Compose 使用 `/data/work`） |
 | `TICKD_ADMIN_KEY` | 必填 | 管理员密钥，至少 32 字符 |
-| `TICKD_ADMIN_KEY_FILE` | 空 | 管理员密钥文件，二选一 |
+| `TICKD_ADMIN_KEY_FILE` | 空 | 管理员密钥文件，二选一；文件必须可被容器 UID 10001 读取 |
 | `TICKD_OPERATOR_KEY` | 空 | 运维密钥 |
 | `TICKD_OPERATOR_KEY_FILE` | 空 | 运维密钥文件 |
 | `TICKD_MAX_WORKERS` | `4` | 全局并发执行数 |
@@ -730,9 +743,10 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 | `TICKD_LOG_MAX_BYTES` | `10485760` | 单次日志上限（10 MiB） |
 | `TICKD_ALERT_WEBHOOK_URL` | 空 | 告警 Webhook 地址 |
 | `TICKD_ALERT_ON_INTERRUPTED` | `true` | `interrupted` 运行是否触发告警 |
-| `TICKD_ALERT_WEBHOOK_SECRET` | 空 | 告警 HMAC 密钥 |
+| `TICKD_ALERT_WEBHOOK_SECRET` | 空 | 告警 HMAC 密钥，至少 16 字符 |
+| `TICKD_ALERT_WEBHOOK_SECRET_FILE` | 空 | 告警 HMAC 密钥文件，二选一 |
 | `TICKD_ALERT_TIMEOUT` | `10s` | 告警请求超时 |
-| `TICKD_RATE_LIMIT_RPS` | `20` | 每个认证作用域的请求速率 |
+| `TICKD_RATE_LIMIT_RPS` | `20` | 每个客户端 IP 的请求速率 |
 | `TICKD_RATE_LIMIT_BURST` | `40` | 限流突发容量 |
 | `TICKD_AUTH_FAILURE_LIMIT` | `10` | 每 IP 每分钟认证失败上限，0 关闭 |
 | `TICKD_HTTP_ALLOWED_HOSTS` | 空 | HTTP 任务域名白名单，逗号分隔；`.example.com` 匹配子域名 |
@@ -762,10 +776,11 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 
 ### 10.2 密钥与敏感配置
 
-- 任务配置中的环境变量值支持 `${ENV:NAME}` 引用，运行时从进程环境解析，解析后的值不写数据库、不写日志。
-- Shell 命令和 HTTP Header 中同样支持 `${ENV:NAME}`；文档明确建议敏感值一律走引用。
-- 创建/更新任务的请求体可能包含明文，必须通过 TLS 传输；服务端不在响应中回显解析后的值。
-- 进程 env 通过 Docker Secret 或 `.env` 注入，`.env` 权限 0600。
+- 任务配置中的环境变量值支持 `${ENV:NAME}` 引用，运行时从进程环境解析；HTTP 日志和错误信息只保留 scheme + host，path/query 会脱敏，解析后的值不写数据库、不写日志。
+- Shell 命令和 HTTP Header 中同样支持 `${ENV:NAME}`；Shell 命令中的引用会被转换为安全的 shell 变量引用，不会把值直接插入命令源码。敏感值应放在 `config.env` 中并通过安全引用使用。
+- 管理员密钥默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE` / Docker Secret。告警 HMAC 密钥支持 `TICKD_ALERT_WEBHOOK_SECRET_FILE`。
+- 进程启动后会清除密钥环境变量，Shell 子进程过滤 `TICKD_*` 环境变量并拒绝 `${ENV:TICKD_*}`；服务进程设置 `PR_SET_DUMPABLE=0`，降低同 UID 子进程读取 `/proc/1/environ` 的风险。Docker inspect 仍可能保留容器创建时的环境变量，宿主机管理员应视为可信边界；真正的高隔离部署应把 Shell 执行器放到独立 UID/PID namespace 或独立容器。
+- HTTP 重定向默认拒绝跨 host 和 HTTPS→HTTP；Webhook 默认不跟随重定向。
 
 ### 10.3 容器加固
 
@@ -775,18 +790,20 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - `read_only: true`，仅 `/data` 卷和 `/tmp` tmpfs 可写
 - 不挂载 Docker socket，不使用 `privileged`
 - 设置 `HOME=/tmp`，避免工具尝试写用户目录
-- 资源限制（CPU/内存）由部署方按需配置
+- `init: true`、`pids_limit`、内存/CPU 限制和 Docker 日志轮转在 Compose 中默认开启
+- 生产环境建议把执行器放到独立 UID/容器，避免 Shell 任务读取 tickd 的配置和数据库
 
 ### 10.4 API 防护
 
 - 请求体 1 MiB 上限。
-- 每密钥和每 IP 令牌桶限流。
-- 认证失败单独限流并记录审计日志。
+- 每客户端 IP 令牌桶限流，认证失败、403 和 401 也受限。
+- 认证失败按 IP 限流并记录审计日志；operator 成功请求不会重置 admin 失败计数。
 - 只接受 JSON，拒绝未知字段。
 - 关闭 CORS；Web UI 与 API 同源部署，不开启跨域。
 - Web UI 启用 CSP、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`；Cookie 使用 `HttpOnly` + `SameSite=Strict`，HTTPS 下加 `Secure`；Cookie 认证的写请求校验 CSRF token。
 - 登录接口单独限流，避免 API Key 爆破；日志内容按纯文本渲染，禁止插入 HTML。
-- 所有写操作记录审计日志：时间、请求 ID、密钥角色、客户端 IP、操作对象、结果。
+- `/metrics` 需要管理员或运维 API Key；HTTP method label 归一化，未匹配路由不进入指标，避免基数膨胀。
+- 所有写操作记录审计日志：时间、请求 ID、密钥角色、客户端 IP、路径/对象、结果。
 
 ## 11. 可观测性
 
@@ -843,10 +860,19 @@ services:
     build:
       context: .
       args:
-        VERSION: "0.1.0"
-    image: tickd:0.1.0
+        VERSION: "0.1.1"
+    image: tickd:0.1.1
     container_name: tickd
     restart: unless-stopped
+    init: true
+    pids_limit: 512
+    mem_limit: "1g"
+    cpus: "2.0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       # 默认只绑定本机，公网访问请在前面加 TLS 反向代理。
       - "127.0.0.1:${TICKD_PORT:-8080}:8080"
@@ -855,7 +881,6 @@ services:
       TICKD_DB_PATH: "/data/tickd.db"
       TICKD_LOG_DIR: "/data/logs"
       TICKD_WORK_DIR: "/data/work"
-      # 也可以用 TICKD_ADMIN_KEY_FILE 挂载 Docker Secret。
       TICKD_ADMIN_KEY: "${TICKD_ADMIN_KEY:?TICKD_ADMIN_KEY must be set in .env}"
       TICKD_OPERATOR_KEY: "${TICKD_OPERATOR_KEY:-}"
       TICKD_MAX_WORKERS: "${TICKD_MAX_WORKERS:-4}"

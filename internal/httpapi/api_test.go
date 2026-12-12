@@ -164,6 +164,9 @@ func TestHealthAndReady(t *testing.T) {
 			t.Fatalf("%s status = %d body=%s", path, rec.Code, rec.Body.String())
 		}
 	}
+	if rec := doJSON(t, router, http.MethodGet, "/metrics", "", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated metrics status = %d", rec.Code)
+	}
 	rec := doJSON(t, router, http.MethodGet, "/api/v1/does-not-exist", testAdminKey, nil)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown route status = %d", rec.Code)

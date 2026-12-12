@@ -160,18 +160,23 @@ func (s *SQLiteStore) Ping(ctx context.Context) error {
 }
 
 func (s *SQLiteStore) CreateTask(ctx context.Context, task *model.Task) error {
+	if task.Revision < 1 {
+		task.Revision = 1
+	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO tasks (
 			id, name, description, type, config_json, schedule_kind, cron_expr,
 			interval_seconds, run_at, timezone, enabled, next_run_at,
 			misfire_policy, concurrency_policy, timeout_seconds, max_attempts,
-			retry_backoff_seconds, jitter_seconds, idempotent, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			retry_backoff_seconds, jitter_seconds, idempotent, revision, paused,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		task.ID, task.Name, task.Description, string(task.Type), string(task.Config),
 		string(task.ScheduleKind), nullString(task.CronExpr), nullInt(task.IntervalSeconds),
 		nullTimeMillis(task.RunAt), task.Timezone, boolToInt(task.Enabled), nullTimeMillis(task.NextRunAt),
 		string(task.MisfirePolicy), string(task.ConcurrencyPolicy), task.TimeoutSeconds, task.MaxAttempts,
 		task.RetryBackoffSeconds, task.JitterSeconds, boolToInt(task.Idempotent),
+		task.Revision, boolToInt(task.Paused),
 		timeToMillis(task.CreatedAt), timeToMillis(task.UpdatedAt),
 	)
 	return mapConstraintError(err)
@@ -230,33 +235,59 @@ func (s *SQLiteStore) ListTasks(ctx context.Context, filter TaskFilter) (Page[mo
 	return Page[model.Task]{Items: items, Total: total, Page: filter.Page, PageSize: filter.PageSize}, nil
 }
 
-// UpdateTask updates a task if its next_run_at still matches expectedNext.
-func (s *SQLiteStore) UpdateTask(ctx context.Context, task *model.Task, expectedNext *time.Time) error {
-	res, err := s.db.ExecContext(ctx, `
+// UpdateTask updates a task only if its revision and next_run_at still match.
+// If skipQueuedReason is non-empty, queued runs are skipped in the same
+// transaction so pausing/disabling cannot race a dispatcher claim.
+func (s *SQLiteStore) UpdateTask(ctx context.Context, task *model.Task, expectedRevision int64, expectedNext *time.Time, skipQueuedReason string, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin update task: %w", err)
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `
 		UPDATE tasks SET
 			name = ?, description = ?, type = ?, config_json = ?, schedule_kind = ?,
 			cron_expr = ?, interval_seconds = ?, run_at = ?, timezone = ?,
 			enabled = ?, next_run_at = ?, misfire_policy = ?, concurrency_policy = ?,
 			timeout_seconds = ?, max_attempts = ?, retry_backoff_seconds = ?,
-			jitter_seconds = ?, idempotent = ?, updated_at = ?
-		WHERE id = ? AND deleted_at IS NULL AND next_run_at IS ?`,
+			jitter_seconds = ?, idempotent = ?, paused = ?, revision = revision + 1,
+			updated_at = ?
+		WHERE id = ? AND deleted_at IS NULL AND revision = ? AND next_run_at IS ?`,
 		task.Name, task.Description, string(task.Type), string(task.Config), string(task.ScheduleKind),
 		nullString(task.CronExpr), nullInt(task.IntervalSeconds), nullTimeMillis(task.RunAt), task.Timezone,
 		boolToInt(task.Enabled), nullTimeMillis(task.NextRunAt), string(task.MisfirePolicy),
 		string(task.ConcurrencyPolicy), task.TimeoutSeconds, task.MaxAttempts,
 		task.RetryBackoffSeconds, task.JitterSeconds, boolToInt(task.Idempotent),
-		timeToMillis(task.UpdatedAt), task.ID, nullTimeMillis(expectedNext),
+		boolToInt(task.Paused), timeToMillis(task.UpdatedAt),
+		task.ID, expectedRevision, nullTimeMillis(expectedNext),
 	)
 	if err != nil {
+		tx.Rollback()
 		return mapConstraintError(err)
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {
+		tx.Rollback()
 		return fmt.Errorf("update task: %w", err)
 	}
 	if affected == 0 {
+		tx.Rollback()
 		return ErrConflict
 	}
+	if skipQueuedReason != "" {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE task_runs
+			SET status = 'skipped', reason = ?, finished_at = ?, duration_ms = 0
+			WHERE task_id = ? AND status = 'queued'`,
+			skipQueuedReason, timeToMillis(now), task.ID); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("skip queued runs: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit update task: %w", err)
+	}
+	task.Revision = expectedRevision + 1
 	return nil
 }
 
@@ -267,7 +298,8 @@ func (s *SQLiteStore) SoftDeleteTask(ctx context.Context, id string, now time.Ti
 		return fmt.Errorf("begin delete task: %w", err)
 	}
 	res, err := tx.ExecContext(ctx,
-		`UPDATE tasks SET deleted_at = ?, updated_at = ?, enabled = 0 WHERE id = ? AND deleted_at IS NULL`,
+		`UPDATE tasks SET deleted_at = ?, updated_at = ?, enabled = 0, revision = revision + 1
+		 WHERE id = ? AND deleted_at IS NULL`,
 		timeToMillis(now), timeToMillis(now), id)
 	if err != nil {
 		tx.Rollback()
@@ -325,7 +357,7 @@ func (s *SQLiteStore) ListDueTasks(ctx context.Context, now time.Time, limit int
 // AdvanceTaskSchedule advances next_run_at with a compare-and-swap.
 func (s *SQLiteStore) AdvanceTaskSchedule(ctx context.Context, taskID string, expectedNext time.Time, next *time.Time, enabled bool) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE tasks SET next_run_at = ?, enabled = ?
+		UPDATE tasks SET next_run_at = ?, enabled = ?, revision = revision + 1
 		WHERE id = ? AND enabled = 1 AND deleted_at IS NULL AND next_run_at = ?`,
 		nullTimeMillis(next), boolToInt(enabled), taskID, timeToMillis(expectedNext))
 	if err != nil {
@@ -338,28 +370,12 @@ func (s *SQLiteStore) AdvanceTaskSchedule(ctx context.Context, taskID string, ex
 	return affected == 1, nil
 }
 
-// SkipQueuedRuns marks all queued runs of a task as skipped.
-func (s *SQLiteStore) SkipQueuedRuns(ctx context.Context, taskID, reason string, now time.Time) (int, error) {
-	res, err := s.db.ExecContext(ctx, `
-		UPDATE task_runs
-		SET status = 'skipped', reason = ?, finished_at = ?, duration_ms = 0
-		WHERE task_id = ? AND status = 'queued'`,
-		reason, timeToMillis(now), taskID)
-	if err != nil {
-		return 0, fmt.Errorf("skip queued runs: %w", err)
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("skip queued runs: %w", err)
-	}
-	return int(affected), nil
-}
-
 const taskSelect = `SELECT
 		id, name, description, type, config_json, schedule_kind, cron_expr,
 		interval_seconds, run_at, timezone, enabled, next_run_at,
 		misfire_policy, concurrency_policy, timeout_seconds, max_attempts,
-		retry_backoff_seconds, jitter_seconds, idempotent, created_at, updated_at, deleted_at
+		retry_backoff_seconds, jitter_seconds, idempotent, revision, paused,
+		created_at, updated_at, deleted_at
 		FROM tasks`
 
 type rowScanner interface {
@@ -380,6 +396,8 @@ func scanTask(scanner rowScanner) (*model.Task, error) {
 		misfire      string
 		concurrency  string
 		idempotent   int
+		revision     int64
+		paused       int
 		createdAt    int64
 		updatedAt    int64
 		deletedAt    sql.NullInt64
@@ -388,7 +406,8 @@ func scanTask(scanner rowScanner) (*model.Task, error) {
 		&task.ID, &task.Name, &task.Description, &taskType, &config, &scheduleKind, &cronExpr,
 		&interval, &runAt, &task.Timezone, &enabled, &nextRunAt,
 		&misfire, &concurrency, &task.TimeoutSeconds, &task.MaxAttempts,
-		&task.RetryBackoffSeconds, &task.JitterSeconds, &idempotent, &createdAt, &updatedAt, &deletedAt,
+		&task.RetryBackoffSeconds, &task.JitterSeconds, &idempotent, &revision, &paused,
+		&createdAt, &updatedAt, &deletedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -404,6 +423,8 @@ func scanTask(scanner rowScanner) (*model.Task, error) {
 	task.MisfirePolicy = model.MisfirePolicy(misfire)
 	task.ConcurrencyPolicy = model.ConcurrencyPolicy(concurrency)
 	task.Idempotent = idempotent != 0
+	task.Revision = revision
+	task.Paused = paused != 0
 	task.CreatedAt = timeFromMillis(createdAt)
 	task.UpdatedAt = timeFromMillis(updatedAt)
 	task.DeletedAt = timePtrFromNull(deletedAt)

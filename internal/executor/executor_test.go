@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -24,11 +26,11 @@ func snapshotFor(t *testing.T, taskType model.TaskType, cfg any) model.RunSnapsh
 }
 
 func TestShellExecutorSuccessAndEnv(t *testing.T) {
-	t.Setenv("TICKD_TEST_VALUE", "expanded")
+	t.Setenv("TEST_VALUE", "expanded")
 	root := t.TempDir()
 	exec := &ShellExecutor{WorkdirRoot: root}
 	snap := snapshotFor(t, model.TaskTypeShell, ShellConfig{
-		Command: `printf '%s\n' "$TICKD_TEST_VALUE"`,
+		Command: `printf '%s\n' "$TEST_VALUE"`,
 		Workdir: root + "/nested",
 	})
 	var log bytes.Buffer
@@ -125,8 +127,113 @@ func TestHTTPExecutorBlocksPrivateNetworks(t *testing.T) {
 	}
 }
 
+func TestShellExecutorHidesTickdEnvironment(t *testing.T) {
+	t.Setenv("TICKD_ADMIN_KEY", "super-secret-admin-key")
+	t.Setenv("TEST_PUBLIC_VALUE", "visible")
+	exec := &ShellExecutor{WorkdirRoot: t.TempDir()}
+	snap := snapshotFor(t, model.TaskTypeShell, ShellConfig{Command: "env"})
+	var log bytes.Buffer
+	result := exec.Execute(context.Background(), snap, &log)
+	if result.Err != nil {
+		t.Fatalf("execute: %v", result.Err)
+	}
+	if strings.Contains(log.String(), "super-secret-admin-key") || strings.Contains(log.String(), "TICKD_ADMIN_KEY") {
+		t.Fatalf("tickd secret leaked into child environment: %q", log.String())
+	}
+	if !strings.Contains(log.String(), "TEST_PUBLIC_VALUE=visible") {
+		t.Fatalf("expected public env var, log = %q", log.String())
+	}
+}
+
+func TestShellExecutorDoesNotEvaluateEnvValues(t *testing.T) {
+	marker := t.TempDir() + "/pwned"
+	t.Setenv("TEST_INJECT", "$(touch "+marker+")")
+	exec := &ShellExecutor{WorkdirRoot: t.TempDir()}
+	snap := snapshotFor(t, model.TaskTypeShell, ShellConfig{Command: "echo ${ENV:TEST_INJECT}"})
+	var log bytes.Buffer
+	result := exec.Execute(context.Background(), snap, &log)
+	if result.Err != nil {
+		t.Fatalf("execute: %v", result.Err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("environment value was evaluated as shell code")
+	}
+	if !strings.Contains(log.String(), "$(touch "+marker+")") {
+		t.Fatalf("unexpected output: %q", log.String())
+	}
+}
+
+func TestShellExecutorRejectsReservedExpansion(t *testing.T) {
+	t.Setenv("TICKD_ADMIN_KEY", "super-secret-admin-key")
+	exec := &ShellExecutor{WorkdirRoot: t.TempDir()}
+	snap := snapshotFor(t, model.TaskTypeShell, ShellConfig{Command: "echo ${ENV:TICKD_ADMIN_KEY}"})
+	result := exec.Execute(context.Background(), snap, &bytes.Buffer{})
+	if result.Err == nil {
+		t.Fatal("expected reserved environment expansion to fail")
+	}
+	if strings.Contains(result.Err.Error(), "super-secret-admin-key") {
+		t.Fatalf("error leaked secret: %v", result.Err)
+	}
+}
+
+func TestShellExecutorDetachedChildDoesNotBlock(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid is not available")
+	}
+	exec := &ShellExecutor{WorkdirRoot: t.TempDir(), WaitDelay: 200 * time.Millisecond}
+	snap := snapshotFor(t, model.TaskTypeShell, ShellConfig{Command: "setsid sleep 5 &"})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_ = exec.Execute(ctx, snap, &bytes.Buffer{})
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("detached child blocked execution for %s", elapsed)
+	}
+}
+
+func TestHTTPExecutorRedactsExpandedURL(t *testing.T) {
+	t.Setenv("TEST_URL_SECRET", "super-secret-token")
+	exec := &HTTPExecutor{}
+	snap := snapshotFor(t, model.TaskTypeHTTP, HTTPConfig{
+		Method: "GET", URL: "http://127.0.0.1:1/path/${ENV:TEST_URL_SECRET}",
+		AllowPrivateNetworks: true,
+	})
+	var log bytes.Buffer
+	result := exec.Execute(context.Background(), snap, &log)
+	if result.Err == nil {
+		t.Fatal("expected request failure")
+	}
+	if strings.Contains(result.Err.Error(), "super-secret-token") || strings.Contains(log.String(), "super-secret-token") {
+		t.Fatalf("expanded secret leaked: err=%v log=%q", result.Err, log.String())
+	}
+}
+
+func TestHTTPExecutorRejectsCrossHostRedirect(t *testing.T) {
+	targetHit := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit = true
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer source.Close()
+
+	exec := &HTTPExecutor{}
+	snap := snapshotFor(t, model.TaskTypeHTTP, HTTPConfig{
+		Method: "GET", URL: source.URL, FollowRedirects: true, AllowPrivateNetworks: true,
+	})
+	result := exec.Execute(context.Background(), snap, &bytes.Buffer{})
+	if result.Err == nil {
+		t.Fatal("expected cross-host redirect to be rejected")
+	}
+	if targetHit {
+		t.Fatal("cross-host redirect target was contacted")
+	}
+}
+
 func TestIsDeniedIP(t *testing.T) {
-	for _, raw := range []string{"127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1", "::1", "fd00::1"} {
+	for _, raw := range []string{"127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1", "::1", "fd00::1", "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1", "2001:db8::1"} {
 		if !isDeniedIP(net.ParseIP(raw)) {
 			t.Errorf("%s should be denied", raw)
 		}

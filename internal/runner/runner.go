@@ -8,8 +8,8 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"os"
+	"runtime/debug"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -41,7 +41,6 @@ type Runner struct {
 	wake    chan struct{}
 	done    chan struct{}
 	wg      sync.WaitGroup
-	busy    atomic.Int64
 }
 
 // New creates a Runner.
@@ -104,21 +103,19 @@ func (r *Runner) Run(ctx context.Context) {
 			}
 			continue
 		}
-		r.busy.Add(1)
 		if r.metrics != nil {
-			r.metrics.WorkerBusy.Set(float64(r.busy.Load()))
+			r.metrics.WorkerBusy.Inc()
 		}
 		r.wg.Add(1)
 		go func(run *model.TaskRun) {
 			defer r.wg.Done()
 			defer func() {
 				<-sem
-				r.busy.Add(-1)
 				if r.metrics != nil {
-					r.metrics.WorkerBusy.Set(float64(r.busy.Load()))
+					r.metrics.WorkerBusy.Dec()
 				}
 			}()
-			r.execute(run)
+			r.runWorker(run)
 		}(claimed)
 	}
 }
@@ -155,6 +152,34 @@ func (r *Runner) Wait(ctx context.Context) bool {
 	}
 }
 
+func (r *Runner) runWorker(run *model.TaskRun) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			now := r.clock.Now().UTC()
+			stack := debug.Stack()
+			err := fmt.Errorf("panic: %v", rec)
+			r.logger.Error("run panicked", "run_id", run.ID, "task_id", run.TaskID,
+				"panic", rec, "stack", string(stack))
+			finish := store.RunFinish{
+				Status: model.RunFailed, FinishedAt: now, DurationMS: 0,
+				Error: truncate(err.Error(), 4096), Reason: "panic", LogPath: run.LogPath,
+			}
+			actual, finishErr := r.store.FinishRun(context.Background(), run.ID, finish)
+			if finishErr != nil {
+				r.logger.Error("finish panicked run", "run_id", run.ID, "error", finishErr)
+				return
+			}
+			if r.metrics != nil {
+				r.metrics.ObserveRun(string(actual), string(run.TaskType), 0)
+			}
+			if actual != model.RunCanceled {
+				r.maybeAlert(run, actual, executor.Result{Err: err}, finish, run.LogPath)
+			}
+		}
+	}()
+	r.execute(run)
+}
+
 func (r *Runner) execute(run *model.TaskRun) {
 	start := r.clock.Now().UTC()
 	var snapshot model.RunSnapshot
@@ -177,6 +202,10 @@ func (r *Runner) execute(run *model.TaskRun) {
 	} else {
 		file = f
 		writer = logfile.NewLimitedWriter(file, r.cfg.LogMaxBytes)
+	}
+	run.LogPath = relPath
+	if err := r.store.SetRunLogPath(context.Background(), run.ID, relPath); err != nil {
+		r.logger.Warn("record run log path", "run_id", run.ID, "error", err)
 	}
 	defer func() {
 		if file != nil {
@@ -243,6 +272,18 @@ func (r *Runner) execute(run *model.TaskRun) {
 		errMsg = truncate(result.Err.Error(), 4096)
 	}
 
+	fmt.Fprintf(writer, "[tickd] run finish status=%s duration_ms=%d\n", status, duration.Milliseconds())
+	if logErr := writer.Err(); logErr != nil {
+		if status == model.RunSucceeded {
+			status = model.RunFailed
+			reason = "log_write_failed"
+		}
+		if errMsg == "" {
+			errMsg = truncate(logErr.Error(), 4096)
+		} else {
+			errMsg = truncate(errMsg+"; log write failed: "+logErr.Error(), 4096)
+		}
+	}
 	finish := store.RunFinish{
 		Status:       status,
 		FinishedAt:   execEnd,
@@ -255,9 +296,10 @@ func (r *Runner) execute(run *model.TaskRun) {
 		LogSize:      writer.Written(),
 		LogTruncated: writer.Truncated(),
 	}
-	fmt.Fprintf(writer, "[tickd] run finish status=%s duration_ms=%d\n", status, duration.Milliseconds())
-	if err := r.store.FinishRun(context.Background(), run.ID, finish); err != nil {
+	if actual, err := r.store.FinishRun(context.Background(), run.ID, finish); err != nil {
 		r.logger.Error("finish run", "run_id", run.ID, "error", err)
+	} else {
+		status = actual
 	}
 	if err := file.Close(); err != nil {
 		r.logger.Warn("close run log", "run_id", run.ID, "error", err)
@@ -282,14 +324,20 @@ func (r *Runner) finishWithLog(run *model.TaskRun, status model.RunStatus, start
 	if err != nil {
 		msg = truncate(err.Error(), 4096)
 	}
+	run.LogPath = relPath
 	fmt.Fprintf(writer, "[tickd] run finish status=%s reason=%s error=%s\n", status, reason, msg)
+	if logErr := writer.Err(); logErr != nil && msg == "" {
+		msg = truncate(logErr.Error(), 4096)
+	}
 	finish := store.RunFinish{
 		Status: status, FinishedAt: now, DurationMS: now.Sub(start).Milliseconds(),
 		ExitCode: exitCode, HTTPStatus: httpStatus, Error: msg, Reason: reason,
 		LogPath: relPath, LogSize: writer.Written(), LogTruncated: writer.Truncated(),
 	}
-	if err := r.store.FinishRun(context.Background(), run.ID, finish); err != nil {
+	if actual, err := r.store.FinishRun(context.Background(), run.ID, finish); err != nil {
 		r.logger.Error("finish run", "run_id", run.ID, "error", err)
+	} else {
+		status = actual
 	}
 	if r.metrics != nil {
 		r.metrics.ObserveRun(string(status), string(run.TaskType), now.Sub(start))
@@ -303,13 +351,16 @@ func (r *Runner) finish(run *model.TaskRun, status model.RunStatus, start, end t
 	if err != nil {
 		msg = truncate(err.Error(), 4096)
 	}
+	run.LogPath = relPath
 	finish := store.RunFinish{
 		Status: status, FinishedAt: end, DurationMS: end.Sub(start).Milliseconds(),
 		ExitCode: exitCode, HTTPStatus: httpStatus, Error: msg, Reason: reason,
 		LogPath: relPath, LogSize: logSize, LogTruncated: truncated,
 	}
-	if err := r.store.FinishRun(context.Background(), run.ID, finish); err != nil {
+	if actual, err := r.store.FinishRun(context.Background(), run.ID, finish); err != nil {
 		r.logger.Error("finish run", "run_id", run.ID, "error", err)
+	} else {
+		status = actual
 	}
 	if r.metrics != nil {
 		r.metrics.ObserveRun(string(status), string(run.TaskType), end.Sub(start))
@@ -331,16 +382,17 @@ func (r *Runner) maybeRetry(run *model.TaskRun, snapshot *model.RunSnapshot, res
 	backoff := retryBackoff(snapshot.RetryBackoffSeconds, run.Attempt)
 	now := r.clock.Now().UTC()
 	retry := &model.TaskRun{
-		ID:             newID(),
-		TaskID:         run.TaskID,
-		TaskName:       run.TaskName,
-		TaskType:       run.TaskType,
-		Trigger:        model.TriggerRetry,
-		Attempt:        run.Attempt + 1,
-		RetryOfRunID:   &run.ID,
-		ScheduledAt:    now.Add(backoff),
-		ConfigSnapshot: run.ConfigSnapshot,
-		CreatedAt:      now,
+		ID:                   newID(),
+		TaskID:               run.TaskID,
+		TaskName:             run.TaskName,
+		TaskType:             run.TaskType,
+		Trigger:              model.TriggerRetry,
+		Attempt:              run.Attempt + 1,
+		RetryOfRunID:         &run.ID,
+		ScheduledAt:          now.Add(backoff),
+		DispatchWhenDisabled: run.DispatchWhenDisabled,
+		ConfigSnapshot:       run.ConfigSnapshot,
+		CreatedAt:            now,
 	}
 	created, retryStatus, err := r.store.CreateRetryRun(context.Background(), retry, r.cfg.MaxQueue)
 	if err != nil {

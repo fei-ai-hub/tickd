@@ -70,6 +70,8 @@ Authorization: Bearer <key>
     "command": "./backup.sh --full"
   },
   "enabled": true,
+  "paused": false,
+  "revision": 1,
   "next_run_at": "2026-12-12T19:00:00Z",
   "timeout_seconds": 1800,
   "max_attempts": 3,
@@ -168,7 +170,7 @@ Authorization: Bearer <key>
 
 `PATCH /api/v1/tasks/{id}`（管理员）
 
-请求体可以只包含要修改的字段，支持创建接口的全部字段以及 `enabled`。修改调度后会从当前时间重新计算 `next_run_at`，不会补跑旧周期。
+请求体可以只包含要修改的字段，支持创建接口的全部字段以及 `enabled`。`enabled=false` 等价暂停（同时设置 `paused=true`），`enabled=true` 恢复；修改调度后会从当前时间重新计算 `next_run_at`，不会补跑旧周期。
 
 ```json
 {
@@ -216,7 +218,7 @@ Authorization: Bearer <key>
 - `command` 必填，通过 `<shell> -lc <command>` 执行。
 - `workdir` 必须在 `TICKD_WORK_DIR` 下；不存在时自动创建。
 - `shell` 默认 `/bin/sh`。
-- 支持 `${ENV:NAME}` 引用进程环境变量；缺失会直接失败。
+- 支持 `${ENV:NAME}` 引用进程环境变量；缺失会直接失败。`TICKD_` 前缀为系统保留，不能用于任务环境变量或引用。
 
 ### HTTP
 
@@ -235,8 +237,9 @@ Authorization: Bearer <key>
 - 默认期望 `200-299`。
 - 默认拒绝回环、私网、链路本地和保留地址；内网请求需显式设置 `allow_private_networks: true`。
 - `TICKD_HTTP_ALLOWED_HOSTS` 可进一步限制域名；`.example.com` 匹配其子域名。
-- 默认不跟随重定向；开启后最多 5 跳，每一跳都重新检查地址。
+- 默认不跟随重定向；开启后最多 5 跳，只允许同 host 且不允许 HTTPS→HTTP 降级，每一跳都重新检查地址。
 - 响应体最多记录 64 KiB。
+- v1 默认直连，不读取 `HTTP_PROXY`/`HTTPS_PROXY`；代理出口环境请使用 Shell 任务配合 `curl`。
 
 ## 运行接口
 
@@ -297,7 +300,7 @@ Authorization: Bearer <key>
 | GET | `/readyz` | 数据库可读且调度器心跳正常 |
 | GET | `/metrics` | Prometheus 文本格式 |
 
-`/metrics` 未鉴权，应只允许内网访问。
+`/metrics` 需要管理员或运维 API Key（`X-API-Key` 或 Bearer），并受 API 限流保护。
 
 ## curl 示例
 

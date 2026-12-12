@@ -24,6 +24,20 @@ func TestLimitedWriterCapsAndMarksTruncated(t *testing.T) {
 	}
 }
 
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, os.ErrClosed }
+
+func TestLimitedWriterReportsError(t *testing.T) {
+	w := NewLimitedWriter(failingWriter{}, 100)
+	if _, err := w.Write([]byte("x")); err == nil {
+		t.Fatal("expected write error")
+	}
+	if w.Err() == nil {
+		t.Fatal("expected Err to expose the write failure")
+	}
+}
+
 func TestTailLines(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "run.log")
 	if err := os.WriteFile(path, []byte("one\ntwo\nthree\n"), 0o600); err != nil {

@@ -110,6 +110,9 @@ func validateShell(cfg ShellConfig, workdirRoot string) error {
 		if !envNamePattern.MatchString(key) {
 			return fmt.Errorf("invalid environment variable name %q", key)
 		}
+		if strings.HasPrefix(key, "TICKD_") {
+			return fmt.Errorf("environment variable name %q is reserved", key)
+		}
 		if len(value) > maxEnvValueBytes {
 			return fmt.Errorf("environment variable %s exceeds %d bytes", key, maxEnvValueBytes)
 		}
@@ -169,7 +172,7 @@ func validateHTTP(cfg HTTPConfig, allowedHosts []string) error {
 func validateURL(raw string, allowedHosts []string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("invalid http url: %w", err)
+		return fmt.Errorf("invalid http url")
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("http url scheme must be http or https")

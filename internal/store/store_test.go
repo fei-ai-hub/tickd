@@ -65,6 +65,147 @@ func newRun(t *testing.T, task *model.Task, scheduled time.Time) *model.TaskRun 
 	}
 }
 
+func TestConcurrentUpdatesConflictOnRevision(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	next := time.Now().UTC().Add(time.Minute).Truncate(time.Millisecond)
+	task := newTestTask(t, next)
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	a, err := st.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := st.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Name = "first"
+	a.UpdatedAt = time.Now().UTC()
+	if err := st.UpdateTask(ctx, a, a.Revision, &next, "", a.UpdatedAt); err != nil {
+		t.Fatal(err)
+	}
+	b.Name = "second"
+	b.UpdatedAt = time.Now().UTC()
+	if err := st.UpdateTask(ctx, b, b.Revision, &next, "", b.UpdatedAt); err != ErrConflict {
+		t.Fatalf("stale update error = %v, want conflict", err)
+	}
+}
+
+func TestRecoverCanceledRun(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	task := newTestTask(t, now.Add(time.Minute))
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	run := newRun(t, task, now)
+	if err := st.CreateManualRun(ctx, run, 100); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := st.ClaimNextRun(ctx, now)
+	if err != nil || claimed == nil {
+		t.Fatalf("claim: %+v err=%v", claimed, err)
+	}
+	if _, err := st.RequestCancel(ctx, run.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecoverRunning(ctx, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetRun(ctx, run.ID)
+	if err != nil || got.Status != model.RunCanceled {
+		t.Fatalf("recovered canceled run = %+v err=%v", got, err)
+	}
+}
+
+func TestRetryAllowedForExhaustedOnce(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	runAt := time.Now().UTC().Add(-time.Minute)
+	task := newTestTask(t, time.Now().UTC().Add(time.Minute))
+	task.ScheduleKind = model.ScheduleOnce
+	task.RunAt = &runAt
+	task.NextRunAt = nil
+	task.Enabled = false
+	task.Paused = false
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	run := newRun(t, task, time.Now().UTC())
+	run.Trigger = model.TriggerRetry
+	run.DispatchWhenDisabled = true
+	created, status, err := st.CreateRetryRun(ctx, run, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !created || status != model.RunQueued {
+		t.Fatalf("created=%v status=%s", created, status)
+	}
+	if claimed, err := st.ClaimNextRun(ctx, time.Now().UTC().Add(time.Second)); err != nil || claimed == nil {
+		t.Fatalf("claim: %+v err=%v", claimed, err)
+	}
+}
+
+func TestFinishRunHonorsCancelRequest(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	task := newTestTask(t, now.Add(time.Minute))
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	run := newRun(t, task, now)
+	if err := st.CreateManualRun(ctx, run, 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNextRun(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RequestCancel(ctx, run.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	actual, err := st.FinishRun(ctx, run.ID, RunFinish{
+		Status: model.RunSucceeded, FinishedAt: now, DurationMS: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actual != model.RunCanceled {
+		t.Fatalf("actual status = %s, want canceled", actual)
+	}
+	got, err := st.GetRun(ctx, run.ID)
+	if err != nil || got.Status != model.RunCanceled {
+		t.Fatalf("stored run = %+v err=%v", got, err)
+	}
+}
+
+func TestSetRunLogPath(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	task := newTestTask(t, now.Add(time.Minute))
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	run := newRun(t, task, now)
+	if err := st.CreateManualRun(ctx, run, 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNextRun(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetRunLogPath(ctx, run.ID, "2026/12/13/x.log"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetRun(ctx, run.ID)
+	if err != nil || got.LogPath != "2026/12/13/x.log" {
+		t.Fatalf("run log path = %q err=%v", got.LogPath, err)
+	}
+}
+
 func TestTaskCRUDAndOptimisticUpdate(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
@@ -79,7 +220,7 @@ func TestTaskCRUDAndOptimisticUpdate(t *testing.T) {
 	}
 	got.Name = "renamed"
 	got.UpdatedAt = time.Now().UTC()
-	if err := st.UpdateTask(ctx, got, task.NextRunAt); err != nil {
+	if err := st.UpdateTask(ctx, got, got.Revision, task.NextRunAt, "", got.UpdatedAt); err != nil {
 		t.Fatal(err)
 	}
 	advanced := next.Add(time.Minute)
@@ -88,7 +229,7 @@ func TestTaskCRUDAndOptimisticUpdate(t *testing.T) {
 	}
 	got.Name = "again"
 	got.UpdatedAt = time.Now().UTC()
-	if err := st.UpdateTask(ctx, got, task.NextRunAt); err != ErrConflict {
+	if err := st.UpdateTask(ctx, got, got.Revision, task.NextRunAt, "", got.UpdatedAt); err != ErrConflict {
 		t.Fatalf("expected conflict, got %v", err)
 	}
 	page, err := st.ListTasks(ctx, TaskFilter{Page: 1, PageSize: 10})
@@ -121,7 +262,7 @@ func TestEnqueueAndClaim(t *testing.T) {
 		t.Fatalf("claimed status=%s started=%v", claimed.Status, claimed.StartedAt)
 	}
 	finish := RunFinish{Status: model.RunSucceeded, FinishedAt: now, DurationMS: 10, LogPath: "x/y.log", LogSize: 12}
-	if err := st.FinishRun(ctx, run.ID, finish); err != nil {
+	if _, err := st.FinishRun(ctx, run.ID, finish); err != nil {
 		t.Fatal(err)
 	}
 	got, err := st.GetRun(ctx, run.ID)
@@ -234,7 +375,7 @@ func TestPurgeRuns(t *testing.T) {
 	if err != nil || claimed == nil {
 		t.Fatalf("claim: %+v err=%v", claimed, err)
 	}
-	if err := st.FinishRun(ctx, run.ID, RunFinish{
+	if _, err := st.FinishRun(ctx, run.ID, RunFinish{
 		Status: model.RunSucceeded, FinishedAt: now.Add(-48 * time.Hour), LogPath: "2026/01/01/x.log",
 	}); err != nil {
 		t.Fatal(err)

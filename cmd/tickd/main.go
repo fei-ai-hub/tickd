@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/sys/unix"
 
 	"tickd/internal/alert"
 	"tickd/internal/clock"
@@ -43,6 +44,8 @@ func run() error {
 	logger := newLogger(cfg)
 	slog.SetDefault(logger)
 	gin.SetMode(gin.ReleaseMode)
+	clearSecretEnv()
+	hardenProcess(logger)
 
 	if err := ensureDirectory(cfg.LogDir); err != nil {
 		return err
@@ -111,7 +114,7 @@ func run() error {
 		}
 		return nil
 	}
-	router := httpapi.NewRouter(cfg, svc, sched, m, logger, ready)
+	router := httpapi.NewRouter(cfg, svc, m, logger, ready, state.ShuttingDown)
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           router,
@@ -144,6 +147,9 @@ func run() error {
 		waitMaintenance(maintenanceDone, logger)
 		return fmt.Errorf("http server: %w", err)
 	case <-ctx.Done():
+		// Restore default signal handling so a second SIGTERM can force abort
+		// a stuck shutdown.
+		stop()
 		logger.Info("shutting down", "timeout", cfg.ShutdownTimeout)
 	}
 
@@ -201,15 +207,24 @@ func maintenanceLoop(ctx context.Context, svc *service.Service, logger *slog.Log
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			purgeCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-			if _, err := svc.Purge(purgeCtx); err != nil {
-				logger.Error("run retention failed", "error", err)
-			}
-			if err := svc.CleanupOrphanLogs(purgeCtx); err != nil {
-				logger.Warn("cleanup orphan logs failed", "error", err)
-			}
-			cancel()
+			safeMaintenance(ctx, svc, logger)
 		}
+	}
+}
+
+func safeMaintenance(ctx context.Context, svc *service.Service, logger *slog.Logger) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			logger.Error("maintenance panic recovered", "panic", rec)
+		}
+	}()
+	purgeCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	if _, err := svc.Purge(purgeCtx); err != nil {
+		logger.Error("run retention failed", "error", err)
+	}
+	if err := svc.CleanupOrphanLogs(purgeCtx); err != nil {
+		logger.Warn("cleanup orphan logs failed", "error", err)
 	}
 }
 
@@ -236,4 +251,26 @@ func newLogger(cfg config.Config) *slog.Logger {
 		handler = slog.NewTextHandler(os.Stdout, options)
 	}
 	return slog.New(handler)
+}
+
+// hardenProcess prevents same-UID child processes from reading tickd's
+// /proc/<pid>/environ through ptrace-like access. It is best effort.
+func hardenProcess(logger *slog.Logger) {
+	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+		logger.Warn("disable process dumpable failed", "error", err)
+	}
+}
+
+// clearSecretEnv removes secrets from the process environment after config
+// has been loaded. Shell tasks get a filtered environment, and this removes
+// the values from ordinary environment inspection as well.
+func clearSecretEnv() {
+	for _, key := range []string{
+		"TICKD_ADMIN_KEY", "TICKD_ADMIN_KEY_FILE",
+		"TICKD_OPERATOR_KEY", "TICKD_OPERATOR_KEY_FILE",
+		"TICKD_ALERT_WEBHOOK_SECRET", "TICKD_ALERT_WEBHOOK_SECRET_FILE",
+		"TICKD_ALERT_WEBHOOK_URL",
+	} {
+		_ = os.Unsetenv(key)
+	}
 }

@@ -9,15 +9,16 @@ import (
 
 	"tickd/internal/config"
 	"tickd/internal/metrics"
-	"tickd/internal/scheduler"
 	"tickd/internal/service"
 )
 
 const maxBodyBytes = 1 << 20 // 1 MiB
 
-// NewRouter builds the HTTP API.
-func NewRouter(cfg config.Config, svc *service.Service, sched *scheduler.Scheduler,
-	m *metrics.Metrics, logger *slog.Logger, ready func(context.Context) error) *gin.Engine {
+// NewRouter builds the HTTP API. shuttingDown is optional and lets requests
+// accepted during graceful shutdown receive a 503 instead of a dropped
+// connection.
+func NewRouter(cfg config.Config, svc *service.Service, m *metrics.Metrics,
+	logger *slog.Logger, ready func(context.Context) error, shuttingDown func() bool) *gin.Engine {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -43,26 +44,37 @@ func NewRouter(cfg config.Config, svc *service.Service, sched *scheduler.Schedul
 		metricsMiddleware(m),
 	)
 
-	router.GET("/healthz", h.healthz)
-	router.GET("/readyz", h.readyz)
-	router.GET("/metrics", h.metricsHandler)
-
-	api := router.Group("/api/v1")
-	api.Use(bodyLimitMiddleware(maxBodyBytes))
-
 	authFailures := newAuthFailureLimiter(cfg.AuthFailureLimit)
 	adminOnly := authMiddleware(cfg.AdminKey, cfg.OperatorKey, false, authFailures, logger)
 	adminOrOperator := authMiddleware(cfg.AdminKey, cfg.OperatorKey, true, authFailures, logger)
 	rateLimit := rateLimitMiddleware(cfg.RateLimitRPS, cfg.RateLimitBurst)
 
-	adminAPI := api.Group("", adminOnly, rateLimit)
+	if shuttingDown != nil {
+		router.Use(func(c *gin.Context) {
+			path := c.Request.URL.Path
+			if shuttingDown() && path != "/healthz" && path != "/readyz" {
+				respondError(c, http.StatusServiceUnavailable, "shutting_down", "server is shutting down")
+				return
+			}
+			c.Next()
+		})
+	}
+
+	router.GET("/healthz", h.healthz)
+	router.GET("/readyz", h.readyz)
+	router.GET("/metrics", rateLimit, adminOrOperator, h.metricsHandler)
+
+	api := router.Group("/api/v1")
+	api.Use(bodyLimitMiddleware(maxBodyBytes))
+
+	adminAPI := api.Group("", rateLimit, adminOnly)
 	adminAPI.POST("/tasks", h.createTask)
 	adminAPI.PATCH("/tasks/:id", h.updateTask)
 	adminAPI.DELETE("/tasks/:id", h.deleteTask)
 	adminAPI.POST("/tasks/:id/pause", h.pauseTask)
 	adminAPI.POST("/tasks/:id/resume", h.resumeTask)
 
-	operatorAPI := api.Group("", adminOrOperator, rateLimit)
+	operatorAPI := api.Group("", rateLimit, adminOrOperator)
 	operatorAPI.GET("/tasks", h.listTasks)
 	operatorAPI.GET("/tasks/:id", h.getTask)
 	operatorAPI.POST("/tasks/:id/run", h.triggerTask)

@@ -62,6 +62,8 @@ type taskDTO struct {
 	Schedule            scheduleDTO     `json:"schedule"`
 	Config              json.RawMessage `json:"config"`
 	Enabled             bool            `json:"enabled"`
+	Paused              bool            `json:"paused"`
+	Revision            int64           `json:"revision"`
 	NextRunAt           *string         `json:"next_run_at"`
 	TimeoutSeconds      int             `json:"timeout_seconds"`
 	MaxAttempts         int             `json:"max_attempts"`
@@ -125,6 +127,8 @@ func taskToDTO(task *model.Task) taskDTO {
 		Type:                task.Type,
 		Config:              task.Config,
 		Enabled:             task.Enabled,
+		Paused:              task.Paused,
+		Revision:            task.Revision,
 		NextRunAt:           formatTimePtr(task.NextRunAt),
 		TimeoutSeconds:      task.TimeoutSeconds,
 		MaxAttempts:         task.MaxAttempts,

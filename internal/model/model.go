@@ -92,6 +92,8 @@ type Task struct {
 	RetryBackoffSeconds int
 	JitterSeconds       int
 	Idempotent          bool
+	Revision            int64
+	Paused              bool
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
 	DeletedAt           *time.Time
@@ -113,27 +115,28 @@ type RunSnapshot struct {
 
 // TaskRun is one attempt to execute a task.
 type TaskRun struct {
-	ID              string
-	TaskID          string
-	TaskName        string
-	TaskType        TaskType
-	Trigger         RunTrigger
-	Status          RunStatus
-	Attempt         int
-	RetryOfRunID    *string
-	ScheduledAt     time.Time
-	StartedAt       *time.Time
-	FinishedAt      *time.Time
-	DurationMS      int64
-	ExitCode        *int
-	HTTPStatus      *int
-	Error           string
-	Reason          string
-	Misfire         bool
-	ConfigSnapshot  json.RawMessage
-	LogPath         string
-	LogSize         int64
-	LogTruncated    bool
-	CancelRequested bool
-	CreatedAt       time.Time
+	ID                   string
+	TaskID               string
+	TaskName             string
+	TaskType             TaskType
+	Trigger              RunTrigger
+	Status               RunStatus
+	Attempt              int
+	RetryOfRunID         *string
+	ScheduledAt          time.Time
+	StartedAt            *time.Time
+	FinishedAt           *time.Time
+	DurationMS           int64
+	ExitCode             *int
+	HTTPStatus           *int
+	Error                string
+	Reason               string
+	Misfire              bool
+	DispatchWhenDisabled bool
+	ConfigSnapshot       json.RawMessage
+	LogPath              string
+	LogSize              int64
+	LogTruncated         bool
+	CancelRequested      bool
+	CreatedAt            time.Time
 }

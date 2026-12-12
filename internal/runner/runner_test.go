@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"strconv"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"tickd/internal/clock"
 	"tickd/internal/config"
+	"tickd/internal/executor"
 	"tickd/internal/model"
 	"tickd/internal/runstate"
 	"tickd/internal/snapshot"
@@ -110,6 +112,10 @@ func TestExecuteSucceedsAndWritesLog(t *testing.T) {
 	if err != nil || len(data) == 0 {
 		t.Fatalf("read log: %v", err)
 	}
+	info, err := os.Stat(full)
+	if err != nil || got.LogSize != info.Size() {
+		t.Fatalf("log size = %d, file size = %v err=%v", got.LogSize, info, err)
+	}
 }
 
 func TestExecuteTimeout(t *testing.T) {
@@ -156,6 +162,31 @@ func TestExecuteFailureCreatesRetry(t *testing.T) {
 	}
 	if retry == nil || retry.Attempt != 2 || retry.Status != model.RunQueued {
 		t.Fatalf("retry = %+v", retry)
+	}
+}
+
+type panicExecutor struct{}
+
+func (panicExecutor) Execute(context.Context, model.RunSnapshot, io.Writer) executor.Result {
+	panic("boom")
+}
+
+func TestRunWorkerRecoversPanic(t *testing.T) {
+	ctx := context.Background()
+	r, st, clk := newRunnerTest(t)
+	task := runnerTask(t, "true", 1, 5)
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	run := claimNewRun(t, st, task, clk.T)
+	r.factory = func(model.TaskType) (executor.Executor, error) { return panicExecutor{}, nil }
+	r.runWorker(run)
+	got, err := st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.RunFailed || got.Reason != "panic" {
+		t.Fatalf("panic run = %+v", got)
 	}
 }
 

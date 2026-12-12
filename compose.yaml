@@ -6,10 +6,23 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        VERSION: "0.1.0"
-    image: tickd:0.1.0
+        VERSION: "0.1.1"
+    image: tickd:0.1.1
     container_name: tickd
     restart: unless-stopped
+    init: true
+    pids_limit: 512
+    mem_limit: "${TICKD_MEM_LIMIT:-1g}"
+    cpus: "${TICKD_CPUS:-2.0}"
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 8192
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       # 默认只绑定本机；公网访问请在前面加 TLS 反向代理。
       - "127.0.0.1:${TICKD_PORT:-8080}:8080"

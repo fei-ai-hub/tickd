@@ -15,7 +15,15 @@ import (
 const runSelect = `SELECT
 		id, task_id, task_name, task_type, trigger, status, attempt, retry_of_run_id,
 		scheduled_at, started_at, finished_at, duration_ms, exit_code, http_status,
-		error, reason, misfire, config_snapshot_json, log_path, log_size,
+		error, reason, misfire, dispatch_when_disabled, config_snapshot_json, log_path,
+		log_size, log_truncated, cancel_requested, created_at
+		FROM task_runs`
+
+// runSummarySelect omits the potentially large config snapshot for listings.
+const runSummarySelect = `SELECT
+		id, task_id, task_name, task_type, trigger, status, attempt, retry_of_run_id,
+		scheduled_at, started_at, finished_at, duration_ms, exit_code, http_status,
+		error, reason, misfire, dispatch_when_disabled, log_path, log_size,
 		log_truncated, cancel_requested, created_at
 		FROM task_runs`
 
@@ -60,7 +68,7 @@ func (s *SQLiteStore) ListRuns(ctx context.Context, filter RunFilter) (Page[mode
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_runs WHERE `+clause, args...).Scan(&total); err != nil {
 		return Page[model.TaskRun]{}, fmt.Errorf("count runs: %w", err)
 	}
-	rows, err := s.db.QueryContext(ctx, runSelect+` WHERE `+clause+` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+	rows, err := s.db.QueryContext(ctx, runSummarySelect+` WHERE `+clause+` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
 		append(args, filter.PageSize, (filter.Page-1)*filter.PageSize)...)
 	if err != nil {
 		return Page[model.TaskRun]{}, fmt.Errorf("list runs: %w", err)
@@ -68,7 +76,7 @@ func (s *SQLiteStore) ListRuns(ctx context.Context, filter RunFilter) (Page[mode
 	defer rows.Close()
 	items := make([]model.TaskRun, 0, filter.PageSize)
 	for rows.Next() {
-		run, err := scanRun(rows)
+		run, err := scanRunSummary(rows)
 		if err != nil {
 			return Page[model.TaskRun]{}, fmt.Errorf("scan run: %w", err)
 		}
@@ -87,7 +95,7 @@ func (s *SQLiteStore) EnqueueScheduledRun(ctx context.Context, taskID string, ex
 		return false, "", fmt.Errorf("begin schedule run: %w", err)
 	}
 	res, err := tx.ExecContext(ctx, `
-		UPDATE tasks SET next_run_at = ?, enabled = ?
+		UPDATE tasks SET next_run_at = ?, enabled = ?, revision = revision + 1
 		WHERE id = ? AND enabled = 1 AND deleted_at IS NULL AND next_run_at = ?`,
 		nullTimeMillis(next), boolToInt(enabled), taskID, timeToMillis(expectedNext))
 	if err != nil {
@@ -186,10 +194,10 @@ func (s *SQLiteStore) CreateRetryRun(ctx context.Context, run *model.TaskRun, ma
 	if err != nil {
 		return false, "", fmt.Errorf("begin retry run: %w", err)
 	}
-	var enabled int
+	var enabled, paused int
 	var deletedAt sql.NullInt64
 	err = tx.QueryRowContext(ctx,
-		`SELECT enabled, deleted_at FROM tasks WHERE id = ?`, run.TaskID).Scan(&enabled, &deletedAt)
+		`SELECT enabled, paused, deleted_at FROM tasks WHERE id = ?`, run.TaskID).Scan(&enabled, &paused, &deletedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		tx.Rollback()
 		return false, "", nil
@@ -198,7 +206,11 @@ func (s *SQLiteStore) CreateRetryRun(ctx context.Context, run *model.TaskRun, ma
 		tx.Rollback()
 		return false, "", fmt.Errorf("load task for retry: %w", err)
 	}
-	if deletedAt.Valid || enabled == 0 {
+	if deletedAt.Valid || paused == 1 {
+		tx.Rollback()
+		return false, "", nil
+	}
+	if enabled == 0 && !run.DispatchWhenDisabled {
 		tx.Rollback()
 		return false, "", nil
 	}
@@ -239,14 +251,14 @@ func (s *SQLiteStore) ClaimNextRun(ctx context.Context, now time.Time) (*model.T
 			SELECT r.id, r.task_id, r.task_name, r.task_type, r.trigger, r.status,
 			       r.attempt, r.retry_of_run_id, r.scheduled_at, r.started_at,
 			       r.finished_at, r.duration_ms, r.exit_code, r.http_status,
-			       r.error, r.reason, r.misfire, r.config_snapshot_json,
-			       r.log_path, r.log_size, r.log_truncated, r.cancel_requested,
-			       r.created_at, t.deleted_at, t.enabled
+			       r.error, r.reason, r.misfire, r.dispatch_when_disabled,
+			       r.config_snapshot_json, r.log_path, r.log_size, r.log_truncated,
+			       r.cancel_requested, r.created_at, t.deleted_at, t.enabled, t.paused
 			FROM task_runs r JOIN tasks t ON t.id = r.task_id
 			WHERE r.status = 'queued' AND r.scheduled_at <= ?
 			ORDER BY r.scheduled_at ASC, r.created_at ASC
 			LIMIT 1`, timeToMillis(now))
-		run, deletedAt, enabled, err := scanClaimedRun(row)
+		run, deletedAt, enabled, paused, err := scanClaimedRun(row)
 		if errors.Is(err, sql.ErrNoRows) {
 			if err := tx.Commit(); err != nil {
 				return nil, fmt.Errorf("commit claim run: %w", err)
@@ -263,8 +275,14 @@ func (s *SQLiteStore) ClaimNextRun(ctx context.Context, now time.Time) (*model.T
 			}
 			continue
 		}
-		if enabled == 0 && run.Trigger != model.TriggerManual {
+		if enabled == 0 && run.Trigger != model.TriggerManual && !run.DispatchWhenDisabled {
 			if err := markSkippedTx(ctx, tx, run.ID, "task_disabled", now); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if paused == 1 && run.Trigger != model.TriggerManual {
+			if err := markSkippedTx(ctx, tx, run.ID, "task_paused", now); err != nil {
 				return nil, err
 			}
 			continue
@@ -324,20 +342,40 @@ func (s *SQLiteStore) ClaimNextRun(ctx context.Context, now time.Time) (*model.T
 	return nil, nil
 }
 
-// FinishRun writes the terminal state of a running attempt.
-func (s *SQLiteStore) FinishRun(ctx context.Context, runID string, finish RunFinish) error {
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE task_runs SET
-			status = ?, finished_at = ?, duration_ms = ?, exit_code = ?,
-			http_status = ?, error = ?, reason = ?, log_path = ?, log_size = ?, log_truncated = ?
-		WHERE id = ? AND status = 'running'`,
-		string(finish.Status), timeToMillis(finish.FinishedAt), finish.DurationMS,
-		nullIntPtr(finish.ExitCode), nullIntPtr(finish.HTTPStatus), finish.Error, finish.Reason,
-		finish.LogPath, finish.LogSize, boolToInt(finish.LogTruncated), runID)
-	if err != nil {
-		return fmt.Errorf("finish run: %w", err)
+// SetRunLogPath records the log file path as soon as the runner creates it.
+// This preserves logs for runs that are killed before FinishRun.
+func (s *SQLiteStore) SetRunLogPath(ctx context.Context, runID, path string) error {
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE task_runs SET log_path = ? WHERE id = ? AND status = 'running'`, path, runID); err != nil {
+		return fmt.Errorf("set run log path: %w", err)
 	}
 	return nil
+}
+
+// FinishRun writes the terminal state of a running attempt. A pending cancel
+// request wins over the executor result.
+func (s *SQLiteStore) FinishRun(ctx context.Context, runID string, finish RunFinish) (model.RunStatus, error) {
+	row := s.db.QueryRowContext(ctx, `
+		UPDATE task_runs SET
+			status = CASE WHEN cancel_requested = 1 THEN 'canceled' ELSE ? END,
+			reason = CASE WHEN cancel_requested = 1 THEN 'manual_cancel' ELSE ? END,
+			error = CASE WHEN cancel_requested = 1 THEN 'canceled by user' ELSE ? END,
+			finished_at = ?, duration_ms = ?, exit_code = ?, http_status = ?,
+			log_path = ?, log_size = ?, log_truncated = ?
+		WHERE id = ? AND status = 'running'
+		RETURNING status`,
+		string(finish.Status), finish.Reason, finish.Error,
+		timeToMillis(finish.FinishedAt), finish.DurationMS,
+		nullIntPtr(finish.ExitCode), nullIntPtr(finish.HTTPStatus),
+		finish.LogPath, finish.LogSize, boolToInt(finish.LogTruncated), runID)
+	var actual string
+	if err := row.Scan(&actual); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", ErrConflict
+		}
+		return "", fmt.Errorf("finish run: %w", err)
+	}
+	return model.RunStatus(actual), nil
 }
 
 // RequestCancel cancels a queued run or requests cancellation of a running one.
@@ -409,14 +447,25 @@ func (s *SQLiteStore) RecoverRunning(ctx context.Context, now time.Time) ([]mode
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE task_runs
-		SET status = 'interrupted', finished_at = ?,
-		    duration_ms = CASE WHEN started_at IS NULL THEN 0 ELSE ? - started_at END,
-		    reason = 'process_restart'
+		SET status = CASE WHEN cancel_requested = 1 THEN 'canceled' ELSE 'interrupted' END,
+		    reason = CASE WHEN cancel_requested = 1 THEN 'manual_cancel' ELSE 'process_restart' END,
+		    error = CASE WHEN cancel_requested = 1 THEN 'canceled by user' ELSE error END,
+		    finished_at = ?,
+		    duration_ms = CASE WHEN started_at IS NULL THEN 0 ELSE ? - started_at END
 		WHERE status = 'running'`, timeToMillis(now), timeToMillis(now)); err != nil {
 		return nil, fmt.Errorf("mark interrupted runs: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit recovery: %w", err)
+	}
+	for i := range runs {
+		if runs[i].CancelRequested {
+			runs[i].Status = model.RunCanceled
+			runs[i].Reason = "manual_cancel"
+		} else {
+			runs[i].Status = model.RunInterrupted
+			runs[i].Reason = "process_restart"
+		}
 	}
 	return runs, nil
 }
@@ -425,9 +474,12 @@ func (s *SQLiteStore) RecoverRunning(ctx context.Context, now time.Time) ([]mode
 func (s *SQLiteStore) MarkRunningInterrupted(ctx context.Context, reason string, now time.Time) (int, error) {
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE task_runs
-		SET status = 'interrupted', finished_at = ?, reason = ?,
+		SET status = CASE WHEN cancel_requested = 1 THEN 'canceled' ELSE 'interrupted' END,
+		    reason = CASE WHEN cancel_requested = 1 THEN 'manual_cancel' ELSE ? END,
+		    error = CASE WHEN cancel_requested = 1 THEN 'canceled by user' ELSE error END,
+		    finished_at = ?,
 		    duration_ms = CASE WHEN started_at IS NULL THEN 0 ELSE ? - started_at END
-		WHERE status = 'running'`, timeToMillis(now), reason, timeToMillis(now))
+		WHERE status = 'running'`, reason, timeToMillis(now), timeToMillis(now))
 	if err != nil {
 		return 0, fmt.Errorf("mark interrupted runs: %w", err)
 	}
@@ -452,16 +504,6 @@ func (s *SQLiteStore) CountRunning(ctx context.Context) (int, error) {
 	var count int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_runs WHERE status = 'running'`).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count running runs: %w", err)
-	}
-	return count, nil
-}
-
-// CountRunningByTask returns the number of running runs for one task.
-func (s *SQLiteStore) CountRunningByTask(ctx context.Context, taskID string) (int, error) {
-	var count int
-	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM task_runs WHERE task_id = ? AND status = 'running'`, taskID).Scan(&count); err != nil {
-		return 0, fmt.Errorf("count running runs for task: %w", err)
 	}
 	return count, nil
 }
@@ -584,14 +626,16 @@ func insertRunTx(ctx context.Context, tx *sql.Tx, run *model.TaskRun) error {
 		INSERT INTO task_runs (
 			id, task_id, task_name, task_type, trigger, status, attempt,
 			retry_of_run_id, scheduled_at, started_at, finished_at, duration_ms,
-			exit_code, http_status, error, reason, misfire, config_snapshot_json,
-			log_path, log_size, log_truncated, cancel_requested, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			exit_code, http_status, error, reason, misfire, dispatch_when_disabled,
+			config_snapshot_json, log_path, log_size, log_truncated, cancel_requested,
+			created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		run.ID, run.TaskID, run.TaskName, string(run.TaskType), string(run.Trigger),
 		string(run.Status), run.Attempt, run.RetryOfRunID, timeToMillis(run.ScheduledAt),
 		nullTimeMillis(run.StartedAt), nullTimeMillis(run.FinishedAt), run.DurationMS,
 		nullIntPtr(run.ExitCode), nullIntPtr(run.HTTPStatus), run.Error, run.Reason,
-		boolToInt(run.Misfire), string(run.ConfigSnapshot), run.LogPath, run.LogSize,
+		boolToInt(run.Misfire), boolToInt(run.DispatchWhenDisabled),
+		string(run.ConfigSnapshot), run.LogPath, run.LogSize,
 		boolToInt(run.LogTruncated), boolToInt(run.CancelRequested), timeToMillis(run.CreatedAt),
 	)
 	return mapConstraintError(err)
@@ -627,27 +671,28 @@ func markCanceledTx(ctx context.Context, tx *sql.Tx, runID, reason string, now t
 
 func scanRun(scanner rowScanner) (*model.TaskRun, error) {
 	var (
-		run          model.TaskRun
-		taskType     string
-		trigger      string
-		status       string
-		retryOf      sql.NullString
-		scheduledAt  int64
-		startedAt    sql.NullInt64
-		finishedAt   sql.NullInt64
-		exitCode     sql.NullInt64
-		httpStatus   sql.NullInt64
-		misfire      int
-		snapshot     string
-		logTruncated int
-		cancelReq    int
-		createdAt    int64
+		run                  model.TaskRun
+		taskType             string
+		trigger              string
+		status               string
+		retryOf              sql.NullString
+		scheduledAt          int64
+		startedAt            sql.NullInt64
+		finishedAt           sql.NullInt64
+		exitCode             sql.NullInt64
+		httpStatus           sql.NullInt64
+		misfire              int
+		dispatchWhenDisabled int
+		snapshot             string
+		logTruncated         int
+		cancelReq            int
+		createdAt            int64
 	)
 	err := scanner.Scan(
 		&run.ID, &run.TaskID, &run.TaskName, &taskType, &trigger, &status, &run.Attempt,
 		&retryOf, &scheduledAt, &startedAt, &finishedAt, &run.DurationMS, &exitCode,
-		&httpStatus, &run.Error, &run.Reason, &misfire, &snapshot, &run.LogPath,
-		&run.LogSize, &logTruncated, &cancelReq, &createdAt,
+		&httpStatus, &run.Error, &run.Reason, &misfire, &dispatchWhenDisabled, &snapshot,
+		&run.LogPath, &run.LogSize, &logTruncated, &cancelReq, &createdAt,
 	)
 	if err != nil {
 		return nil, err
@@ -662,6 +707,7 @@ func scanRun(scanner rowScanner) (*model.TaskRun, error) {
 	run.ExitCode = intPtrFromNull(exitCode)
 	run.HTTPStatus = intPtrFromNull(httpStatus)
 	run.Misfire = misfire != 0
+	run.DispatchWhenDisabled = dispatchWhenDisabled != 0
 	run.ConfigSnapshot = json.RawMessage(snapshot)
 	run.LogTruncated = logTruncated != 0
 	run.CancelRequested = cancelReq != 0
@@ -669,34 +715,32 @@ func scanRun(scanner rowScanner) (*model.TaskRun, error) {
 	return &run, nil
 }
 
-func scanClaimedRun(scanner rowScanner) (*model.TaskRun, sql.NullInt64, int, error) {
+func scanRunSummary(scanner rowScanner) (*model.TaskRun, error) {
 	var (
-		run          model.TaskRun
-		taskType     string
-		trigger      string
-		status       string
-		retryOf      sql.NullString
-		scheduledAt  int64
-		startedAt    sql.NullInt64
-		finishedAt   sql.NullInt64
-		exitCode     sql.NullInt64
-		httpStatus   sql.NullInt64
-		misfire      int
-		snapshot     string
-		logTruncated int
-		cancelReq    int
-		createdAt    int64
-		deletedAt    sql.NullInt64
-		enabled      int
+		run                  model.TaskRun
+		taskType             string
+		trigger              string
+		status               string
+		retryOf              sql.NullString
+		scheduledAt          int64
+		startedAt            sql.NullInt64
+		finishedAt           sql.NullInt64
+		exitCode             sql.NullInt64
+		httpStatus           sql.NullInt64
+		misfire              int
+		dispatchWhenDisabled int
+		logTruncated         int
+		cancelReq            int
+		createdAt            int64
 	)
 	err := scanner.Scan(
 		&run.ID, &run.TaskID, &run.TaskName, &taskType, &trigger, &status, &run.Attempt,
 		&retryOf, &scheduledAt, &startedAt, &finishedAt, &run.DurationMS, &exitCode,
-		&httpStatus, &run.Error, &run.Reason, &misfire, &snapshot, &run.LogPath,
-		&run.LogSize, &logTruncated, &cancelReq, &createdAt, &deletedAt, &enabled,
+		&httpStatus, &run.Error, &run.Reason, &misfire, &dispatchWhenDisabled,
+		&run.LogPath, &run.LogSize, &logTruncated, &cancelReq, &createdAt,
 	)
 	if err != nil {
-		return nil, sql.NullInt64{}, 0, err
+		return nil, err
 	}
 	run.TaskType = model.TaskType(taskType)
 	run.Trigger = model.RunTrigger(trigger)
@@ -708,11 +752,61 @@ func scanClaimedRun(scanner rowScanner) (*model.TaskRun, sql.NullInt64, int, err
 	run.ExitCode = intPtrFromNull(exitCode)
 	run.HTTPStatus = intPtrFromNull(httpStatus)
 	run.Misfire = misfire != 0
+	run.DispatchWhenDisabled = dispatchWhenDisabled != 0
+	run.LogTruncated = logTruncated != 0
+	run.CancelRequested = cancelReq != 0
+	run.CreatedAt = timeFromMillis(createdAt)
+	return &run, nil
+}
+
+func scanClaimedRun(scanner rowScanner) (*model.TaskRun, sql.NullInt64, int, int, error) {
+	var (
+		run                  model.TaskRun
+		taskType             string
+		trigger              string
+		status               string
+		retryOf              sql.NullString
+		scheduledAt          int64
+		startedAt            sql.NullInt64
+		finishedAt           sql.NullInt64
+		exitCode             sql.NullInt64
+		httpStatus           sql.NullInt64
+		misfire              int
+		dispatchWhenDisabled int
+		snapshot             string
+		logTruncated         int
+		cancelReq            int
+		createdAt            int64
+		deletedAt            sql.NullInt64
+		enabled              int
+		paused               int
+	)
+	err := scanner.Scan(
+		&run.ID, &run.TaskID, &run.TaskName, &taskType, &trigger, &status, &run.Attempt,
+		&retryOf, &scheduledAt, &startedAt, &finishedAt, &run.DurationMS, &exitCode,
+		&httpStatus, &run.Error, &run.Reason, &misfire, &dispatchWhenDisabled, &snapshot,
+		&run.LogPath, &run.LogSize, &logTruncated, &cancelReq, &createdAt,
+		&deletedAt, &enabled, &paused,
+	)
+	if err != nil {
+		return nil, sql.NullInt64{}, 0, 0, err
+	}
+	run.TaskType = model.TaskType(taskType)
+	run.Trigger = model.RunTrigger(trigger)
+	run.Status = model.RunStatus(status)
+	run.RetryOfRunID = nullStringPtr(retryOf)
+	run.ScheduledAt = timeFromMillis(scheduledAt)
+	run.StartedAt = timePtrFromNull(startedAt)
+	run.FinishedAt = timePtrFromNull(finishedAt)
+	run.ExitCode = intPtrFromNull(exitCode)
+	run.HTTPStatus = intPtrFromNull(httpStatus)
+	run.Misfire = misfire != 0
+	run.DispatchWhenDisabled = dispatchWhenDisabled != 0
 	run.ConfigSnapshot = json.RawMessage(snapshot)
 	run.LogTruncated = logTruncated != 0
 	run.CancelRequested = cancelReq != 0
 	run.CreatedAt = timeFromMillis(createdAt)
-	return &run, deletedAt, enabled, nil
+	return &run, deletedAt, enabled, paused, nil
 }
 
 func nullIntPtr(v *int) any {

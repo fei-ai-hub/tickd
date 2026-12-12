@@ -78,6 +78,10 @@ func (s *Service) RecoverInterrupted(ctx context.Context) (int, error) {
 	}
 	for i := range runs {
 		run := runs[i]
+		if run.Status == model.RunCanceled || run.CancelRequested {
+			s.logger.Info("recovered canceled run", "run_id", run.ID, "task_id", run.TaskID)
+			continue
+		}
 		s.logger.Warn("recovered run left running by previous process",
 			"run_id", run.ID, "task_id", run.TaskID, "attempt", run.Attempt)
 		if s.alerts.Enabled() && s.cfg.AlertOnInterrupted {
@@ -94,16 +98,17 @@ func (s *Service) RecoverInterrupted(ctx context.Context) (int, error) {
 			continue
 		}
 		retryRun := &model.TaskRun{
-			ID:             newID(),
-			TaskID:         run.TaskID,
-			TaskName:       run.TaskName,
-			TaskType:       run.TaskType,
-			Trigger:        model.TriggerRetry,
-			Attempt:        run.Attempt + 1,
-			RetryOfRunID:   &run.ID,
-			ScheduledAt:    now,
-			ConfigSnapshot: run.ConfigSnapshot,
-			CreatedAt:      now,
+			ID:                   newID(),
+			TaskID:               run.TaskID,
+			TaskName:             run.TaskName,
+			TaskType:             run.TaskType,
+			Trigger:              model.TriggerRetry,
+			Attempt:              run.Attempt + 1,
+			RetryOfRunID:         &run.ID,
+			ScheduledAt:          now,
+			DispatchWhenDisabled: run.DispatchWhenDisabled,
+			ConfigSnapshot:       run.ConfigSnapshot,
+			CreatedAt:            now,
 		}
 		created, status, err := s.store.CreateRetryRun(ctx, retryRun, s.cfg.MaxQueue)
 		if err != nil {

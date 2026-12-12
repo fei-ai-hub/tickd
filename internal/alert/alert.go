@@ -7,10 +7,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -73,8 +75,13 @@ func New(cfg config.Config, logger *slog.Logger, m *metrics.Metrics) *Dispatcher
 		cfg:     cfg,
 		logger:  logger,
 		metrics: m,
-		client:  &http.Client{Timeout: cfg.AlertTimeout},
-		queue:   make(chan Payload, queueSize),
+		client: &http.Client{
+			Timeout: cfg.AlertTimeout,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		queue: make(chan Payload, queueSize),
 	}
 	return d
 }
@@ -102,11 +109,25 @@ func (d *Dispatcher) Enqueue(payload Payload) bool {
 	case d.queue <- payload:
 		return true
 	default:
-		d.logger.Warn("alert queue full, dropping payload", "event", payload.Event, "run_id", payload.Run.ID)
-		if d.metrics != nil {
-			d.metrics.AlertDeliveries.WithLabelValues("dropped").Inc()
+		// Keep the newest alerts: drop the oldest queued item and retry once.
+		select {
+		case <-d.queue:
+		default:
 		}
-		return false
+		select {
+		case d.queue <- payload:
+			d.logger.Warn("alert queue full, dropped oldest alert", "event", payload.Event, "run_id", payload.Run.ID)
+			if d.metrics != nil {
+				d.metrics.AlertDeliveries.WithLabelValues("dropped").Inc()
+			}
+			return true
+		default:
+			d.logger.Warn("alert queue full, dropping payload", "event", payload.Event, "run_id", payload.Run.ID)
+			if d.metrics != nil {
+				d.metrics.AlertDeliveries.WithLabelValues("dropped").Inc()
+			}
+			return false
+		}
 	}
 }
 
@@ -149,6 +170,11 @@ func (d *Dispatcher) loop(ctx context.Context) {
 }
 
 func (d *Dispatcher) deliver(ctx context.Context, payload Payload) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			d.logger.Error("alert delivery panic recovered", "run_id", payload.Run.ID, "panic", rec)
+		}
+	}()
 	body, err := json.Marshal(payload)
 	if err != nil {
 		d.logger.Error("marshal alert payload", "error", err, "run_id", payload.Run.ID)
@@ -186,7 +212,7 @@ func (d *Dispatcher) post(ctx context.Context, body []byte) error {
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, d.cfg.AlertWebhookURL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("build alert request: %w", err)
+		return fmt.Errorf("build alert request failed")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "tickd/0.1")
@@ -201,7 +227,11 @@ func (d *Dispatcher) post(ctx context.Context, body []byte) error {
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("send alert: %w", err)
+		var uerr *url.Error
+		if errors.As(err, &uerr) && uerr.Err != nil {
+			return fmt.Errorf("send alert: %w", uerr.Err)
+		}
+		return fmt.Errorf("send alert failed")
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))

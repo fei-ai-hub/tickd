@@ -25,7 +25,7 @@ type Executor interface {
 func New(taskType model.TaskType, workdirRoot string, allowedHosts []string) (Executor, error) {
 	switch taskType {
 	case model.TaskTypeShell:
-		return &ShellExecutor{WorkdirRoot: workdirRoot}, nil
+		return &ShellExecutor{WorkdirRoot: workdirRoot, WaitDelay: killGrace}, nil
 	case model.TaskTypeHTTP:
 		return &HTTPExecutor{AllowedHosts: allowedHosts}, nil
 	default:

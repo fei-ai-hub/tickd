@@ -1,6 +1,7 @@
 package schedule
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -40,7 +41,7 @@ func TestLatestAtOrBeforeCoalescesMissedRuns(t *testing.T) {
 	}
 	from := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 1, 1, 10, 5, 30, 0, time.UTC)
-	latest, err := sched.LatestAtOrBefore(from, now)
+	latest, err := sched.LatestAtOrBefore(context.Background(), from, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +63,7 @@ func TestIntervalLatestDoesNotDrift(t *testing.T) {
 	}
 	from := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
 	now := from.Add(20 * time.Second)
-	latest, err := sched.LatestAtOrBefore(from, now)
+	latest, err := sched.LatestAtOrBefore(context.Background(), from, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +92,36 @@ func TestOnceHasNoNextAfterRunAt(t *testing.T) {
 	}
 	if _, err := sched.FirstAfter(runAt); err == nil {
 		t.Fatal("expected past run_at to be rejected")
+	}
+}
+
+func TestCronSkipsDSTFallbackDuplicate(t *testing.T) {
+	task := model.Task{
+		ScheduleKind: model.ScheduleCron,
+		CronExpr:     "30 1 * * *",
+		Timezone:     "America/New_York",
+	}
+	sched, err := New(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 2026-11-01 01:30 EDT (first occurrence of the repeated wall time).
+	first := time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC)
+	next, ok := sched.Next(first)
+	if !ok {
+		t.Fatal("expected next run")
+	}
+	// The second 01:30 (EST at 06:30Z) is skipped; next is the next day.
+	want := time.Date(2026, 11, 2, 6, 30, 0, 0, time.UTC)
+	if !next.Equal(want) {
+		t.Fatalf("next = %s, want %s", next, want)
+	}
+
+	// Before the first 01:30, the first occurrence is still scheduled.
+	before := time.Date(2026, 11, 1, 5, 0, 0, 0, time.UTC)
+	next, ok = sched.Next(before)
+	if !ok || !next.Equal(time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC)) {
+		t.Fatalf("first occurrence next = %s, ok=%v", next, ok)
 	}
 }
 

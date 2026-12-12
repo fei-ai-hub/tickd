@@ -80,6 +80,11 @@ func (s *Scheduler) Run(ctx context.Context) {
 }
 
 func (s *Scheduler) runTick(ctx context.Context) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			s.logger.Error("scheduler panic recovered", "panic", rec)
+		}
+	}()
 	now := s.clock.Now().UTC()
 	if err := s.Tick(ctx, now); err != nil {
 		s.logger.Error("scheduler tick failed", "error", err)
@@ -121,7 +126,7 @@ func (s *Scheduler) tickTask(ctx context.Context, task *model.Task, now time.Tim
 	if err != nil {
 		return 0, err
 	}
-	latest, err := sched.LatestAtOrBefore(*task.NextRunAt, now)
+	latest, err := sched.LatestAtOrBefore(ctx, *task.NextRunAt, now)
 	if errors.Is(err, schedule.ErrTooManyMissed) {
 		next, hasNext := sched.Next(now)
 		var nextPtr *time.Time
@@ -192,16 +197,17 @@ func (s *Scheduler) tickTask(ctx context.Context, task *model.Task, now time.Tim
 		return 0, err
 	}
 	run := &model.TaskRun{
-		ID:             newRunID(),
-		TaskID:         task.ID,
-		TaskName:       task.Name,
-		TaskType:       task.Type,
-		Trigger:        model.TriggerSchedule,
-		Attempt:        1,
-		ScheduledAt:    scheduledAt,
-		Misfire:        misfire,
-		ConfigSnapshot: snapshotData,
-		CreatedAt:      now,
+		ID:                   newRunID(),
+		TaskID:               task.ID,
+		TaskName:             task.Name,
+		TaskType:             task.Type,
+		Trigger:              model.TriggerSchedule,
+		Attempt:              1,
+		ScheduledAt:          scheduledAt,
+		Misfire:              misfire,
+		DispatchWhenDisabled: !hasNext,
+		ConfigSnapshot:       snapshotData,
+		CreatedAt:            now,
 	}
 	created, status, err := s.store.EnqueueScheduledRun(ctx, task.ID, *task.NextRunAt, nextPtr, enabled, run, s.cfg.MaxQueue)
 	if err != nil {
