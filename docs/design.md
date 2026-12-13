@@ -852,8 +852,9 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - 运行时包含：`bash`、`ca-certificates`、`tzdata`、`wget`（健康检查）。
 - 基础镜像固定具体版本，不省略 tag。
 - 应用以非 root 用户运行，`/data` 在镜像内预创建并设置属主。
-- 版本号通过构建参数写入二进制，`/healthz` 或启动日志可显示。
+- 版本号通过构建参数写入二进制，启动日志可显示。
 - v0.2 起 Web UI 静态资源嵌入二进制，由同一容器同源提供；不新增前端容器，也不依赖外部 CDN。
+- GitHub Actions 在测试通过后发布多架构镜像：默认分支推送发布 `ghcr.io/fei-ai-hub/tickd:main`；推送 `v*` Git tag 额外发布同名稳定版，例如 `ghcr.io/fei-ai-hub/tickd:v0.2.1`。发布使用 `GITHUB_TOKEN` 和 `packages: write`，不依赖额外仓库密钥。
 
 ### 12.2 Compose 示例
 

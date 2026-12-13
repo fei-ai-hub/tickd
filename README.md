@@ -38,6 +38,29 @@ curl http://127.0.0.1:8080/readyz
 
 `compose.yaml` 默认只把端口绑定到 `127.0.0.1`。需要从其他机器访问时，请在前面部署 TLS 反向代理，不要直接暴露明文 HTTP。
 
+## 镜像发布
+
+GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
+
+- 默认分支每次推送：`ghcr.io/fei-ai-hub/tickd:main`
+- 推送 `v*` Git tag：额外发布同名稳定版，例如 `ghcr.io/fei-ai-hub/tickd:v0.2.1`
+
+镜像同时支持 `linux/amd64` 和 `linux/arm64`。发布新的稳定版本：
+
+```bash
+git tag -a v0.2.2 -m "tickd v0.2.2"
+git push origin v0.2.2
+```
+
+拉取镜像：
+
+```bash
+docker pull ghcr.io/fei-ai-hub/tickd:main
+docker pull ghcr.io/fei-ai-hub/tickd:v0.2.1
+```
+
+首次发布后，如果 GHCR 包仍是私有可见性，可在 GitHub 仓库的 Packages 设置中改为 Public；私有包拉取前需要先执行 `docker login ghcr.io`。
+
 ## 创建任务
 
 ```bash
