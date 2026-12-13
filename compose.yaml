@@ -1,13 +1,9 @@
+# 生产部署只拉取 GHCR 镜像；本地开发构建使用 compose.dev.yaml。
 name: tickd
 
 services:
   tickd:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      args:
-        VERSION: "0.2.2"
-    image: tickd:0.2.2
+    image: ghcr.io/fei-ai-hub/tickd:v0.2.2
     container_name: tickd
     restart: unless-stopped
     init: true

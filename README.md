@@ -20,7 +20,7 @@
 - Prometheus 指标、健康检查、优雅停机
 - Docker Compose 单容器部署，镜像固定版本
 
-## 快速开始
+## 快速开始（本地开发/试用）
 
 ```bash
 cp .env.example .env
@@ -34,13 +34,30 @@ chmod 600 .env
 mkdir -p data
 sudo chown -R 10001:10001 data
 
-docker compose up -d --build
+docker compose -f compose.yaml -f compose.dev.yaml up -d --build
 docker compose ps
 curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/readyz
 ```
 
 浏览器打开 `http://127.0.0.1:8080/ui/`，用 `TICKD_ADMIN_USERNAME` / `TICKD_ADMIN_PASSWORD` 登录即可管理任务；设置 `TICKD_OPERATOR_PASSWORD` 后也可以用运维账号只读登录。用户名/密码只在登录请求中使用，浏览器不会写入本地存储。API Key 只用于脚本或其他 API 客户端。
+
+## 生产部署
+
+生产部署**只允许从 GHCR 拉取已发布镜像**，禁止在部署节点 clone 源码或执行任何构建：
+
+```bash
+cp .env.example .env
+chmod 600 .env
+mkdir -p data
+sudo chown -R 10001:10001 data
+
+# 私有包需要先 docker login ghcr.io；未登录会返回 401
+docker compose pull
+docker compose up -d
+```
+
+`docker compose pull` 失败（401/403、tag 不存在、架构不匹配、网络失败等）时必须停止并原样报告错误，不得改用本地源码构建、其他 registry 或 `latest` 绕过。
 
 `compose.yaml` 默认只把端口绑定到 `127.0.0.1`。需要从其他机器访问时，可在 `.env` 中设置 `TICKD_BIND_ADDR` 为具体网卡地址（例如 `10.10.10.6`）或 `0.0.0.0`，并确保网络环境可信；公网访问仍必须在前置 TLS 反向代理后面。
 
@@ -51,6 +68,7 @@ GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
 - 默认分支每次推送：`ghcr.io/fei-ai-hub/tickd:main`
 - 推送 `v*` Git tag：发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.2.2`），同时更新 `latest`
 - `main` 只跟随默认分支，不会被稳定版发布覆盖
+- 生产部署只引用固定 `v*` tag，不使用 `main` 或 `latest`；只允许拉取，不允许在部署节点构建
 
 镜像同时支持 `linux/amd64` 和 `linux/arm64`。发布新的稳定版本：
 

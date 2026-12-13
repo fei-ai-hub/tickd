@@ -876,14 +876,12 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 
 ### 12.2 Compose 示例
 
+生产 `compose.yaml` 只引用 GHCR 固定镜像，不包含 `build:` 段；本地开发通过 `compose.dev.yaml` 覆盖并构建。部署节点只执行 `docker compose pull`，拉取失败时直接报错停止，禁止源码构建。
+
 ```yaml
 services:
   tickd:
-    build:
-      context: .
-      args:
-        VERSION: "0.2.2"
-    image: tickd:0.2.2
+    image: ghcr.io/fei-ai-hub/tickd:v0.2.2
     container_name: tickd
     restart: unless-stopped
     init: true
