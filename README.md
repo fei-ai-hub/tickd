@@ -69,6 +69,7 @@ GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
 - 推送 `v*` Git tag：发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.2.2`），同时更新 `latest`
 - `main` 只跟随默认分支，不会被稳定版发布覆盖
 - 生产部署只引用固定 `v*` tag，不使用 `main` 或 `latest`；只允许拉取，不允许在部署节点构建
+- 发布 job 使用组织统一 reusable workflow：`fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`，由它完成多架构构建、GHCR 推送和 package 可见性校验
 
 镜像同时支持 `linux/amd64` 和 `linux/arm64`。发布新的稳定版本：
 
