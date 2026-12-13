@@ -7,3 +7,4 @@ bin/
 *.db-wal
 *.db-shm
 coverage.out
+scripts/node_modules/

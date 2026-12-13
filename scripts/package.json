@@ -1,0 +1,14 @@
+{
+  "name": "tickd-ui-tests",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node ui_test.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.66.0"
+  }
+}

@@ -12,6 +12,7 @@ import (
 
 	"tickd/internal/model"
 	"tickd/internal/service"
+	"tickd/internal/session"
 	"tickd/internal/store"
 )
 
@@ -24,10 +25,11 @@ const (
 
 // Handlers contains the HTTP handler dependencies.
 type Handlers struct {
-	service *service.Service
-	logger  *slog.Logger
-	ready   func(context.Context) error
-	metrics http.Handler
+	service  *service.Service
+	logger   *slog.Logger
+	ready    func(context.Context) error
+	metrics  http.Handler
+	sessions *session.Manager
 }
 
 func (h *Handlers) createTask(c *gin.Context) {

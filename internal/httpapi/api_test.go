@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -154,6 +155,137 @@ func TestValidationErrors(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("unknown field status = %d body=%s", rec.Code, rec.Body.String())
 	}
+}
+
+func TestSessionLoginCSRFAndRole(t *testing.T) {
+	router, _ := newTestRouter(t)
+
+	rec := doJSON(t, router, http.MethodPost, "/api/v1/session", testAdminKey, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var login sessionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &login); err != nil {
+		t.Fatal(err)
+	}
+	if login.Role != "admin" || login.CSRFToken == "" {
+		t.Fatalf("login = %+v", login)
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].Name != sessionCookieName || !cookies[0].HttpOnly ||
+		cookies[0].SameSite != http.SameSiteStrictMode || cookies[0].Path != "/" {
+		t.Fatalf("cookies = %+v", cookies)
+	}
+	cookie := cookies[0]
+
+	if rec := doSession(t, router, http.MethodGet, "/api/v1/session", nil, cookie, ""); rec.Code != http.StatusOK {
+		t.Fatalf("session info status = %d", rec.Code)
+	}
+	if rec := doSession(t, router, http.MethodPost, "/api/v1/tasks", taskBody("csrf-missing"), cookie, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("csrf missing status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doSession(t, router, http.MethodPost, "/api/v1/tasks", taskBody("session-task"), cookie, login.CSRFToken); rec.Code != http.StatusCreated {
+		t.Fatalf("session create status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	operatorRec := doJSON(t, router, http.MethodPost, "/api/v1/session", testOperatorKey, nil)
+	if operatorRec.Code != http.StatusOK {
+		t.Fatalf("operator login status = %d", operatorRec.Code)
+	}
+	var operatorLogin sessionResponse
+	if err := json.Unmarshal(operatorRec.Body.Bytes(), &operatorLogin); err != nil {
+		t.Fatal(err)
+	}
+	operatorCookie := operatorRec.Result().Cookies()[0]
+	if rec := doSession(t, router, http.MethodPost, "/api/v1/tasks", taskBody("operator-create"), operatorCookie, operatorLogin.CSRFToken); rec.Code != http.StatusForbidden {
+		t.Fatalf("operator create status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	if rec := doSession(t, router, http.MethodDelete, "/api/v1/session", nil, cookie, login.CSRFToken); rec.Code != http.StatusNoContent {
+		t.Fatalf("logout status = %d", rec.Code)
+	}
+	if rec := doSession(t, router, http.MethodGet, "/api/v1/session", nil, cookie, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("session after logout status = %d", rec.Code)
+	}
+}
+
+func TestSessionCookieSecureBehindProxy(t *testing.T) {
+	router, _ := newTestRouter(t)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/session", nil)
+	req.Header.Set("X-API-Key", testAdminKey)
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 || !cookies[0].Secure {
+		t.Fatalf("cookie should be Secure behind HTTPS proxy: %+v", cookies)
+	}
+}
+
+func TestAnonymousRequestsDoNotExhaustAuthFailureLimit(t *testing.T) {
+	router, _ := newTestRouter(t)
+	for i := 0; i < 25; i++ {
+		rec := doJSON(t, router, http.MethodGet, "/api/v1/session", "", nil)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("anonymous probe %d status = %d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	for i := 0; i < 10; i++ {
+		rec := doJSON(t, router, http.MethodGet, "/api/v1/tasks", "invalid-key", nil)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("invalid key %d status = %d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	rec := doJSON(t, router, http.MethodGet, "/api/v1/tasks", "invalid-key", nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected rate limit after repeated invalid keys, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestUIStaticAndRootRedirect(t *testing.T) {
+	router, _ := newTestRouter(t)
+	rec := doJSON(t, router, http.MethodGet, "/ui/", "", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("ui status = %d type=%s", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	if !strings.Contains(rec.Body.String(), "tickd") {
+		t.Fatal("UI index does not contain brand")
+	}
+	rec = doJSON(t, router, http.MethodGet, "/", "", nil)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/ui/" {
+		t.Fatalf("root redirect = %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+	if rec.Header().Get("Content-Security-Policy") == "" {
+		t.Fatal("missing content security policy")
+	}
+}
+
+func doSession(t *testing.T, router http.Handler, method, path string, body any, cookie *http.Cookie, csrf string) *httptest.ResponseRecorder {
+	t.Helper()
+	var reader *bytes.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader = bytes.NewReader(data)
+	} else {
+		reader = bytes.NewReader(nil)
+	}
+	req := httptest.NewRequest(method, path, reader)
+	req.Header.Set("Content-Type", "application/json")
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	if csrf != "" {
+		req.Header.Set("X-CSRF-Token", csrf)
+	}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
 }
 
 func TestHealthAndReady(t *testing.T) {

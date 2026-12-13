@@ -26,6 +26,19 @@ Authorization: Bearer <key>
 
 认证失败按客户端 IP 限流。响应头 `X-Request-ID` 可用于排查。
 
+## Web UI 与浏览器会话
+
+Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一个二进制通过 `go:embed` 提供，不启用 CORS，也不需要单独的前端容器。
+
+浏览器登录流程：
+
+1. `POST /api/v1/session`，在 `X-API-Key` 或 `Authorization: Bearer` 中提交管理员/运维密钥。
+2. 服务端设置 `HttpOnly; SameSite=Strict; Path=/` 的 `tickd_session` Cookie；HTTPS 下自动带 `Secure`。
+3. 响应返回当前角色和 CSRF token。浏览器只在内存中保存 CSRF token，不把 API Key 写入 localStorage/sessionStorage。
+4. 使用 Cookie 认证时，所有非 GET/HEAD/OPTIONS 请求必须带 `X-CSRF-Token`；API Key 认证的请求不校验 CSRF。
+
+会话保存在服务端内存，空闲 30 分钟或创建满 12 小时后失效；进程重启后全部失效，需要重新登录。
+
 ## 错误格式
 
 ```json
@@ -43,7 +56,8 @@ Authorization: Bearer <key>
 |---|---|---|
 | 400 | `invalid_request` | JSON 或字段不合法 |
 | 401 | `unauthorized` | 缺少或错误的密钥 |
-| 403 | `forbidden` | 密钥权限不足 |
+| 403 | `forbidden` | 密钥或会话权限不足 |
+| 403 | `csrf_invalid` | 会话请求缺少或使用了错误的 CSRF token |
 | 404 | `not_found` / `log_not_found` | 资源或日志不存在 |
 | 409 | `conflict` | 并发冲突、重名、任务正在运行、运行已结束 |
 | 409 | `queue_full` | 手动触发时队列已满 |
@@ -52,6 +66,34 @@ Authorization: Bearer <key>
 | 429 | `rate_limited` | 请求或认证失败过多 |
 | 500 | `internal` | 未预期错误 |
 | 503 | `shutting_down` | 进程正在停机 |
+
+## 会话接口
+
+### 登录
+
+`POST /api/v1/session`
+
+使用 API Key 认证。成功返回 `200`，设置会话 Cookie：
+
+```json
+{
+  "role": "admin",
+  "csrf_token": "lXQ...",
+  "expires_at": "2026-12-13T22:00:00Z"
+}
+```
+
+### 查询当前会话
+
+`GET /api/v1/session`
+
+返回与登录相同的结构。没有有效 Cookie 时返回 `401 unauthorized`。也可以使用 API Key 调用，但不会创建会话。
+
+### 退出登录
+
+`DELETE /api/v1/session`
+
+需要 Cookie 认证和 `X-CSRF-Token`。销毁服务端会话并清除 Cookie，返回 `204`。
 
 ## 任务对象
 
@@ -296,6 +338,7 @@ Authorization: Bearer <key>
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| GET | `/ui/` | Web 管理界面 |
 | GET | `/healthz` | 进程存活 |
 | GET | `/readyz` | 数据库可读且调度器心跳正常 |
 | GET | `/metrics` | Prometheus 文本格式 |

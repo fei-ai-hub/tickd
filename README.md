@@ -2,11 +2,12 @@
 
 单机自托管的定时任务执行系统。通过 API 管理 Shell / HTTP 任务，支持 cron、固定间隔和一次性调度，记录每次运行的日志和结果，失败时可通过 Webhook 告警。
 
-当前版本：`0.1.1`（API 优先；Web UI 计划在 v0.2 提供，DAG 暂不排期）。
+当前版本：`0.2.0`（内置同源 Web 管理界面；DAG 暂不排期）。
 
 ## 特性
 
 - 任务类型：Shell 命令、HTTP 请求
+- 内置同源 Web 管理界面：任务创建/编辑/暂停/触发、运行列表、日志查看和取消
 - 调度方式：5 字段 cron、固定间隔、一次性
 - 任务时区、misfire（错过触发）策略
 - 全局 worker 池、任务级并发策略、队列上限
@@ -32,6 +33,8 @@ docker compose ps
 curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/readyz
 ```
+
+浏览器打开 `http://127.0.0.1:8080/ui/`，用 `TICKD_ADMIN_KEY` 或 `TICKD_OPERATOR_KEY` 登录即可管理任务。API Key 只在登录请求中使用，浏览器不会把它写入本地存储。
 
 `compose.yaml` 默认只把端口绑定到 `127.0.0.1`。需要从其他机器访问时，请在前面部署 TLS 反向代理，不要直接暴露明文 HTTP。
 
@@ -99,6 +102,7 @@ HTTP 任务示例：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| POST/GET/DELETE | `/api/v1/session` | 浏览器登录、查询会话、退出登录 |
 | POST | `/api/v1/tasks` | 创建任务（管理员） |
 | GET | `/api/v1/tasks` | 任务列表 |
 | GET/PATCH/DELETE | `/api/v1/tasks/{id}` | 详情 / 修改 / 软删除 |
@@ -110,7 +114,7 @@ HTTP 任务示例：
 | POST | `/api/v1/runs/{id}/cancel` | 取消运行 |
 | GET | `/healthz`、`/readyz`、`/metrics` | 健康检查与指标 |
 
-鉴权支持 `X-API-Key: <key>` 或 `Authorization: Bearer <key>`。管理员密钥拥有全部权限；可选的运维密钥只能读、触发和取消，不能创建或修改任务。
+鉴权支持 `X-API-Key: <key>` 或 `Authorization: Bearer <key>`。管理员密钥拥有全部权限；可选的运维密钥只能读、触发和取消，不能创建或修改任务。Web UI 使用同一套密钥登录，服务端签发 `HttpOnly` 会话 Cookie，写操作额外校验 CSRF token。
 
 完整设计见 [`docs/design.md`](docs/design.md)，接口细节见 [`docs/api.md`](docs/api.md)。
 
@@ -158,10 +162,26 @@ go vet ./...
 go test -race ./...
 ```
 
+Web UI 源码在 `web/`，不需要单独构建；Go 编译时通过 `go:embed` 打包。浏览器端 E2E 测试：
+
+```bash
+cd scripts
+npm install
+npx playwright install chromium
+TICKD_UI_URL=http://127.0.0.1:8080 \
+TICKD_ADMIN_KEY="$TICKD_ADMIN_KEY" \
+TICKD_OPERATOR_KEY="$TICKD_OPERATOR_KEY" \
+node ui_test.mjs
+```
+
+`ui_test.mjs` 需要 tickd 已启动；测试会创建并清理临时任务。
+
 ## 安全说明
 
 - **能创建 Shell 任务等同于能在容器内执行任意命令。** 管理员密钥必须按高敏感凭据保管。
 - API 默认只绑定 `127.0.0.1`；公网访问必须加 TLS 反向代理。
+- Web UI 与 API 同源，静态资源嵌入二进制；会话 Cookie 为 `HttpOnly`、`SameSite=Strict`，HTTPS 下自动加 `Secure`。浏览器不持久化 API Key。
+- 会话保存在进程内存：空闲 30 分钟或满 12 小时失效，进程重启后需要重新登录。
 - `/metrics` 需要管理员或运维 API Key，并受 API 限流保护。
 - 容器以非 root 运行，只读根文件系统，仅 `/data` 和 `/tmp` 可写，并移除全部 capabilities；Compose 默认启用 `init`、PID/内存/CPU 限制和 Docker 日志轮转。
 - 管理员密钥默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE` 和 Docker Secret。告警 HMAC 密钥也支持文件。
@@ -174,5 +194,5 @@ go test -race ./...
 
 - `v0.1`：API、Shell/HTTP、调度、重试、日志、告警、指标
 - `v0.1.1`：修复代码审查发现的一次性任务、并发更新、取消恢复、日志可靠性、密钥泄露和部署加固问题
-- `v0.2`：内置 Web UI（同源、会话 Cookie + CSRF）
+- `v0.2`：内置 Web UI（同源部署、会话 Cookie + CSRF、任务与运行管理、日志查看）
 - DAG / 任务依赖：暂不排期，若后续确认将使用独立的工作流模型

@@ -108,7 +108,9 @@ func (s *Service) UpdateTask(ctx context.Context, id string, input UpdateTaskInp
 	if input.Type != nil {
 		updated.Type = *input.Type
 	}
+	scheduleChanged := false
 	if input.Schedule != nil {
+		previous := *current
 		updated.ScheduleKind = input.Schedule.Kind
 		updated.CronExpr = strings.TrimSpace(input.Schedule.Cron)
 		updated.IntervalSeconds = input.Schedule.IntervalSeconds
@@ -121,6 +123,12 @@ func (s *Service) UpdateTask(ctx context.Context, id string, input UpdateTaskInp
 		if updated.Timezone == "" {
 			updated.Timezone = "UTC"
 		}
+		scheduleChanged = updated.ScheduleKind != previous.ScheduleKind ||
+			updated.CronExpr != previous.CronExpr ||
+			updated.IntervalSeconds != previous.IntervalSeconds ||
+			updated.Timezone != previous.Timezone ||
+			(updated.RunAt == nil) != (previous.RunAt == nil) ||
+			(updated.RunAt != nil && !updated.RunAt.Equal(*previous.RunAt))
 	}
 	if input.Config != nil {
 		updated.Config = append(json.RawMessage(nil), (*input.Config)...)
@@ -157,7 +165,7 @@ func (s *Service) UpdateTask(ctx context.Context, id string, input UpdateTaskInp
 		return nil, err
 	}
 
-	recompute := input.Schedule != nil || (!wasEnabled && updated.Enabled) || (updated.NextRunAt == nil && updated.Enabled)
+	recompute := scheduleChanged || (!wasEnabled && updated.Enabled) || (updated.NextRunAt == nil && updated.Enabled)
 	if recompute {
 		next, err := s.computeNext(&updated, updated.UpdatedAt)
 		if err != nil {

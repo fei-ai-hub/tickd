@@ -10,6 +10,8 @@ import (
 	"tickd/internal/config"
 	"tickd/internal/metrics"
 	"tickd/internal/service"
+	"tickd/internal/session"
+	"tickd/web"
 )
 
 const maxBodyBytes = 1 << 20 // 1 MiB
@@ -22,7 +24,7 @@ func NewRouter(cfg config.Config, svc *service.Service, m *metrics.Metrics,
 	if logger == nil {
 		logger = slog.Default()
 	}
-	h := &Handlers{service: svc, logger: logger, ready: ready}
+	h := &Handlers{service: svc, logger: logger, ready: ready, sessions: session.NewManager(nil)}
 	if m != nil {
 		h.metrics = m.Handler()
 	}
@@ -45,8 +47,8 @@ func NewRouter(cfg config.Config, svc *service.Service, m *metrics.Metrics,
 	)
 
 	authFailures := newAuthFailureLimiter(cfg.AuthFailureLimit)
-	adminOnly := authMiddleware(cfg.AdminKey, cfg.OperatorKey, false, authFailures, logger)
-	adminOrOperator := authMiddleware(cfg.AdminKey, cfg.OperatorKey, true, authFailures, logger)
+	adminOnly := authMiddleware(cfg.AdminKey, cfg.OperatorKey, false, h.sessions, authFailures, logger)
+	adminOrOperator := authMiddleware(cfg.AdminKey, cfg.OperatorKey, true, h.sessions, authFailures, logger)
 	rateLimit := rateLimitMiddleware(cfg.RateLimitRPS, cfg.RateLimitBurst)
 
 	if shuttingDown != nil {
@@ -75,6 +77,9 @@ func NewRouter(cfg config.Config, svc *service.Service, m *metrics.Metrics,
 	adminAPI.POST("/tasks/:id/resume", h.resumeTask)
 
 	operatorAPI := api.Group("", rateLimit, adminOrOperator)
+	operatorAPI.POST("/session", h.login)
+	operatorAPI.GET("/session", h.sessionInfo)
+	operatorAPI.DELETE("/session", h.logout)
 	operatorAPI.GET("/tasks", h.listTasks)
 	operatorAPI.GET("/tasks/:id", h.getTask)
 	operatorAPI.POST("/tasks/:id/run", h.triggerTask)
@@ -82,6 +87,11 @@ func NewRouter(cfg config.Config, svc *service.Service, m *metrics.Metrics,
 	operatorAPI.GET("/runs/:id", h.getRun)
 	operatorAPI.GET("/runs/:id/log", h.runLog)
 	operatorAPI.POST("/runs/:id/cancel", h.cancelRun)
+
+	uiFS := http.FS(web.FS)
+	router.GET("/", func(c *gin.Context) { c.Redirect(http.StatusFound, "/ui/") })
+	router.GET("/ui", func(c *gin.Context) { c.Redirect(http.StatusMovedPermanently, "/ui/") })
+	router.StaticFS("/ui", uiFS)
 
 	router.NoRoute(func(c *gin.Context) {
 		respondError(c, http.StatusNotFound, "not_found", "route not found")

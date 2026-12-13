@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 
 	"tickd/internal/metrics"
+	"tickd/internal/session"
 )
 
 const (
@@ -41,6 +42,9 @@ func securityHeadersMiddleware() gin.HandlerFunc {
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Header("X-Frame-Options", "DENY")
 		c.Header("Referrer-Policy", "no-referrer")
+		c.Header("Content-Security-Policy",
+			"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "+
+				"connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		c.Next()
 	}
 }
@@ -68,7 +72,7 @@ func accessLogMiddleware(logger *slog.Logger) gin.HandlerFunc {
 	}
 }
 
-func authMiddleware(adminKey, operatorKey string, allowOperator bool, failures *authFailureLimiter, logger *slog.Logger) gin.HandlerFunc {
+func authMiddleware(adminKey, operatorKey string, allowOperator bool, sessions *session.Manager, failures *authFailureLimiter, logger *slog.Logger) gin.HandlerFunc {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -88,37 +92,82 @@ func authMiddleware(adminKey, operatorKey string, allowOperator bool, failures *
 		clientIP := c.ClientIP()
 		now := time.Now()
 		provided := apiKeyFromRequest(c)
-		providedHash := sha256.Sum256([]byte(provided))
-
-		adminMatch := adminKey != "" && subtle.ConstantTimeCompare(providedHash[:], adminHash[:]) == 1
-		operatorMatch := operatorKey != "" && subtle.ConstantTimeCompare(providedHash[:], operatorHash[:]) == 1
-
-		switch {
-		case adminMatch:
-			failures.reset(clientIP)
-			c.Set(authScopeKey, authScopeAdmin)
-			c.Next()
-		case allowOperator && operatorMatch:
-			// Do not reset the admin-failure counter on an operator request;
-			// otherwise an operator key could reset admin-key brute-force
-			// protection.
-			c.Set(authScopeKey, authScopeOperator)
-			c.Next()
-		case operatorMatch:
-			logger.Warn("authorization denied", "client_ip", clientIP, "path", c.Request.URL.Path,
-				"request_id", requestIDFrom(c), "reason", "operator key is not allowed on this endpoint")
-			respondError(c, http.StatusForbidden, "forbidden", "API key does not have permission for this endpoint")
-		default:
-			if failures.blocked(clientIP, now) {
-				c.Header("Retry-After", strconv.Itoa(failures.retryAfterSeconds()))
-				respondError(c, http.StatusTooManyRequests, "rate_limited", "too many failed authentication attempts")
+		credentialSupplied := provided != ""
+		if provided != "" {
+			providedHash := sha256.Sum256([]byte(provided))
+			adminMatch := adminKey != "" && subtle.ConstantTimeCompare(providedHash[:], adminHash[:]) == 1
+			operatorMatch := operatorKey != "" && subtle.ConstantTimeCompare(providedHash[:], operatorHash[:]) == 1
+			switch {
+			case adminMatch:
+				failures.reset(clientIP)
+				c.Set(authScopeKey, authScopeAdmin)
+				c.Next()
+				return
+			case allowOperator && operatorMatch:
+				// Do not reset the admin-failure counter on an operator
+				// request; otherwise an operator key could reset admin-key
+				// brute-force protection.
+				c.Set(authScopeKey, authScopeOperator)
+				c.Next()
+				return
+			case operatorMatch:
+				logger.Warn("authorization denied", "client_ip", clientIP, "path", c.Request.URL.Path,
+					"request_id", requestIDFrom(c), "reason", "operator key is not allowed on this endpoint")
+				respondError(c, http.StatusForbidden, "forbidden", "API key does not have permission for this endpoint")
 				return
 			}
-			failures.recordFailure(clientIP, now)
-			logger.Warn("authentication failed", "client_ip", clientIP, "path", c.Request.URL.Path,
-				"request_id", requestIDFrom(c))
-			respondError(c, http.StatusUnauthorized, "unauthorized", "missing or invalid credentials")
+			// An explicitly supplied API key must be valid; do not silently
+			// fall back to a cookie session.
+		} else if sessions != nil {
+			if cookie, err := c.Cookie(sessionCookieName); err == nil {
+				credentialSupplied = true
+				if sess, ok := sessions.Get(cookie); ok {
+					if !allowOperator && sess.Role != authScopeAdmin {
+						respondError(c, http.StatusForbidden, "forbidden", "session does not have permission for this endpoint")
+						return
+					}
+					if !safeMethod(c.Request.Method) {
+						token := c.GetHeader("X-CSRF-Token")
+						if subtle.ConstantTimeCompare([]byte(token), []byte(sess.CSRF)) != 1 {
+							respondError(c, http.StatusForbidden, "csrf_invalid", "invalid CSRF token")
+							return
+						}
+					}
+					if sess.Role == authScopeAdmin {
+						failures.reset(clientIP)
+					}
+					c.Set(authScopeKey, sess.Role)
+					c.Next()
+					return
+				}
+			}
 		}
+
+		if !credentialSupplied {
+			// An anonymous request is not a failed credential attempt. This
+			// matters for browser clients that probe GET /session before
+			// showing the login form.
+			respondError(c, http.StatusUnauthorized, "unauthorized", "missing credentials")
+			return
+		}
+		if failures.blocked(clientIP, now) {
+			c.Header("Retry-After", strconv.Itoa(failures.retryAfterSeconds()))
+			respondError(c, http.StatusTooManyRequests, "rate_limited", "too many failed authentication attempts")
+			return
+		}
+		failures.recordFailure(clientIP, now)
+		logger.Warn("authentication failed", "client_ip", clientIP, "path", c.Request.URL.Path,
+			"request_id", requestIDFrom(c))
+		respondError(c, http.StatusUnauthorized, "unauthorized", "missing or invalid credentials")
+	}
+}
+
+func safeMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	default:
+		return false
 	}
 }
 

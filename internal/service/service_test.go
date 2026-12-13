@@ -130,3 +130,23 @@ func TestUpdateRecomputesNextOnScheduleChange(t *testing.T) {
 		t.Fatalf("next = %v", updated.NextRunAt)
 	}
 }
+
+func TestUpdateWithoutScheduleChangeKeepsNextRun(t *testing.T) {
+	ctx := context.Background()
+	svc, clk := newTestService(t)
+	task, err := svc.CreateTask(ctx, shellTaskInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalNext := *task.NextRunAt
+	clk.Advance(10 * time.Second)
+	name := "renamed"
+	sameSchedule := &ScheduleInput{Kind: "interval", IntervalSeconds: 60, Timezone: "UTC"}
+	updated, err := svc.UpdateTask(ctx, task.ID, UpdateTaskInput{Name: &name, Schedule: sameSchedule})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.NextRunAt == nil || !updated.NextRunAt.Equal(originalNext) {
+		t.Fatalf("next changed from %v to %v", originalNext, updated.NextRunAt)
+	}
+}

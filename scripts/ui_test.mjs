@@ -1,0 +1,262 @@
+// Web UI end-to-end test. Requires a running tickd instance and Playwright.
+//
+//   TICKD_UI_URL=http://127.0.0.1:8080 \
+//   TICKD_ADMIN_KEY=... TICKD_OPERATOR_KEY=... \
+//   node scripts/ui_test.mjs
+//
+// Install dependencies once:
+//   cd scripts && npm install && npx playwright install chromium
+
+import assert from 'node:assert/strict';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { chromium } from 'playwright';
+
+const base = (process.env.TICKD_UI_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
+const adminKey = process.env.TICKD_ADMIN_KEY || '';
+const operatorKey = process.env.TICKD_OPERATOR_KEY || '';
+const screenshotDir = process.env.UI_TEST_SCREENSHOT_DIR || '/tmp/tickd-ui-test';
+const headless = process.env.UI_TEST_HEADLESS !== 'false';
+
+if (!adminKey) {
+  throw new Error('TICKD_ADMIN_KEY is required');
+}
+
+const suffix = `${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+const taskName = `ui-e2e-${suffix}`;
+const csrfTaskName = `ui-csrf-${suffix}`;
+const createdTaskIDs = [];
+
+const browser = await chromium.launch({
+  headless,
+  channel: process.env.UI_TEST_CHANNEL || 'chromium',
+});
+const context = await browser.newContext({
+  baseURL: base,
+  viewport: { width: 1440, height: 960 },
+});
+const page = await context.newPage();
+const pageErrors = [];
+page.on('pageerror', (err) => pageErrors.push(String(err)));
+page.on('console', (msg) => {
+  if (msg.type() === 'error' && !msg.text().startsWith('Failed to load resource')) {
+    pageErrors.push(`console: ${msg.text()}`);
+  }
+});
+
+async function api(method, path, body) {
+  const response = await context.request.fetch(`${base}${path}`, {
+    method,
+    headers: {
+      'X-API-Key': adminKey,
+      ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+    },
+    data: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text();
+  let data = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch { data = text; }
+  }
+  if (!response.ok()) {
+    throw new Error(`${method} ${path} -> ${response.status()} ${text}`);
+  }
+  return { status: response.status(), data };
+}
+
+async function waitForRun(runID, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const { data } = await api('GET', `/api/v1/runs/${runID}`);
+    if (!['queued', 'running'].includes(data.status)) return data;
+    if (Date.now() > deadline) throw new Error(`run ${runID} did not finish: ${data.status}`);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
+async function login(key) {
+  await page.locator('#login-view').waitFor({ state: 'visible' });
+  await page.fill('#api-key', key);
+  const responsePromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/session` && response.request().method() === 'POST',
+  );
+  await page.click('#login-form button[type=submit]');
+  const response = await responsePromise;
+  assert.equal(response.status(), 200, 'login should succeed');
+  await page.locator('#app').waitFor({ state: 'visible' });
+}
+
+async function taskRow(name) {
+  const row = page.locator('#tasks-body tr', { hasText: name });
+  await row.waitFor({ state: 'visible' });
+  return row;
+}
+
+try {
+  await page.goto(`${base}/ui/`);
+  await page.locator('#login-view').waitFor({ state: 'visible' });
+
+  // Login and session cookie attributes.
+  await login(adminKey);
+  assert.equal((await page.locator('#role-label').textContent()).trim(), 'admin');
+  const cookies = await context.cookies(base);
+  const sessionCookie = cookies.find((cookie) => cookie.name === 'tickd_session');
+  assert.ok(sessionCookie, 'session cookie should be set');
+  assert.equal(sessionCookie.httpOnly, true, 'session cookie must be HttpOnly');
+  assert.equal(sessionCookie.sameSite, 'Strict', 'session cookie must be SameSite=Strict');
+  assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0,
+    'the API key must not be written to browser storage');
+
+  // Create an interval task through the UI.
+  await page.click('#new-task-btn');
+  await page.locator('#task-form-panel').waitFor({ state: 'visible' });
+  await page.fill('#task-name', taskName);
+  await page.fill('#task-description', 'created by ui_test.mjs');
+  await page.selectOption('#task-schedule-kind', 'interval');
+  await page.fill('#task-interval', '3600');
+  await page.fill('#task-config', JSON.stringify({ command: 'echo ui-e2e-ok' }, null, 2));
+  const createPromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/tasks` && response.request().method() === 'POST',
+  );
+  await page.click('#task-form button[type=submit]');
+  const createResponse = await createPromise;
+  assert.equal(createResponse.status(), 201, 'task creation should return 201');
+  const task = await createResponse.json();
+  createdTaskIDs.push(task.id);
+  await taskRow(taskName);
+
+  // Task detail is available to both roles.
+  await page.getByRole('button', { name: taskName, exact: true }).click();
+  await page.locator('#task-detail').waitFor({ state: 'visible' });
+  assert.match(await page.locator('#task-detail-config').textContent(), /ui-e2e-ok/);
+  await mkdir(screenshotDir, { recursive: true });
+  await page.screenshot({ path: `${screenshotDir}/task-detail.png`, fullPage: true });
+  await page.click('#task-detail-close');
+  await page.locator('#task-detail').waitFor({ state: 'hidden' });
+
+  // Edit the task; a description-only edit must keep the interval schedule.
+  const originalNextRun = task.next_run_at;
+  let row = await taskRow(taskName);
+  await row.getByRole('button', { name: '编辑', exact: true }).click();
+  await page.locator('#task-form-panel').waitFor({ state: 'visible' });
+  assert.equal(await page.inputValue('#task-name'), taskName);
+  await page.fill('#task-description', 'edited by ui_test.mjs');
+  const patchPromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/tasks/${task.id}` && response.request().method() === 'PATCH',
+  );
+  await page.click('#task-form button[type=submit]');
+  const patchResponse = await patchPromise;
+  assert.equal(patchResponse.status(), 200, 'task update should return 200');
+  const patched = await patchResponse.json();
+  assert.equal(patched.next_run_at, originalNextRun, 'editing metadata should not move the schedule');
+  await page.locator('#task-form-panel').waitFor({ state: 'hidden' });
+
+  // Pause and resume through the UI.
+  row = await taskRow(taskName);
+  let actionPromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/tasks/${task.id}/pause`,
+  );
+  await row.getByRole('button', { name: '暂停', exact: true }).click();
+  assert.equal((await actionPromise).status(), 200);
+  await page.locator('#tasks-body tr', { hasText: taskName }).locator('.badge.paused').waitFor();
+
+  row = await taskRow(taskName);
+  actionPromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/tasks/${task.id}/resume`,
+  );
+  await row.getByRole('button', { name: '恢复', exact: true }).click();
+  assert.equal((await actionPromise).status(), 200);
+  await page.locator('#tasks-body tr', { hasText: taskName }).locator('.badge.active').waitFor();
+
+  // Trigger the task and wait for the run to finish.
+  row = await taskRow(taskName);
+  const runPromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/tasks/${task.id}/run`,
+  );
+  await row.getByRole('button', { name: '运行', exact: true }).click();
+  const runResponse = await runPromise;
+  assert.equal(runResponse.status(), 202, 'manual trigger should return 202');
+  const run = await runResponse.json();
+  const finished = await waitForRun(run.run_id);
+  assert.equal(finished.status, 'succeeded', `run should succeed, got ${finished.status}`);
+
+  await page.locator('#view-runs').waitFor({ state: 'visible' });
+  await page.click('#refresh-runs-btn');
+  const runRow = page.locator('#runs-body tr', { hasText: taskName }).first();
+  await runRow.waitFor({ state: 'visible' });
+  await runRow.getByRole('button', { name: '日志', exact: true }).click();
+  await page.locator('#run-detail').waitFor({ state: 'visible' });
+  await page.waitForFunction(
+    () => (document.querySelector('#run-log')?.textContent || '').includes('ui-e2e-ok'),
+    null,
+    { timeout: 10000 },
+  );
+
+  // Cookie-authenticated writes must require the CSRF token.
+  const session = await page.evaluate(async () => {
+    const response = await fetch('/api/v1/session', { credentials: 'same-origin' });
+    return response.json();
+  });
+  assert.ok(session.csrf_token, 'session info should return a CSRF token');
+  const csrfTaskBody = {
+    name: csrfTaskName,
+    type: 'shell',
+    schedule: { kind: 'interval', interval_seconds: 3600 },
+    config: { command: 'true' },
+  };
+  const missingCSRFStatus = await page.evaluate(async (body) => {
+    const response = await fetch('/api/v1/tasks', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return response.status;
+  }, csrfTaskBody);
+  assert.equal(missingCSRFStatus, 403, 'session POST without CSRF should be rejected');
+  const csrfTask = await page.evaluate(async ({ body, token }) => {
+    const response = await fetch('/api/v1/tasks', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': token },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  }, { body: csrfTaskBody, token: session.csrf_token });
+  assert.equal(csrfTask.status, 201, 'session POST with CSRF should succeed');
+  createdTaskIDs.push(csrfTask.body.id);
+
+  // Logout.
+  const logoutPromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/session` && response.request().method() === 'DELETE',
+  );
+  await page.click('#logout-btn');
+  assert.equal((await logoutPromise).status(), 204);
+  await page.locator('#login-view').waitFor({ state: 'visible' });
+  assert.equal((await context.cookies(base)).some((cookie) => cookie.name === 'tickd_session'), false);
+
+  // Operator sessions can view and trigger, but not create/edit/delete.
+  if (operatorKey) {
+    await login(operatorKey);
+    assert.equal((await page.locator('#role-label').textContent()).trim(), 'operator');
+    assert.equal(await page.locator('#new-task-btn').isHidden(), true, 'operator must not see the create button');
+    const operatorRow = await taskRow(taskName);
+    assert.equal(await operatorRow.getByRole('button', { name: '编辑', exact: true }).count(), 0);
+    assert.equal(await operatorRow.getByRole('button', { name: '删除', exact: true }).count(), 0);
+  }
+
+  await mkdir(screenshotDir, { recursive: true });
+  await page.screenshot({ path: `${screenshotDir}/ui-final.png`, fullPage: true });
+  assert.deepEqual(pageErrors, [], `browser errors: ${pageErrors.join('\n')}`);
+  console.log(`UI E2E passed: task=${taskName} run=${run.run_id}`);
+} catch (err) {
+  await mkdir(screenshotDir, { recursive: true });
+  await page.screenshot({ path: `${screenshotDir}/ui-failure.png`, fullPage: true }).catch(() => {});
+  await writeFile(`${screenshotDir}/ui-failure.txt`, `${err.stack || err}\n`);
+  throw err;
+} finally {
+  for (const taskID of createdTaskIDs) {
+    await api('DELETE', `/api/v1/tasks/${taskID}`).catch(() => {});
+  }
+  await context.close();
+  await browser.close();
+}
