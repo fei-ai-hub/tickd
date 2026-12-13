@@ -18,7 +18,32 @@
       <label for="password">密码</label>
       <input id="password" type="password" autocomplete="current-password" required>
       <button type="submit" class="primary">登录</button>
+      <details class="forgot">
+        <summary>忘记密码？</summary>
+        <p class="muted">在部署主机上把对应账号的 <code>TICKD_ADMIN_PASSWORD</code> / <code>TICKD_OPERATOR_PASSWORD</code>（或对应的 <code>_FILE</code>）改成新的临时密码，然后重启 tickd。用临时密码登录后会被要求立即设置自己的新密码。</p>
+      </details>
       <p id="login-error" class="error" hidden></p>
+    </form>
+  </div>
+
+  <div id="password-view" class="login-shell" hidden>
+    <form id="password-form" class="login-card">
+      <div class="brand">tickd</div>
+      <h1 id="password-title">设置新密码</h1>
+      <p id="password-hint" class="muted"></p>
+      <label for="current-password">当前密码</label>
+      <input id="current-password" type="password" autocomplete="current-password" required>
+      <label for="new-password">新密码</label>
+      <input id="new-password" type="password" autocomplete="new-password" minlength="12" maxlength="72" required>
+      <label for="confirm-password">确认新密码</label>
+      <input id="confirm-password" type="password" autocomplete="new-password" minlength="12" maxlength="72" required>
+      <p class="muted">至少 12 个字符，最多 72 字节。修改后其他已登录的会话会失效。</p>
+      <button type="submit" class="primary">保存新密码</button>
+      <div class="actions">
+        <button id="password-cancel" class="ghost" type="button" hidden>返回</button>
+        <button id="password-logout" class="ghost" type="button" hidden>退出登录</button>
+      </div>
+      <p id="password-error" class="error" hidden></p>
     </form>
   </div>
 
@@ -33,6 +58,7 @@
       </div>
       <div class="topbar-right">
         <span id="role-label" class="role"></span>
+        <button id="change-password-btn" class="ghost" type="button">修改密码</button>
         <button id="logout-btn" class="ghost" type="button">退出</button>
       </div>
     </header>

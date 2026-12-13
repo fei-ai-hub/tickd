@@ -2,11 +2,12 @@
 
 单机自托管的定时任务执行系统。通过 API 管理 Shell / HTTP 任务，支持 cron、固定间隔和一次性调度，记录每次运行的日志和结果，失败时可通过 Webhook 告警。
 
-当前版本：`0.2.2`（内置同源 Web 管理界面；DAG 暂不排期）。
+当前版本：`0.3.0`（内置同源 Web 管理界面；DAG 暂不排期）。
 
 ## 特性
 
 - 任务类型：Shell 命令、HTTP 请求
+- 镜像内置 Python 3 和 git，可直接调度 Python 脚本和需要拉取仓库的任务
 - 内置同源 Web 管理界面：任务创建/编辑/暂停/触发、运行列表、日志查看和取消
 - 调度方式：5 字段 cron、固定间隔、一次性
 - 任务时区、misfire（错过触发）策略
@@ -15,7 +16,7 @@
 - 手动触发、暂停/恢复、取消运行
 - 运行历史、日志文件、日志尾部查询
 - SQLite 持久化，WAL 模式，无外部数据库依赖
-- Web UI 用户名/密码登录；API Key 鉴权（管理员 / 运维两种权限）、限流、认证失败限流
+- Web UI 用户名/密码登录；首次登录强制修改初始密码；忘记密码可通过更新环境变量并重启重置；API Key 鉴权（管理员 / 运维两种权限）、限流、认证失败限流
 - 通用 Webhook 告警，支持 HMAC-SHA256 签名
 - Prometheus 指标、健康检查、优雅停机
 - Docker Compose 单容器部署，镜像固定版本
@@ -27,7 +28,7 @@ cp .env.example .env
 chmod 600 .env
 # 编辑 .env：
 #   TICKD_ADMIN_KEY      换成至少 32 字符的随机值（API 客户端使用）
-#   TICKD_ADMIN_PASSWORD 换成至少 12 字符的密码（Web UI 登录使用）
+#   TICKD_ADMIN_PASSWORD 换成至少 12 字符的初始/重置密码（首次登录后强制修改）
 # 可用：openssl rand -hex 32
 
 # 容器以 UID 10001 运行，数据目录必须是宿主机 bind mount 且可写
@@ -40,7 +41,9 @@ curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/readyz
 ```
 
-浏览器打开 `http://127.0.0.1:8080/ui/`，用 `TICKD_ADMIN_USERNAME` / `TICKD_ADMIN_PASSWORD` 登录即可管理任务；设置 `TICKD_OPERATOR_PASSWORD` 后也可以用运维账号只读登录。用户名/密码只在登录请求中使用，浏览器不会写入本地存储。API Key 只用于脚本或其他 API 客户端。
+浏览器打开 `http://127.0.0.1:8080/ui/`，用 `TICKD_ADMIN_USERNAME` / `TICKD_ADMIN_PASSWORD` 登录。首次登录（或管理员重置密码后）会强制设置新密码；新密码以 bcrypt 哈希保存在 SQLite 中，之后环境变量里的密码不会覆盖它。设置 `TICKD_OPERATOR_PASSWORD` 后也可以用运维账号只读登录。用户名/密码只在登录请求中使用，浏览器不会写入本地存储。API Key 只用于脚本或其他 API 客户端。
+
+忘记密码时，在部署主机上把对应账号的 `TICKD_ADMIN_PASSWORD` / `TICKD_OPERATOR_PASSWORD`（或对应 `_FILE` 的内容）改成新的临时密码，然后重启 tickd。服务启动时检测到环境密码变化，会把数据库中的密码重置为该临时密码并要求下次登录后立即修改。API Key 不受影响。
 
 ## 生产部署
 
@@ -66,7 +69,7 @@ docker compose up -d
 GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
 
 - 默认分支每次推送：`ghcr.io/fei-ai-hub/tickd:main`
-- 推送 `v*` Git tag：发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.2.2`），同时更新 `latest`
+- 推送 `v*` Git tag：发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.3.0`），同时更新 `latest`
 - `main` 只跟随默认分支，不会被稳定版发布覆盖
 - 生产部署只引用固定 `v*` tag，不使用 `main` 或 `latest`；只允许拉取，不允许在部署节点构建
 - 发布 job 使用组织统一 reusable workflow：`fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`，由它完成多架构构建、GHCR 推送和 package 可见性校验
@@ -74,15 +77,15 @@ GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
 镜像同时支持 `linux/amd64` 和 `linux/arm64`。发布新的稳定版本：
 
 ```bash
-git tag -a v0.2.2 -m "tickd v0.2.2"
-git push origin v0.2.2
+git tag -a v0.3.0 -m "tickd v0.3.0"
+git push origin v0.3.0
 ```
 
 拉取镜像：
 
 ```bash
 docker pull ghcr.io/fei-ai-hub/tickd:main
-docker pull ghcr.io/fei-ai-hub/tickd:v0.2.2
+docker pull ghcr.io/fei-ai-hub/tickd:v0.3.0
 docker pull ghcr.io/fei-ai-hub/tickd:latest
 ```
 
@@ -153,6 +156,7 @@ HTTP 任务示例：
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST/GET/DELETE | `/api/v1/session` | 浏览器用户名/密码登录、查询会话、退出登录 |
+| POST | `/api/v1/session/password` | 登录后修改密码（首次登录强制） |
 | POST | `/api/v1/tasks` | 创建任务（管理员） |
 | GET | `/api/v1/tasks` | 任务列表 |
 | GET/PATCH/DELETE | `/api/v1/tasks/{id}` | 详情 / 修改 / 软删除 |
@@ -178,11 +182,11 @@ API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权�
 | `TICKD_ADMIN_KEY_FILE` | 与 key 二选一 | 管理员 API 密钥文件，文件必须可被容器 UID 10001 读取 |
 | `TICKD_OPERATOR_KEY` | 空 | API 客户端运维密钥，可选 |
 | `TICKD_ADMIN_USERNAME` | `admin` | Web UI 管理员用户名 |
-| `TICKD_ADMIN_PASSWORD` | 空 | Web UI 管理员密码，至少 12 字符、最多 72 字节；未设置时禁用密码登录 |
-| `TICKD_ADMIN_PASSWORD_FILE` | 与 password 二选一 | 管理员密码文件 |
+| `TICKD_ADMIN_PASSWORD` | 空 | Web UI 管理员初始/重置密码，至少 12 字符、最多 72 字节；未设置时禁用管理员密码登录，启动时移除已初始化凭据 |
+| `TICKD_ADMIN_PASSWORD_FILE` | 与 password 二选一 | 管理员初始/重置密码文件 |
 | `TICKD_OPERATOR_USERNAME` | `operator` | Web UI 运维用户名；仅在设置对应密码时生效 |
-| `TICKD_OPERATOR_PASSWORD` | 空 | Web UI 运维密码，可选 |
-| `TICKD_OPERATOR_PASSWORD_FILE` | 与 password 二选一 | 运维密码文件 |
+| `TICKD_OPERATOR_PASSWORD` | 空 | Web UI 运维初始/重置密码，可选；未设置时禁用运维密码登录 |
+| `TICKD_OPERATOR_PASSWORD_FILE` | 与 password 二选一 | 运维初始/重置密码文件 |
 | `TICKD_ALERT_WEBHOOK_SECRET_FILE` | 空 | 告警 HMAC 密钥文件 |
 | `TICKD_ALERT_WEBHOOK_SECRET` | 空 | 告警 HMAC 密钥，至少 16 字符 |
 | `TICKD_MAX_WORKERS` | `4` | 全局并发执行数 |
@@ -196,7 +200,7 @@ API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权�
 | `TICKD_TRUSTED_PROXIES` | 空 | 可信反向代理 CIDR；反代部署时必须配置 |
 | `TICKD_AUTH_FAILURE_LIMIT` | `10` | 每 IP 每分钟认证失败上限 |
 
-完整列表和语义见设计文档。
+完整列表和语义见设计文档。Web UI 环境密码只作为初始/重置密码；不设置某个角色的密码会禁用该角色的密码登录（API Key 不受影响）。
 
 ## 本地开发
 
@@ -235,7 +239,7 @@ TICKD_OPERATOR_PASSWORD="${TICKD_OPERATOR_PASSWORD:-}" \
 node ui_test.mjs
 ```
 
-`ui_test.mjs` 需要 tickd 已启动；测试会创建并清理临时任务。
+`ui_test.mjs` 需要 tickd 已启动；测试会创建并清理临时任务。首次登录会触发强制改密，脚本会改成随机新密码，因此再次运行前请使用新数据库，或通过修改 `TICKD_ADMIN_PASSWORD` 并重启来重置密码。
 
 ## 安全说明
 
@@ -243,11 +247,13 @@ node ui_test.mjs
 - API 默认只绑定 `127.0.0.1`；公网访问必须加 TLS 反向代理。部署在反向代理后面时设置 `TICKD_TRUSTED_PROXIES`，否则限流和审计会按代理 IP 统计，`X-Forwarded-Proto` 也不会被信任。
 - 任务列表不返回 `config`；`config` 只通过任务详情返回。运维密钥查看详情时，`env` 值和敏感 HTTP Header 会脱敏为 `***`。
 - Web UI 与 API 同源，静态资源嵌入二进制；会话 Cookie 为 `HttpOnly`、`SameSite=Strict`，HTTPS 下自动加 `Secure`。浏览器不持久化用户名、密码或 API Key。
-- Web UI 密码在启动时用 bcrypt 哈希后只保存在内存；`TICKD_*PASSWORD*` 环境变量在启动后清除。
+- Web UI 密码在首次初始化时从环境变量读取，用户设置的新密码以 bcrypt 哈希保存在 SQLite；环境变量中的密码只作为初始/重置密码，`TICKD_*PASSWORD*` 在启动后清除。
+- 首次登录或管理员重置密码后，会话被标记为必须修改密码，在完成修改前只能查询会话、修改密码和退出登录。
+- 修改密码会销毁该角色的其他浏览器会话，并签发新的会话 Cookie。
 - 会话保存在进程内存：空闲 30 分钟或满 12 小时失效，进程重启后需要重新登录。
 - `/metrics` 需要管理员或运维 API Key，并受 API 限流保护。
 - 容器以非 root 运行，只读根文件系统，仅 `/data` 和 `/tmp` 可写，并移除全部 capabilities；Compose 默认启用 `init`、PID/内存/CPU 限制和 Docker 日志轮转。
-- 管理员密钥和 Web UI 密码默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE`、`TICKD_ADMIN_PASSWORD_FILE` 和 Docker Secret。告警 HMAC 密钥也支持文件。
+- 管理员密钥和 Web UI 初始/重置密码默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE`、`TICKD_ADMIN_PASSWORD_FILE` 和 Docker Secret。告警 HMAC 密钥也支持文件。
 - HTTP 任务默认拒绝回环、私网、链路本地和保留地址，防止 SSRF；确需访问内网时在任务配置中显式设置 `allow_private_networks: true`。
 - HTTP 日志和错误只保留 scheme + host，敏感 URL path/query 会脱敏；Shell 子进程会过滤 `TICKD_*` 环境变量并拒绝 `${ENV:TICKD_*}`，服务进程会清除密钥环境变量并设置 `PR_SET_DUMPABLE=0`。
 - 任务日志可能包含业务敏感信息，运维密钥也拥有日志读取权限。真正的高隔离部署应把 Shell 执行器放到独立 UID/容器。
@@ -260,4 +266,5 @@ node ui_test.mjs
 - `v0.2`：内置 Web UI（同源部署、会话 Cookie + CSRF、任务与运行管理、日志查看）
 - `v0.2.1`：升级 `golang.org/x/net` 和 `quic-go`，修复 govulncheck 报告的 HTTP/2、HTTP/3 漏洞
 - `v0.2.2`：Web UI 改为用户名/密码登录；数据目录改为 bind mount；API Key 继续用于 API 客户端
+- `v0.3.0`：首次登录强制修改密码，忘记密码可通过环境变量重置；镜像内置 Python 3 和 git，便于迁移脚本类定时任务
 - DAG / 任务依赖：暂不排期，若后续确认将使用独立的工作流模型

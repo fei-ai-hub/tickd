@@ -2,8 +2,8 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | v0.2.2 已实现 |
-| 版本 | v0.2.2 |
+| 状态 | v0.3.0 已实现 |
+| 版本 | v0.3.0 |
 | 日期 | 2026-12-13 |
 | 项目 | tickd（独立项目） |
 | 阶段 | 已实现，随代码提交 |
@@ -484,6 +484,17 @@ CREATE TABLE schema_migrations (
     applied_at  INTEGER NOT NULL
 );
 
+CREATE TABLE users (
+    role                    TEXT PRIMARY KEY CHECK (role IN ('admin', 'operator')),
+    username                TEXT NOT NULL UNIQUE,
+    password_hash           TEXT NOT NULL,
+    must_change_password    INTEGER NOT NULL DEFAULT 0,
+    bootstrap_hash          TEXT NOT NULL DEFAULT '',
+    password_updated_at     INTEGER NOT NULL,
+    created_at              INTEGER NOT NULL,
+    updated_at              INTEGER NOT NULL
+);
+
 CREATE TABLE tasks (
     id                      TEXT PRIMARY KEY,
     name                    TEXT NOT NULL,
@@ -600,8 +611,11 @@ CREATE INDEX ix_runs_finished
 | HTTP | code | 场景 |
 |---|---|---|
 | 400 | `invalid_request` | JSON 结构或字段不合法 |
+| 400 | `invalid_password` | 当前密码错误或新密码不符合策略 |
 | 401 | `unauthorized` | 缺少或无效的凭据 |
 | 403 | `forbidden` | 密钥权限不足 |
+| 403 | `csrf_invalid` | 会话请求缺少或使用了错误的 CSRF token |
+| 403 | `password_change_required` | 首次登录或重置后必须先修改密码 |
 | 404 | `not_found` | 任务或运行不存在 |
 | 409 | `conflict` | 并发冲突、重复名称、运行已结束 |
 | 409 | `queue_full` | 手动触发时待执行队列已满 |
@@ -631,13 +645,19 @@ Web UI 使用独立的用户名/密码登录：
 
 | 配置 | 说明 |
 |---|---|
-| `TICKD_ADMIN_USERNAME` / `TICKD_ADMIN_PASSWORD` | 管理员用户名和密码；用户名默认 `admin` |
-| `TICKD_OPERATOR_USERNAME` / `TICKD_OPERATOR_PASSWORD`（可选） | 运维用户名和密码；设置密码后才启用，用户名默认 `operator` |
+| `TICKD_ADMIN_USERNAME` / `TICKD_ADMIN_PASSWORD` | 管理员用户名和初始/重置密码；用户名默认 `admin` |
+| `TICKD_OPERATOR_USERNAME` / `TICKD_OPERATOR_PASSWORD`（可选） | 运维用户名和初始/重置密码；设置密码后才启用，用户名默认 `operator` |
 
-- 密码至少 12 字符、最多 72 字节（bcrypt 上限），启动时校验并哈希，明文不保存在进程配置中。
+- 密码至少 12 字符、最多 72 字节（bcrypt 上限），启动时校验并哈希。
+- 环境变量密码只作为**初始/重置密码**。首次启动时写入 `users` 表并设置 `must_change_password = 1`；用户在 Web UI 改密后，新密码以 bcrypt 哈希保存在 SQLite，后续重启不会用环境变量覆盖。
+- 每次启动计算环境密码的 SHA-256 指纹并与 `users.bootstrap_hash` 比较。指纹不同表示管理员主动修改了环境密码，此时重置数据库密码并再次要求登录后改密；这是忘记密码的重置手段。指纹相同则保留用户自己设置的密码。
+- 用户名变化但环境密码指纹不变时只更新用户名，不重置密码。
+- 未设置某个角色的环境密码时，启动时删除该角色已初始化的凭据，禁用其密码登录；API Key 不受影响。
 - 支持 `TICKD_ADMIN_PASSWORD_FILE` / `TICKD_OPERATOR_PASSWORD_FILE` 从文件读取，适配 Docker Secret。
 - 对比使用 bcrypt；未知用户名也执行一次 bcrypt 比较，降低用户名枚举的时序差异。
 - 登录成功后才签发会话，设置 `HttpOnly` + `SameSite=Strict` Cookie；不把用户名/密码存入 localStorage。
+- `must_change_password` 会话只能查询会话、修改密码和退出登录，其他接口返回 `403 password_change_required`。
+- 修改密码需要当前密码和 CSRF token，成功后清除强制改密标记、销毁该角色的全部会话并签发新 Cookie；新密码不能与当前密码相同。
 - Cookie 认证的写请求必须携带 CSRF token；API Key 直接认证的请求不涉及 CSRF。
 - 会话只存内存，进程重启后全部失效；登录失败与 API Key 失败共用按 IP 的认证失败限流。
 
@@ -712,6 +732,7 @@ Web UI 使用独立的用户名/密码登录：
 | GET | `/metrics` | Prometheus 文本格式 |
 | GET | `/ui/` | Web 管理界面（v0.2） |
 | POST/GET/DELETE | `/api/v1/session` | 浏览器会话（v0.2） |
+| POST | `/api/v1/session/password` | 登录后修改密码（首次登录/重置后强制） |
 
 `/metrics` 需要管理员或运维 API Key；如果绑定公网，必须在反向代理层限制。
 
@@ -724,11 +745,12 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - **会话接口**：
   - `POST /api/v1/session`：用管理员/运维用户名和密码登录，成功返回角色和 CSRF token，并设置 `tickd_session` Cookie。
   - `GET /api/v1/session`：返回当前角色和 CSRF token。
+  - `POST /api/v1/session/password`：校验当前密码后设置新密码；首次登录或重置后会强制进入该流程。
   - `DELETE /api/v1/session`：退出登录，服务端销毁会话。
 - **Cookie 属性**：`HttpOnly`、`SameSite=Strict`、`Path=/`；HTTPS 下增加 `Secure`。
 - **CSRF**：Cookie 认证的所有非 GET 请求必须带 `X-CSRF-Token`；API Key 认证的请求不校验 CSRF。
-- **会话生命周期**：256-bit 随机 ID，服务端内存存储；空闲 30 分钟或绝对 12 小时过期；进程重启后全部失效，需要重新登录。
-- **凭据处理**：浏览器只在登录时提交一次用户名和密码，不写入 localStorage/sessionStorage；CSRF token 只保存在内存；页面不展示解析后的环境变量。
+- **会话生命周期**：256-bit 随机 ID，服务端内存存储；空闲 30 分钟或绝对 12 小时过期；进程重启后全部失效，需要重新登录。改密成功后该角色的其他会话立即失效。
+- **凭据处理**：环境变量密码仅用于初始化和重置；用户密码以 bcrypt 哈希保存在 SQLite。浏览器只在登录时提交一次用户名和密码，不写入 localStorage/sessionStorage；CSRF token 只保存在内存；页面不展示解析后的环境变量。忘记密码时通过修改环境变量密码并重启重置，重置后再次强制改密。
 - **前端技术栈**：原生 ES2020 + HTML/CSS 单页应用，无框架、无运行时构建链；源码位于 `web/`，通过 `go:embed` 编入二进制。约束同源、嵌入式发布和上述安全属性。
 - **权限映射**：管理员登录后可创建、编辑、删除、暂停/恢复任务；运维登录后只能查看、手动触发、取消运行和读取日志，界面同时隐藏管理员操作。
 - **DAG**：不在 UI 规划内；若后续确认，单独设计工作流模型和页面，不复用任务详情页强行拼装。
@@ -746,11 +768,11 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 | `TICKD_OPERATOR_KEY` | 空 | API 客户端运维密钥 |
 | `TICKD_OPERATOR_KEY_FILE` | 空 | 运维 API 密钥文件 |
 | `TICKD_ADMIN_USERNAME` | `admin` | Web UI 管理员用户名 |
-| `TICKD_ADMIN_PASSWORD` | 空 | Web UI 管理员密码，至少 12 字符、最多 72 字节；未设置时禁用密码登录 |
-| `TICKD_ADMIN_PASSWORD_FILE` | 空 | 管理员密码文件，二选一 |
+| `TICKD_ADMIN_PASSWORD` | 空 | Web UI 管理员初始/重置密码，至少 12 字符、最多 72 字节；未设置时禁用管理员密码登录 |
+| `TICKD_ADMIN_PASSWORD_FILE` | 空 | 管理员初始/重置密码文件，二选一 |
 | `TICKD_OPERATOR_USERNAME` | `operator` | Web UI 运维用户名；仅在设置对应密码时生效 |
-| `TICKD_OPERATOR_PASSWORD` | 空 | Web UI 运维密码，可选 |
-| `TICKD_OPERATOR_PASSWORD_FILE` | 空 | 运维密码文件，二选一 |
+| `TICKD_OPERATOR_PASSWORD` | 空 | Web UI 运维初始/重置密码，可选；未设置时禁用运维密码登录 |
+| `TICKD_OPERATOR_PASSWORD_FILE` | 空 | 运维初始/重置密码文件，二选一 |
 | `TICKD_MAX_WORKERS` | `4` | 全局并发执行数 |
 | `TICKD_MAX_QUEUE` | `1000` | 待执行队列上限 |
 | `TICKD_DEFAULT_TIMEOUT` | `300s` | 默认单次超时 |
@@ -797,7 +819,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 
 - 任务配置中的环境变量值支持 `${ENV:NAME}` 引用，运行时从进程环境解析；HTTP 日志和错误信息只保留 scheme + host，path/query 会脱敏，解析后的值不写数据库、不写日志。
 - Shell 命令和 HTTP Header 中同样支持 `${ENV:NAME}`；Shell 命令中的引用会被转换为安全的 shell 变量引用，不会把值直接插入命令源码。敏感值应放在 `config.env` 中并通过安全引用使用。
-- 管理员密钥和 Web UI 密码默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE`、`TICKD_ADMIN_PASSWORD_FILE` / Docker Secret。Web UI 密码在启动时用 bcrypt 哈希，配置结构中不保留明文。告警 HMAC 密钥支持 `TICKD_ALERT_WEBHOOK_SECRET_FILE`。
+- 管理员密钥和 Web UI 初始/重置密码默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE`、`TICKD_ADMIN_PASSWORD_FILE` / Docker Secret。Web UI 密码在启动时用 bcrypt 哈希，配置结构中不保留明文；用户设置的新密码哈希保存在 SQLite。告警 HMAC 密钥支持 `TICKD_ALERT_WEBHOOK_SECRET_FILE`。
 - 进程启动后会清除密钥和密码环境变量，Shell 子进程过滤 `TICKD_*` 环境变量并拒绝 `${ENV:TICKD_*}`；服务进程设置 `PR_SET_DUMPABLE=0`，降低同 UID 子进程读取 `/proc/1/environ` 的风险。Docker inspect 仍可能保留容器创建时的环境变量，宿主机管理员应视为可信边界；真正的高隔离部署应把 Shell 执行器放到独立 UID/PID namespace 或独立容器。
 - HTTP 重定向默认拒绝跨 host 和 HTTPS→HTTP；Webhook 默认不跟随重定向。
 - `X-Forwarded-Proto` 只有在配置了 `TICKD_TRUSTED_PROXIES` 时才用于判断 HTTPS（Secure Cookie）；否则视为普通请求，避免直接客户端伪造该头。
@@ -867,12 +889,12 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 ### 12.1 镜像
 
 - 多阶段构建：Go builder + 运行时镜像。
-- 运行时包含：`bash`、`ca-certificates`、`tzdata`、`wget`（健康检查）。
+- 运行时包含：`bash`、`ca-certificates`、`tzdata`、`wget`（健康检查）、`python3`、`git`（用于 Python/脚本类任务）。
 - 基础镜像固定具体版本，不省略 tag。
 - 应用以非 root 用户运行，`/data` 在镜像内预创建并设置属主。
 - 版本号通过构建参数写入二进制，启动日志可显示。
 - v0.2 起 Web UI 静态资源嵌入二进制，由同一容器同源提供；不新增前端容器，也不依赖外部 CDN。
-- GitHub Actions 在测试通过后发布多架构镜像：默认分支推送发布 `ghcr.io/fei-ai-hub/tickd:main`；推送 `v*` Git tag 发布同名稳定版并更新 `latest`，例如 `ghcr.io/fei-ai-hub/tickd:v0.2.2` 和 `ghcr.io/fei-ai-hub/tickd:latest`。`main` 只跟随默认分支，不会被稳定版覆盖。发布使用 `GITHUB_TOKEN` 和 `packages: write`，不依赖额外仓库密钥。
+- GitHub Actions 在测试通过后发布多架构镜像：默认分支推送发布 `ghcr.io/fei-ai-hub/tickd:main`；推送 `v*` Git tag 发布同名稳定版并更新 `latest`，例如 `ghcr.io/fei-ai-hub/tickd:v0.3.0` 和 `ghcr.io/fei-ai-hub/tickd:latest`。`main` 只跟随默认分支，不会被稳定版覆盖。发布使用 `GITHUB_TOKEN` 和 `packages: write`，不依赖额外仓库密钥。
 
 ### 12.2 Compose 示例
 
@@ -881,7 +903,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 ```yaml
 services:
   tickd:
-    image: ghcr.io/fei-ai-hub/tickd:v0.2.2
+    image: ghcr.io/fei-ai-hub/tickd:v0.3.0
     container_name: tickd
     restart: unless-stopped
     init: true
@@ -949,6 +971,7 @@ tickd/
 ├── internal/
 │   ├── httpapi/            # 路由、中间件、处理器、浏览器会话
 │   ├── alert/              # Webhook 告警
+│   ├── auth/               # Web UI 凭据、初始/重置密码与密码策略
 │   ├── clock/              # 可注入时钟，便于测试
 │   ├── config/             # 环境变量配置与校验
 │   ├── executor/           # shell / http 执行器
@@ -1051,4 +1074,4 @@ v0.1 已实现 M1 + M2；v0.2 已实现 M3 中的 Web UI 部分（任务管理�
 6. **后续范围**：Web UI 已纳入 v0.2；DAG 暂定不排期。如果 DAG 要做，是否接受单独的 `workflows` / `workflow_runs` 模型，而不是改造现有任务表？
 7. **Web UI 技术栈**：已选择原生 ES2020 + HTML/CSS，零框架、零构建链，源码在 `web/` 并通过 `go:embed` 发布。
 
-v0.1 已按本设计实现；v0.2 已实现 Web UI。以上其余条目为后续版本或运维决策的待确认项。
+v0.1 已按本设计实现；v0.2 已实现 Web UI；v0.3.0 已实现 Web UI 首次登录强制改密/密码重置，并在镜像中内置 Python 3 和 git。以上其余条目为后续版本或运维决策的待确认项。

@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"tickd/internal/auth"
 	"tickd/internal/config"
 	"tickd/internal/metrics"
 	"tickd/internal/service"
@@ -19,23 +20,21 @@ const maxBodyBytes = 1 << 20 // 1 MiB
 // NewRouter builds the HTTP API. shuttingDown is optional and lets requests
 // accepted during graceful shutdown receive a 503 instead of a dropped
 // connection.
-func NewRouter(cfg config.Config, svc *service.Service, m *metrics.Metrics,
-	logger *slog.Logger, ready func(context.Context) error, shuttingDown func() bool) *gin.Engine {
+func NewRouter(cfg config.Config, svc *service.Service, credentials *auth.Manager,
+	m *metrics.Metrics, logger *slog.Logger, ready func(context.Context) error,
+	shuttingDown func() bool) *gin.Engine {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	authFailures := newAuthFailureLimiter(cfg.AuthFailureLimit)
 	h := &Handlers{
 		service: svc, logger: logger, ready: ready, sessions: session.NewManager(nil),
+		credentials: credentials,
 		// X-Forwarded-Proto is only meaningful when the deployment explicitly
 		// declares trusted reverse proxies; otherwise a direct client could
 		// force the Secure cookie flag on plain HTTP.
-		trustProxy:           len(cfg.TrustedProxies) > 0,
-		adminUsername:        cfg.AdminUsername,
-		adminPasswordHash:    cfg.AdminPasswordHash,
-		operatorUsername:     cfg.OperatorUsername,
-		operatorPasswordHash: cfg.OperatorPasswordHash,
-		authFailures:         authFailures,
+		trustProxy:   len(cfg.TrustedProxies) > 0,
+		authFailures: authFailures,
 	}
 	if m != nil {
 		h.metrics = m.Handler()
@@ -85,6 +84,7 @@ func NewRouter(cfg config.Config, svc *service.Service, m *metrics.Metrics,
 	// as a failed credential and lock the client IP out of the login form.
 	api.GET("/session", rateLimit, h.sessionInfo)
 	api.POST("/session", rateLimit, h.login)
+	api.POST("/session/password", rateLimit, h.changePassword)
 	api.DELETE("/session", rateLimit, h.logout)
 
 	adminAPI := api.Group("", rateLimit, adminOnly)

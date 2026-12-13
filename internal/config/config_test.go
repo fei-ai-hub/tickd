@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/sha256"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,6 +77,9 @@ func TestLoadPasswordCredentials(t *testing.T) {
 	}
 	if err := bcrypt.CompareHashAndPassword(cfg.AdminPasswordHash, []byte("strong-password-123")); err != nil {
 		t.Fatalf("admin password hash does not match: %v", err)
+	}
+	if got, want := cfg.AdminPasswordFingerprint, sha256.Sum256([]byte("strong-password-123")); got != want {
+		t.Fatalf("admin password fingerprint = %x, want %x", got, want)
 	}
 	if err := bcrypt.CompareHashAndPassword(cfg.OperatorPasswordHash, []byte("strong-password-456")); err != nil {
 		t.Fatalf("operator password hash does not match: %v", err)

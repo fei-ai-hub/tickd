@@ -71,6 +71,22 @@ func (s RunStatus) Terminal() bool {
 	}
 }
 
+// User is a persisted Web UI credential. The environment-provided password is
+// only a bootstrap/reset secret; the password the user actually uses is stored
+// here as a bcrypt hash.
+type User struct {
+	Role               string
+	Username           string
+	PasswordHash       []byte
+	MustChangePassword bool
+	// BootstrapHash is the SHA-256 fingerprint of the environment password
+	// that was last used to seed or reset this account.
+	BootstrapHash     string
+	PasswordUpdatedAt time.Time
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+}
+
 // Task is a persisted task definition.
 type Task struct {
 	ID                  string

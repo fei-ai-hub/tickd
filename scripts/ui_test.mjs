@@ -80,6 +80,22 @@ async function waitForRun(runID, timeoutMs = 20000) {
   }
 }
 
+async function completeForcedPasswordChange(currentPassword) {
+  await page.locator('#password-view').waitFor({ state: 'visible' });
+  const next = `tickd-ui-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  await page.fill('#current-password', currentPassword);
+  await page.fill('#new-password', next);
+  await page.fill('#confirm-password', next);
+  const responsePromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/session/password` && response.request().method() === 'POST',
+  );
+  await page.click('#password-form button[type=submit]');
+  const response = await responsePromise;
+  assert.equal(response.status(), 200, 'forced password change should succeed');
+  await page.locator('#app').waitFor({ state: 'visible' });
+  return next;
+}
+
 async function login(username, password) {
   await page.locator('#login-view').waitFor({ state: 'visible' });
   await page.fill('#username', username);
@@ -90,7 +106,13 @@ async function login(username, password) {
   await page.click('#login-form button[type=submit]');
   const response = await responsePromise;
   assert.equal(response.status(), 200, 'login should succeed');
-  await page.locator('#app').waitFor({ state: 'visible' });
+  const data = await response.json();
+  if (data.must_change_password) {
+    password = await completeForcedPasswordChange(password);
+  } else {
+    await page.locator('#app').waitFor({ state: 'visible' });
+  }
+  return password;
 }
 
 async function taskRow(name) {

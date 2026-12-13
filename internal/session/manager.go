@@ -21,12 +21,14 @@ const (
 // Session is an authenticated browser session. Sessions are intentionally
 // in-memory; a process restart requires the user to log in again.
 type Session struct {
-	ID        string
-	CSRF      string
-	Role      string
-	CreatedAt time.Time
-	LastSeen  time.Time
-	ExpiresAt time.Time
+	ID                 string
+	CSRF               string
+	Role               string
+	Username           string
+	MustChangePassword bool
+	CreatedAt          time.Time
+	LastSeen           time.Time
+	ExpiresAt          time.Time
 }
 
 // Manager stores browser sessions.
@@ -45,7 +47,7 @@ func NewManager(clk clock.Clock) *Manager {
 }
 
 // Create creates a session for role.
-func (m *Manager) Create(role string) (*Session, error) {
+func (m *Manager) Create(role, username string, mustChangePassword bool) (*Session, error) {
 	id, err := randomToken()
 	if err != nil {
 		return nil, err
@@ -62,12 +64,14 @@ func (m *Manager) Create(role string) (*Session, error) {
 		m.evictOldestLocked()
 	}
 	s := &Session{
-		ID:        id,
-		CSRF:      csrf,
-		Role:      role,
-		CreatedAt: now,
-		LastSeen:  now,
-		ExpiresAt: now.Add(AbsoluteTimeout),
+		ID:                 id,
+		CSRF:               csrf,
+		Role:               role,
+		Username:           username,
+		MustChangePassword: mustChangePassword,
+		CreatedAt:          now,
+		LastSeen:           now,
+		ExpiresAt:          now.Add(AbsoluteTimeout),
 	}
 	m.sessions[id] = s
 	copy := *s
@@ -103,6 +107,21 @@ func (m *Manager) Delete(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.sessions, id)
+}
+
+// DeleteByRole removes every session for a role. It is used after a password
+// change so other browsers authenticated with the old password are logged out.
+func (m *Manager) DeleteByRole(role string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	removed := 0
+	for id, s := range m.sessions {
+		if s.Role == role {
+			delete(m.sessions, id)
+			removed++
+		}
+	}
+	return removed
 }
 
 // Len returns the number of live sessions.

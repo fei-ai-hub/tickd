@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"tickd/internal/alert"
+	"tickd/internal/auth"
 	"tickd/internal/clock"
 	"tickd/internal/config"
 	"tickd/internal/httpapi"
@@ -69,6 +70,28 @@ func run() error {
 	}
 	defer st.Close()
 
+	credentials := auth.NewManager(st, clock.System{})
+	syncResult, err := credentials.Sync(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("sync web credentials: %w", err)
+	}
+	for _, role := range syncResult.Seeded {
+		logger.Info("web credential initialized; password change required on first login", "role", role)
+	}
+	for _, role := range syncResult.Reset {
+		logger.Warn("web credential reset from environment; password change required", "role", role)
+	}
+	for _, role := range syncResult.UsernameUpdated {
+		logger.Info("web credential username updated from environment", "role", role)
+	}
+	for _, role := range syncResult.Disabled {
+		logger.Warn("web credential disabled because environment password is unset", "role", role)
+	}
+	passwordLogin, err := credentials.HasUsers(ctx)
+	if err != nil {
+		return fmt.Errorf("check web credentials: %w", err)
+	}
+
 	m := metrics.New(st, logger)
 	state := runstate.New()
 	alerts := alert.New(cfg, logger, m)
@@ -114,7 +137,7 @@ func run() error {
 		}
 		return nil
 	}
-	router := httpapi.NewRouter(cfg, svc, m, logger, ready, state.ShuttingDown)
+	router := httpapi.NewRouter(cfg, svc, credentials, m, logger, ready, state.ShuttingDown)
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           router,
@@ -134,7 +157,7 @@ func run() error {
 			"log_dir", cfg.LogDir,
 			"work_dir", cfg.WorkDir,
 			"max_workers", cfg.MaxWorkers,
-			"password_login", len(cfg.AdminPasswordHash) > 0 || len(cfg.OperatorPasswordHash) > 0,
+			"password_login", passwordLogin,
 			"alerting", alerts.Enabled())
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err

@@ -59,6 +59,17 @@ button { cursor: pointer; }
 }
 .login-card h1 { font-size: 22px; margin-top: 4px; }
 .login-card label, .field label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 5px; }
+.login-card .actions { display: flex; gap: 8px; }
+.forgot { border-top: 1px solid var(--line); padding-top: 10px; }
+.forgot summary { cursor: pointer; color: var(--accent); font-size: 13px; }
+.forgot p { margin-top: 8px; }
+code {
+  font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: #f2f4f7;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
 input, select, textarea {
   width: 100%;
   border: 1px solid var(--line);

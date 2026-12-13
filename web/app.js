@@ -8,6 +8,9 @@
   const state = {
     csrf: '',
     role: '',
+    username: '',
+    mustChangePassword: false,
+    passwordMode: '',
     tasks: [],
     taskOptions: [],
     tasksPage: 1,
@@ -112,6 +115,9 @@
     stopPolling();
     state.csrf = '';
     state.role = '';
+    state.username = '';
+    state.mustChangePassword = false;
+    state.passwordMode = '';
     state.currentRun = null;
     state.editingTaskId = null;
     state.detailTask = null;
@@ -139,11 +145,96 @@
     $('toast').hidden = true;
     window.clearTimeout(toast.timer);
     $('app').hidden = true;
+    $('password-view').hidden = true;
+    $('password-form').reset();
+    $('password-error').hidden = true;
+    $('password-error').textContent = '';
     $('login-view').hidden = false;
     $('username').value = '';
     $('password').value = '';
     setLoginError(message || '');
     window.setTimeout(() => $('username').focus(), 0);
+  }
+
+  function applySession(data) {
+    state.csrf = data.csrf_token || '';
+    state.role = data.role || '';
+    state.username = data.username || '';
+    state.mustChangePassword = !!data.must_change_password;
+  }
+
+  function setPasswordError(message) {
+    const node = $('password-error');
+    node.textContent = message || '';
+    node.hidden = !message;
+  }
+
+  function showPasswordChange(forced) {
+    stopPolling();
+    state.passwordMode = forced ? 'forced' : 'voluntary';
+    $('app').hidden = true;
+    $('login-view').hidden = true;
+    $('password-view').hidden = false;
+    $('password-title').textContent = forced ? '首次登录：设置新密码' : '修改密码';
+    $('password-hint').textContent = forced
+      ? '当前使用的是初始密码或重置密码，请先设置自己的新密码再继续。'
+      : '请输入当前密码，然后设置新密码。';
+    $('password-cancel').hidden = forced;
+    $('password-logout').hidden = !forced;
+    $('password-form').reset();
+    setPasswordError('');
+    window.setTimeout(() => $('current-password').focus(), 0);
+  }
+
+  function cancelPasswordChange() {
+    if (state.passwordMode === 'forced') return;
+    $('password-view').hidden = true;
+    $('app').hidden = false;
+    state.passwordMode = '';
+    startPolling();
+  }
+
+  async function submitPasswordChange(event) {
+    event.preventDefault();
+    const current = $('current-password').value;
+    const next = $('new-password').value;
+    const confirmation = $('confirm-password').value;
+    if (!current) {
+      setPasswordError('请输入当前密码。');
+      return;
+    }
+    if (next.length < 12) {
+      setPasswordError('新密码至少 12 个字符。');
+      return;
+    }
+    if (next !== confirmation) {
+      setPasswordError('两次输入的新密码不一致。');
+      return;
+    }
+    if (next === current) {
+      setPasswordError('新密码不能与当前密码相同。');
+      return;
+    }
+    const mode = state.passwordMode;
+    const button = $('password-form').querySelector('button[type=submit]');
+    button.disabled = true;
+    setPasswordError('');
+    try {
+      const data = await api('/session/password', {
+        method: 'POST',
+        body: { current_password: current, new_password: next },
+      });
+      applySession(data);
+      $('password-form').reset();
+      $('password-view').hidden = true;
+      state.passwordMode = '';
+      await enterApp();
+      toast(mode === 'forced' ? '密码已更新' : '密码已修改');
+    } catch (err) {
+      if (err.message !== 'unauthorized') setPasswordError(err.message);
+    } finally {
+      button.disabled = false;
+    }
   }
 
   async function api(path, options = {}) {
@@ -208,9 +299,12 @@
       if (!data || !data.csrf_token) {
         throw new Error('登录响应格式异常');
       }
-      state.csrf = data.csrf_token;
-      state.role = data.role;
+      applySession(data);
       $('password').value = '';
+      if (state.mustChangePassword) {
+        showPasswordChange(true);
+        return;
+      }
       await enterApp();
     } catch (err) {
       setLoginError(err.message);
@@ -238,8 +332,11 @@
       }
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error ? data.error.message : '无法恢复会话');
-      state.csrf = data.csrf_token;
-      state.role = data.role;
+      applySession(data);
+      if (state.mustChangePassword) {
+        showPasswordChange(true);
+        return;
+      }
       await enterApp();
     } catch (err) {
       showLogin(err.message);
@@ -248,8 +345,10 @@
 
   async function enterApp() {
     $('login-view').hidden = true;
+    $('password-view').hidden = true;
     $('app').hidden = false;
     $('role-label').textContent = state.role;
+    $('role-label').title = state.username || '';
     applyRole();
     setLoginError('');
     showView('tasks');
@@ -748,6 +847,10 @@
 
   function bindEvents() {
     $('login-form').addEventListener('submit', login);
+    $('password-form').addEventListener('submit', submitPasswordChange);
+    $('password-cancel').addEventListener('click', cancelPasswordChange);
+    $('password-logout').addEventListener('click', logout);
+    $('change-password-btn').addEventListener('click', () => showPasswordChange(false));
     $('logout-btn').addEventListener('click', logout);
     $('tab-tasks').addEventListener('click', () => showView('tasks'));
     $('tab-runs').addEventListener('click', () => showView('runs'));

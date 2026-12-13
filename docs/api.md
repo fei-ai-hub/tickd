@@ -26,7 +26,7 @@ Authorization: Bearer <key>
 
 API Key 只用于程序化 API 客户端，不能用于 Web UI 登录。认证失败按客户端 IP 限流。响应头 `X-Request-ID` 可用于排查。
 
-Web UI 使用独立的用户名和密码，由 `TICKD_ADMIN_USERNAME` / `TICKD_ADMIN_PASSWORD` 和可选的 `TICKD_OPERATOR_USERNAME` / `TICKD_OPERATOR_PASSWORD` 配置。密码至少 12 字符、最多 72 字节，服务端启动时用 bcrypt 哈希后只保存在内存。
+Web UI 使用独立的用户名和密码，由 `TICKD_ADMIN_USERNAME` / `TICKD_ADMIN_PASSWORD` 和可选的 `TICKD_OPERATOR_USERNAME` / `TICKD_OPERATOR_PASSWORD` 配置。密码至少 12 字符、最多 72 字节。环境变量中的密码是**初始/重置密码**：首次登录后必须设置自己的新密码，新密码以 bcrypt 哈希保存在 SQLite；之后环境变量不变时不会覆盖用户密码。忘记密码时，把环境变量密码改成新的临时密码并重启 tickd，即可重置并再次强制改密。未设置某个角色的环境密码时，该角色的密码登录被禁用。
 
 ## Web UI 与浏览器会话
 
@@ -36,10 +36,11 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 
 1. `POST /api/v1/session`，提交 JSON 用户名和密码。
 2. 服务端设置 `HttpOnly; SameSite=Strict; Path=/` 的 `tickd_session` Cookie；HTTPS 下自动带 `Secure`。
-3. 响应返回当前角色和 CSRF token。浏览器只在内存中保存 CSRF token，不把用户名或密码写入 localStorage/sessionStorage。
-4. 使用 Cookie 认证时，所有非 GET/HEAD/OPTIONS 请求必须带 `X-CSRF-Token`；API Key 认证的请求不校验 CSRF。
+3. 响应返回当前角色、用户名和 CSRF token。浏览器只在内存中保存 CSRF token，不把用户名或密码写入 localStorage/sessionStorage。
+4. 如果 `must_change_password` 为 `true`（首次登录或管理员重置后），浏览器必须先调用 `POST /api/v1/session/password` 设置新密码；在此之前除会话查询、改密和退出外的接口返回 `403 password_change_required`。
+5. 使用 Cookie 认证时，所有非 GET/HEAD/OPTIONS 请求必须带 `X-CSRF-Token`；API Key 认证的请求不校验 CSRF。
 
-会话保存在服务端内存，空闲 30 分钟或创建满 12 小时后失效；进程重启后全部失效，需要重新登录。
+修改密码成功后服务端会销毁该角色的其他会话，并签发新的 `tickd_session` Cookie。会话保存在服务端内存，空闲 30 分钟或创建满 12 小时后失效；进程重启后全部失效，需要重新登录。
 
 ## 错误格式
 
@@ -57,9 +58,11 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 | HTTP | code | 场景 |
 |---|---|---|
 | 400 | `invalid_request` | JSON 或字段不合法 |
+| 400 | `invalid_password` | 当前密码错误或新密码不符合策略 |
 | 401 | `unauthorized` | 缺少或错误的用户名/密码或密钥 |
 | 403 | `forbidden` | 密钥或会话权限不足 |
 | 403 | `csrf_invalid` | 会话请求缺少或使用了错误的 CSRF token |
+| 403 | `password_change_required` | 首次登录或重置后必须先修改密码 |
 | 404 | `not_found` / `log_not_found` | 资源或日志不存在 |
 | 409 | `conflict` | 并发冲突、重名、任务正在运行、运行已结束 |
 | 409 | `queue_full` | 手动触发时队列已满 |
@@ -90,12 +93,33 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 ```json
 {
   "role": "admin",
+  "username": "admin",
   "csrf_token": "lXQ...",
-  "expires_at": "2026-12-13T22:00:00Z"
+  "expires_at": "2026-12-13T22:00:00Z",
+  "must_change_password": true
 }
 ```
 
-用户名或密码错误返回 `401 unauthorized`，不区分具体原因；失败次数按客户端 IP 限流。未配置密码登录时返回 `503 auth_not_configured`。
+用户名或密码错误返回 `401 unauthorized`，不区分具体原因；失败次数按客户端 IP 限流。未配置密码登录时返回 `503 auth_not_configured`。`must_change_password` 为 `true` 时必须先调用改密接口。
+
+### 修改密码
+
+`POST /api/v1/session/password`
+
+需要会话 Cookie 和 `X-CSRF-Token`，请求体：
+
+```json
+{
+  "current_password": "current-password",
+  "new_password": "new-strong-password"
+}
+```
+
+成功返回 `200`，结构与登录响应相同（`must_change_password` 为 `false`），并设置新的会话 Cookie；该角色的其他会话会立即失效。新密码至少 12 字符、最多 72 字节，且不能与当前密码相同。当前密码错误或新密码不合规返回 `400 invalid_password`。
+
+### 忘记密码重置
+
+浏览器不提供匿名重置入口。忘记密码时，在部署主机上修改对应账号的 `TICKD_ADMIN_PASSWORD` / `TICKD_OPERATOR_PASSWORD`（或对应 `_FILE` 的内容）为新的临时密码，重启 tickd。服务启动时检测到环境密码指纹变化，会把数据库中的密码重置为该临时密码，并设置 `must_change_password`；使用临时密码登录后必须立即设置新密码。环境密码未变化时不会覆盖用户已修改的密码。API Key 不受影响。
 
 ### 查询当前会话
 

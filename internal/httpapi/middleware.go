@@ -126,6 +126,11 @@ func authMiddleware(adminKey, operatorKey string, allowOperator bool, sessions *
 						respondError(c, http.StatusForbidden, "forbidden", "session does not have permission for this endpoint")
 						return
 					}
+					if sess.MustChangePassword {
+						respondError(c, http.StatusForbidden, "password_change_required",
+							"password change is required before using this endpoint")
+						return
+					}
 					if !safeMethod(c.Request.Method) {
 						token := c.GetHeader("X-CSRF-Token")
 						if subtle.ConstantTimeCompare([]byte(token), []byte(sess.CSRF)) != 1 {

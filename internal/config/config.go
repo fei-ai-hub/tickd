@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"log/slog"
 	"math"
@@ -33,11 +34,16 @@ type Config struct {
 	OperatorKey string
 
 	// Password credentials are used for interactive Web UI login. API keys
-	// above remain valid for programmatic API clients.
-	AdminUsername        string
-	AdminPasswordHash    []byte
-	OperatorUsername     string
-	OperatorPasswordHash []byte
+	// above remain valid for programmatic API clients. The environment values
+	// are bootstrap/reset passwords: after the first login the user must choose
+	// a new password, which is persisted in SQLite. Changing an environment
+	// password later resets the stored credential and forces another change.
+	AdminUsername               string
+	AdminPasswordHash           []byte
+	AdminPasswordFingerprint    [sha256.Size]byte
+	OperatorUsername            string
+	OperatorPasswordHash        []byte
+	OperatorPasswordFingerprint [sha256.Size]byte
 
 	LogLevel  slog.Level
 	LogFormat string
@@ -87,14 +93,14 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("TICKD_OPERATOR_KEY must differ from TICKD_ADMIN_KEY")
 	}
 
-	adminUsername, adminPasswordHash, err := loadPassword(
+	adminUsername, adminPasswordHash, adminPasswordFingerprint, err := loadPassword(
 		"TICKD_ADMIN_USERNAME", "admin",
 		"TICKD_ADMIN_PASSWORD", "TICKD_ADMIN_PASSWORD_FILE",
 	)
 	if err != nil {
 		return Config{}, err
 	}
-	operatorUsername, operatorPasswordHash, err := loadPassword(
+	operatorUsername, operatorPasswordHash, operatorPasswordFingerprint, err := loadPassword(
 		"TICKD_OPERATOR_USERNAME", "operator",
 		"TICKD_OPERATOR_PASSWORD", "TICKD_OPERATOR_PASSWORD_FILE",
 	)
@@ -106,21 +112,23 @@ func Load() (Config, error) {
 	}
 
 	cfg := Config{
-		HTTPAddr:             strings.TrimSpace(getenv("TICKD_HTTP_ADDR", "127.0.0.1:8080")),
-		DBPath:               strings.TrimSpace(getenv("TICKD_DB_PATH", "./data/tickd.db")),
-		LogDir:               strings.TrimSpace(getenv("TICKD_LOG_DIR", "./data/logs")),
-		WorkDir:              strings.TrimSpace(getenv("TICKD_WORK_DIR", "./data/work")),
-		AdminKey:             adminKey,
-		OperatorKey:          operatorKey,
-		AdminUsername:        adminUsername,
-		AdminPasswordHash:    adminPasswordHash,
-		OperatorUsername:     operatorUsername,
-		OperatorPasswordHash: operatorPasswordHash,
-		LogFormat:            strings.ToLower(strings.TrimSpace(getenv("TICKD_LOG_FORMAT", "text"))),
-		RetentionDays:        0,
-		RateLimitRPS:         0,
-		RateLimitBurst:       0,
-		AlertOnInterrupted:   true,
+		HTTPAddr:                    strings.TrimSpace(getenv("TICKD_HTTP_ADDR", "127.0.0.1:8080")),
+		DBPath:                      strings.TrimSpace(getenv("TICKD_DB_PATH", "./data/tickd.db")),
+		LogDir:                      strings.TrimSpace(getenv("TICKD_LOG_DIR", "./data/logs")),
+		WorkDir:                     strings.TrimSpace(getenv("TICKD_WORK_DIR", "./data/work")),
+		AdminKey:                    adminKey,
+		OperatorKey:                 operatorKey,
+		AdminUsername:               adminUsername,
+		AdminPasswordHash:           adminPasswordHash,
+		AdminPasswordFingerprint:    adminPasswordFingerprint,
+		OperatorUsername:            operatorUsername,
+		OperatorPasswordHash:        operatorPasswordHash,
+		OperatorPasswordFingerprint: operatorPasswordFingerprint,
+		LogFormat:                   strings.ToLower(strings.TrimSpace(getenv("TICKD_LOG_FORMAT", "text"))),
+		RetentionDays:               0,
+		RateLimitRPS:                0,
+		RateLimitBurst:              0,
+		AlertOnInterrupted:          true,
 	}
 	if cfg.HTTPAddr == "" {
 		return Config{}, fmt.Errorf("TICKD_HTTP_ADDR must not be empty")
@@ -254,33 +262,38 @@ func loadSecret(keyEnv, fileEnv string) (string, error) {
 
 // loadPassword loads a Web UI username/password pair. An empty password
 // disables password login for that role; the username is only meaningful when
-// a password is configured.
-func loadPassword(usernameEnv, defaultUsername, passwordEnv, passwordFileEnv string) (string, []byte, error) {
+// a password is configured. The returned fingerprint identifies the
+// environment-provided password so a later environment change can reset the
+// password stored in the database without overwriting user-chosen passwords on
+// every restart.
+func loadPassword(usernameEnv, defaultUsername, passwordEnv, passwordFileEnv string) (string, []byte, [sha256.Size]byte, error) {
+	var fingerprint [sha256.Size]byte
 	password, err := loadSecret(passwordEnv, passwordFileEnv)
 	if err != nil {
-		return "", nil, err
+		return "", nil, fingerprint, err
 	}
 	if password == "" {
-		return "", nil, nil
+		return "", nil, fingerprint, nil
 	}
 	username := strings.TrimSpace(getenv(usernameEnv, defaultUsername))
 	if username == "" {
 		username = defaultUsername
 	}
 	if err := validateUsername(usernameEnv, username); err != nil {
-		return "", nil, err
+		return "", nil, fingerprint, err
 	}
 	if len(password) < MinPasswordLength {
-		return "", nil, fmt.Errorf("%s must be at least %d characters", passwordEnv, MinPasswordLength)
+		return "", nil, fingerprint, fmt.Errorf("%s must be at least %d characters", passwordEnv, MinPasswordLength)
 	}
 	if len(password) > MaxPasswordLength {
-		return "", nil, fmt.Errorf("%s must not exceed %d bytes", passwordEnv, MaxPasswordLength)
+		return "", nil, fingerprint, fmt.Errorf("%s must not exceed %d bytes", passwordEnv, MaxPasswordLength)
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
-		return "", nil, fmt.Errorf("hash %s: %w", passwordEnv, err)
+		return "", nil, fingerprint, fmt.Errorf("hash %s: %w", passwordEnv, err)
 	}
-	return username, hash, nil
+	fingerprint = sha256.Sum256([]byte(password))
+	return username, hash, fingerprint, nil
 }
 
 func validateUsername(env, username string) error {

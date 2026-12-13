@@ -10,7 +10,7 @@ import (
 func TestCreateGetDelete(t *testing.T) {
 	clk := &clock.Fake{T: time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)}
 	m := NewManager(clk)
-	s, err := m.Create("admin")
+	s, err := m.Create("admin", "admin", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func TestCreateGetDelete(t *testing.T) {
 func TestAbsoluteTimeout(t *testing.T) {
 	clk := &clock.Fake{T: time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)}
 	m := NewManager(clk)
-	s, err := m.Create("operator")
+	s, err := m.Create("operator", "operator", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,11 +55,40 @@ func TestManagerLen(t *testing.T) {
 	clk := &clock.Fake{T: time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)}
 	m := NewManager(clk)
 	for i := 0; i < 3; i++ {
-		if _, err := m.Create("admin"); err != nil {
+		if _, err := m.Create("admin", "admin", false); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if m.Len() != 3 {
 		t.Fatalf("len = %d", m.Len())
+	}
+}
+
+func TestDeleteByRole(t *testing.T) {
+	clk := &clock.Fake{T: time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)}
+	m := NewManager(clk)
+	first, err := m.Create("admin", "admin", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := m.Create("admin", "admin", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	operator, err := m.Create("operator", "operator", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed := m.DeleteByRole("admin"); removed != 2 {
+		t.Fatalf("removed = %d", removed)
+	}
+	if _, ok := m.Get(first.ID); ok {
+		t.Fatal("first admin session should be gone")
+	}
+	if _, ok := m.Get(second.ID); ok {
+		t.Fatal("second admin session should be gone")
+	}
+	if _, ok := m.Get(operator.ID); !ok {
+		t.Fatal("operator session must survive")
 	}
 }

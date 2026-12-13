@@ -12,7 +12,7 @@ COPY . .
 
 ARG TARGETOS=linux
 ARG TARGETARCH
-ARG VERSION=0.2.2
+ARG VERSION=0.3.0
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     GOOS=$TARGETOS GOARCH=$TARGETARCH \
@@ -21,7 +21,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 FROM alpine:3.25.0
 
-RUN apk add --no-cache bash ca-certificates tzdata wget \
+RUN apk add --no-cache bash ca-certificates tzdata wget python3 git \
     && addgroup -S -g 10001 tickd \
     && adduser -S -u 10001 -G tickd -H -s /sbin/nologin tickd \
     && mkdir -p /data/logs /data/work \

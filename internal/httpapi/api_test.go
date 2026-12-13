@@ -13,8 +13,10 @@ import (
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 
+	"tickd/internal/auth"
 	"tickd/internal/clock"
 	"tickd/internal/config"
+	"tickd/internal/model"
 	"tickd/internal/runstate"
 	"tickd/internal/service"
 	"tickd/internal/store"
@@ -28,6 +30,13 @@ const testOperatorUsername = "operator"
 const testOperatorPassword = "test-operator-password"
 
 func newTestRouter(t *testing.T, opts ...func(*config.Config)) (*gin.Engine, *service.Service) {
+	return newTestRouterWithPasswordChange(t, false, opts...)
+}
+
+// newTestRouterWithPasswordChange builds a router with pre-provisioned users.
+// When mustChange is true the accounts are flagged like a fresh bootstrap
+// credential, so the first request beyond the session endpoints is rejected.
+func newTestRouterWithPasswordChange(t *testing.T, mustChange bool, opts ...func(*config.Config)) (*gin.Engine, *service.Service) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	st, err := store.Open(context.Background(), t.TempDir()+"/test.db")
@@ -62,8 +71,28 @@ func newTestRouter(t *testing.T, opts ...func(*config.Config)) (*gin.Engine, *se
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	for _, user := range []model.User{
+		{
+			Role: auth.RoleAdmin, Username: cfg.AdminUsername,
+			PasswordHash: cfg.AdminPasswordHash, MustChangePassword: mustChange,
+			BootstrapHash: "test-bootstrap", PasswordUpdatedAt: now, CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			Role: auth.RoleOperator, Username: cfg.OperatorUsername,
+			PasswordHash: cfg.OperatorPasswordHash, MustChangePassword: mustChange,
+			BootstrapHash: "test-bootstrap", PasswordUpdatedAt: now, CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if len(user.PasswordHash) == 0 {
+			continue
+		}
+		if err := st.SaveUser(context.Background(), &user); err != nil {
+			t.Fatal(err)
+		}
+	}
+	credentials := auth.NewManager(st, clk)
 	svc := service.New(st, cfg, clk, nil, nil, runstate.New(), nil)
-	router := NewRouter(cfg, svc, nil, nil, nil, nil)
+	router := NewRouter(cfg, svc, credentials, nil, nil, nil, nil)
 	return router, svc
 }
 
@@ -508,6 +537,90 @@ func TestPasswordLoginNotConfigured(t *testing.T) {
 	rec := doLogin(t, router, testAdminUsername, testAdminPassword)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestForcedPasswordChangeOnFirstLogin(t *testing.T) {
+	router, _ := newTestRouterWithPasswordChange(t, true)
+
+	rec := doLogin(t, router, testAdminUsername, testAdminPassword)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var login sessionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &login); err != nil {
+		t.Fatal(err)
+	}
+	if !login.MustChangePassword {
+		t.Fatalf("fresh credential must require a password change: %+v", login)
+	}
+	if login.Username != testAdminUsername {
+		t.Fatalf("username = %q", login.Username)
+	}
+	cookie := rec.Result().Cookies()[0]
+
+	rec = doSession(t, router, http.MethodGet, "/api/v1/tasks", nil, cookie, "")
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "password_change_required") {
+		t.Fatalf("task access before password change = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	change := func(body any, csrf string) *httptest.ResponseRecorder {
+		return doSession(t, router, http.MethodPost, "/api/v1/session/password", body, cookie, csrf)
+	}
+	if rec := change(map[string]string{
+		"current_password": testAdminPassword, "new_password": "another-strong-password",
+	}, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("password change without CSRF = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := change(map[string]string{
+		"current_password": "wrong-password", "new_password": "another-strong-password",
+	}, login.CSRFToken); rec.Code != http.StatusBadRequest {
+		t.Fatalf("wrong current password = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := change(map[string]string{
+		"current_password": testAdminPassword, "new_password": "short",
+	}, login.CSRFToken); rec.Code != http.StatusBadRequest {
+		t.Fatalf("short new password = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	newPassword := "new-admin-password-123"
+	rec = change(map[string]string{
+		"current_password": testAdminPassword, "new_password": newPassword,
+	}, login.CSRFToken)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("password change = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var changed sessionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &changed); err != nil {
+		t.Fatal(err)
+	}
+	if changed.MustChangePassword || changed.CSRFToken == "" || changed.Username != testAdminUsername {
+		t.Fatalf("changed session = %+v", changed)
+	}
+	newCookie := rec.Result().Cookies()[0]
+	if newCookie.Value == cookie.Value {
+		t.Fatal("password change must issue a new session")
+	}
+
+	if rec := doSession(t, router, http.MethodGet, "/api/v1/session", nil, cookie, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("old session after password change = %d", rec.Code)
+	}
+	if rec := doSession(t, router, http.MethodGet, "/api/v1/tasks", nil, newCookie, ""); rec.Code != http.StatusOK {
+		t.Fatalf("task access after password change = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	if rec := doLogin(t, router, testAdminUsername, testAdminPassword); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("old password login = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doLogin(t, router, testAdminUsername, newPassword)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("new password login = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &login); err != nil {
+		t.Fatal(err)
+	}
+	if login.MustChangePassword {
+		t.Fatal("password change must not be required again")
 	}
 }
 
