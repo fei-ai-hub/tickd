@@ -43,7 +43,8 @@ curl http://127.0.0.1:8080/readyz
 GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
 
 - 默认分支每次推送：`ghcr.io/fei-ai-hub/tickd:main`
-- 推送 `v*` Git tag：额外发布同名稳定版，例如 `ghcr.io/fei-ai-hub/tickd:v0.2.1`
+- 推送 `v*` Git tag：发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.2.1`），同时更新 `latest`
+- `main` 只跟随默认分支，不会被稳定版发布覆盖
 
 镜像同时支持 `linux/amd64` 和 `linux/arm64`。发布新的稳定版本：
 
@@ -57,6 +58,7 @@ git push origin v0.2.2
 ```bash
 docker pull ghcr.io/fei-ai-hub/tickd:main
 docker pull ghcr.io/fei-ai-hub/tickd:v0.2.1
+docker pull ghcr.io/fei-ai-hub/tickd:latest
 ```
 
 首次发布后，如果 GHCR 包仍是私有可见性，可在 GitHub 仓库的 Packages 设置中改为 Public；私有包拉取前需要先执行 `docker login ghcr.io`。

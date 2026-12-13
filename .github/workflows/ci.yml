@@ -62,6 +62,9 @@ jobs:
           tags: |
             type=raw,value=main,enable=${{ github.ref_type == 'branch' }}
             type=ref,event=tag,enable=${{ github.ref_type == 'tag' }}
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' }}
+          flavor: |
+            latest=false
           labels: |
             org.opencontainers.image.title=tickd
             org.opencontainers.image.description=Single-node scheduled task execution system
