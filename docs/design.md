@@ -2,8 +2,8 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | v0.2.0 已实现 |
-| 版本 | v0.2.0 |
+| 状态 | v0.2.1 已实现 |
+| 版本 | v0.2.1 |
 | 日期 | 2026-12-13 |
 | 项目 | tickd（独立项目） |
 | 阶段 | 已实现，随代码提交 |
@@ -863,8 +863,8 @@ services:
     build:
       context: .
       args:
-        VERSION: "0.2.0"
-    image: tickd:0.2.0
+        VERSION: "0.2.1"
+    image: tickd:0.2.1
     container_name: tickd
     restart: unless-stopped
     init: true

@@ -6,8 +6,8 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        VERSION: "0.2.0"
-    image: tickd:0.2.0
+        VERSION: "0.2.1"
+    image: tickd:0.2.1
     container_name: tickd
     restart: unless-stopped
     init: true
