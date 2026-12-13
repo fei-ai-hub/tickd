@@ -19,17 +19,19 @@ import (
 const (
 	defaultPageSize = 20
 	maxPageSize     = 100
+	maxPage         = 1_000_000
 	defaultLogLines = 200
 	maxLogLines     = 5000
 )
 
 // Handlers contains the HTTP handler dependencies.
 type Handlers struct {
-	service  *service.Service
-	logger   *slog.Logger
-	ready    func(context.Context) error
-	metrics  http.Handler
-	sessions *session.Manager
+	service    *service.Service
+	logger     *slog.Logger
+	ready      func(context.Context) error
+	metrics    http.Handler
+	sessions   *session.Manager
+	trustProxy bool
 }
 
 func (h *Handlers) createTask(c *gin.Context) {
@@ -64,7 +66,7 @@ func (h *Handlers) listTasks(c *gin.Context) {
 	}
 	items := make([]taskDTO, 0, len(page.Items))
 	for i := range page.Items {
-		items = append(items, taskToDTO(&page.Items[i]))
+		items = append(items, taskSummaryToDTO(&page.Items[i]))
 	}
 	c.JSON(http.StatusOK, taskListResponse{Items: items, Page: page.Page, PageSize: page.PageSize, Total: page.Total})
 }
@@ -75,7 +77,7 @@ func (h *Handlers) getTask(c *gin.Context) {
 		h.fail(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, taskToDTO(task))
+	c.JSON(http.StatusOK, taskToDTOForRole(task, authScopeFrom(c)))
 }
 
 func (h *Handlers) updateTask(c *gin.Context) {
@@ -273,6 +275,9 @@ func parsePage(c *gin.Context) (int, int, error) {
 		value, err := strconv.Atoi(raw)
 		if err != nil || value < 1 {
 			return 0, 0, badRequest("page must be a positive integer")
+		}
+		if value > maxPage {
+			return 0, 0, badRequest("page must not exceed " + strconv.Itoa(maxPage))
 		}
 		page = value
 	}

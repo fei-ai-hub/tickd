@@ -72,7 +72,7 @@ func Load() (Config, error) {
 	}
 
 	cfg := Config{
-		HTTPAddr:           strings.TrimSpace(getenv("TICKD_HTTP_ADDR", ":8080")),
+		HTTPAddr:           strings.TrimSpace(getenv("TICKD_HTTP_ADDR", "127.0.0.1:8080")),
 		DBPath:             strings.TrimSpace(getenv("TICKD_DB_PATH", "./data/tickd.db")),
 		LogDir:             strings.TrimSpace(getenv("TICKD_LOG_DIR", "./data/logs")),
 		WorkDir:            strings.TrimSpace(getenv("TICKD_WORK_DIR", "./data/work")),

@@ -135,6 +135,46 @@ func (s *SQLiteStore) EnqueueScheduledRun(ctx context.Context, taskID string, ex
 	return true, run.Status, nil
 }
 
+// SkipScheduledRun atomically advances a task schedule and records a skipped
+// run. It is used when a schedule has no further occurrence (a once task that
+// was missed), so the skipped occurrence stays visible instead of disappearing
+// without a trace.
+func (s *SQLiteStore) SkipScheduledRun(ctx context.Context, taskID string, expectedNext time.Time,
+	next *time.Time, enabled bool, run *model.TaskRun, reason string) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin skipped run: %w", err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE tasks SET next_run_at = ?, enabled = ?, revision = revision + 1
+		WHERE id = ? AND enabled = 1 AND deleted_at IS NULL AND next_run_at = ?`,
+		nullTimeMillis(next), boolToInt(enabled), taskID, timeToMillis(expectedNext))
+	if err != nil {
+		return false, fmt.Errorf("advance task schedule: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("advance task schedule: %w", err)
+	}
+	if affected == 0 {
+		return false, nil
+	}
+
+	run.Status = model.RunSkipped
+	run.Reason = reason
+	run.FinishedAt = timePtr(run.CreatedAt)
+	run.DurationMS = 0
+	if err := insertRunTx(ctx, tx, run); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit skipped run: %w", err)
+	}
+	return true, nil
+}
+
 // CreateManualRun queues an explicit run, enforcing overlap and queue limits.
 func (s *SQLiteStore) CreateManualRun(ctx context.Context, run *model.TaskRun, maxQueue int) error {
 	tx, err := s.db.BeginTx(ctx, nil)

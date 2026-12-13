@@ -24,7 +24,13 @@ func NewRouter(cfg config.Config, svc *service.Service, m *metrics.Metrics,
 	if logger == nil {
 		logger = slog.Default()
 	}
-	h := &Handlers{service: svc, logger: logger, ready: ready, sessions: session.NewManager(nil)}
+	h := &Handlers{
+		service: svc, logger: logger, ready: ready, sessions: session.NewManager(nil),
+		// X-Forwarded-Proto is only meaningful when the deployment explicitly
+		// declares trusted reverse proxies; otherwise a direct client could
+		// force the Secure cookie flag on plain HTTP.
+		trustProxy: len(cfg.TrustedProxies) > 0,
+	}
 	if m != nil {
 		h.metrics = m.Handler()
 	}
@@ -42,8 +48,8 @@ func NewRouter(cfg config.Config, svc *service.Service, m *metrics.Metrics,
 		securityHeadersMiddleware(),
 		requestIDMiddleware(),
 		accessLogMiddleware(logger),
-		recoveryMiddleware(logger),
 		metricsMiddleware(m),
+		recoveryMiddleware(logger),
 	)
 
 	authFailures := newAuthFailureLimiter(cfg.AuthFailureLimit)

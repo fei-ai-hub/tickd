@@ -71,12 +71,6 @@ func ParseCron(expr string, loc *time.Location) (cron.Schedule, error) {
 	return spec, nil
 }
 
-// Validate checks a task's schedule fields without executing it.
-func Validate(task model.Task) error {
-	_, err := New(task)
-	return err
-}
-
 // Next returns the first scheduled time strictly after after.
 func (s *Schedule) Next(after time.Time) (time.Time, bool) {
 	switch s.kind {
@@ -155,11 +149,6 @@ func (s *Schedule) LatestAtOrBefore(ctx context.Context, from, now time.Time) (t
 	default:
 		return time.Time{}, fmt.Errorf("unsupported schedule kind")
 	}
-}
-
-// IsOnce reports whether the schedule has no further occurrences.
-func (s *Schedule) IsOnce() bool {
-	return s.kind == model.ScheduleOnce
 }
 
 // skipFallbackDuplicate drops the second occurrence of a wall-clock time

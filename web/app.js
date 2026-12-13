@@ -194,9 +194,16 @@
         headers: { 'X-API-Key': key },
       });
       const text = await resp.text();
-      const data = text ? JSON.parse(text) : null;
+      let data = null;
+      if (text) {
+        try { data = JSON.parse(text); } catch { data = null; }
+      }
       if (!resp.ok) {
-        throw new Error(data && data.error ? data.error.message : '登录失败');
+        const message = data && data.error ? data.error.message : `登录失败（HTTP ${resp.status}）`;
+        throw new Error(message);
+      }
+      if (!data || !data.csrf_token) {
+        throw new Error('登录响应格式异常');
       }
       state.csrf = data.csrf_token;
       state.role = data.role;
@@ -279,8 +286,14 @@
 
   async function refreshTaskOptions() {
     try {
-      const data = await api('/tasks?page=1&page_size=100');
-      state.taskOptions = data.items || [];
+      const all = [];
+      for (let page = 1; page <= 1000; page += 1) {
+        const data = await api(`/tasks?page=${page}&page_size=100`);
+        const items = data.items || [];
+        all.push(...items);
+        if (items.length === 0 || all.length >= (data.total || 0)) break;
+      }
+      state.taskOptions = all;
       const select = $('runs-task-filter');
       const current = state.runsTask;
       clear(select);
@@ -339,7 +352,10 @@
       run.addEventListener('click', () => runTask(task));
       actions.appendChild(run);
       if (isAdmin()) {
+        const exhaustedOnce = task.schedule && task.schedule.kind === 'once' && !task.enabled && !task.paused;
         const pause = el('button', 'small ghost', task.paused ? '恢复' : task.enabled ? '暂停' : '启用');
+        pause.disabled = exhaustedOnce;
+        pause.title = exhaustedOnce ? '一次性任务已执行，无法再次启用' : '';
         pause.addEventListener('click', () => toggleTask(task));
         const edit = el('button', 'small ghost', '编辑');
         edit.addEventListener('click', () => openTaskForm(task));
@@ -365,16 +381,24 @@
 
     if (state.detailTask) {
       const current = state.tasks.find((task) => task.id === state.detailTask.id);
-      if (current) renderTaskDetail(current);
-      else hideTaskDetail();
+      if (!current) {
+        hideTaskDetail();
+      } else if (current.revision !== state.detailTask.revision) {
+        showTaskDetail(current);
+      }
     }
   }
 
-  function showTaskDetail(task) {
-    state.detailTask = task;
-    renderTaskDetail(task);
-    $('task-detail').hidden = false;
-    $('task-detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  async function showTaskDetail(task) {
+    try {
+      const detail = await api(`/tasks/${task.id}`);
+      state.detailTask = detail;
+      renderTaskDetail(detail);
+      $('task-detail').hidden = false;
+      $('task-detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (err) {
+      if (err.message !== 'unauthorized') toast(err.message, true);
+    }
   }
 
   function hideTaskDetail() {
@@ -426,6 +450,11 @@
   }
 
   async function toggleTask(task) {
+    const exhaustedOnce = task.schedule && task.schedule.kind === 'once' && !task.enabled && !task.paused;
+    if (exhaustedOnce) {
+      toast('一次性任务已执行，请新建任务', true);
+      return;
+    }
     const action = task.paused || !task.enabled ? 'resume' : 'pause';
     try {
       await api(`/tasks/${task.id}/${action}`, { method: 'POST' });
@@ -476,10 +505,18 @@
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
-  function openTaskForm(task) {
+  async function openTaskForm(task) {
     if (!isAdmin()) {
       toast('运维密钥只能查看和触发任务', true);
       return;
+    }
+    if (task && !task.config) {
+      try {
+        task = await api(`/tasks/${task.id}`);
+      } catch (err) {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+        return;
+      }
     }
     state.editingTaskId = task ? task.id : null;
     hideTaskDetail();
@@ -667,6 +704,11 @@
       const cancel = $('run-cancel-btn');
       cancel.hidden = !(run.status === 'queued' || run.status === 'running');
       const log = $('run-log');
+      if (run.log_available === false) {
+        log.textContent = '（无日志）';
+        $('run-detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
       log.textContent = '加载日志中…';
       const resp = await fetch(`${API}/runs/${id}/log?tail_lines=500`, { credentials: 'same-origin' });
       if (resp.status === 401) {

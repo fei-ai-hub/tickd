@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"tickd/internal/model"
@@ -60,7 +61,7 @@ type taskDTO struct {
 	Description         string          `json:"description"`
 	Type                model.TaskType  `json:"type"`
 	Schedule            scheduleDTO     `json:"schedule"`
-	Config              json.RawMessage `json:"config"`
+	Config              json.RawMessage `json:"config,omitempty"`
 	Enabled             bool            `json:"enabled"`
 	Paused              bool            `json:"paused"`
 	Revision            int64           `json:"revision"`
@@ -151,6 +152,73 @@ func taskToDTO(task *model.Task) taskDTO {
 		dto.Schedule.IntervalSeconds = &seconds
 	}
 	return dto
+}
+
+// taskSummaryToDTO is used by list endpoints. Task configs can be large (an
+// HTTP body may approach 1 MiB), and the UI polls the list every few seconds,
+// so config is only returned by the detail endpoint.
+func taskSummaryToDTO(task *model.Task) taskDTO {
+	dto := taskToDTO(task)
+	dto.Config = nil
+	return dto
+}
+
+// taskToDTOForRole hides literal secrets from the operator role. Operator
+// sessions are allowed to inspect task settings, but config values are where
+// users tend to paste tokens; shell env values and sensitive HTTP headers are
+// masked while the rest of the config stays readable.
+func taskToDTOForRole(task *model.Task, role string) taskDTO {
+	dto := taskToDTO(task)
+	if role != authScopeAdmin {
+		dto.Config = redactTaskConfig(task.Type, dto.Config)
+	}
+	return dto
+}
+
+var sensitiveHeaderTokens = []string{
+	"authorization", "cookie", "api-key", "auth-token", "access-key",
+	"secret", "password", "token",
+}
+
+func redactTaskConfig(taskType model.TaskType, raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return json.RawMessage(`{"redacted":true}`)
+	}
+	switch taskType {
+	case model.TaskTypeShell:
+		if env, ok := cfg["env"].(map[string]any); ok {
+			for key := range env {
+				env[key] = "***"
+			}
+		}
+	case model.TaskTypeHTTP:
+		if headers, ok := cfg["headers"].(map[string]any); ok {
+			for key := range headers {
+				if sensitiveHeader(key) {
+					headers[key] = "***"
+				}
+			}
+		}
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return json.RawMessage(`{"redacted":true}`)
+	}
+	return data
+}
+
+func sensitiveHeader(name string) bool {
+	lower := strings.ToLower(name)
+	for _, token := range sensitiveHeaderTokens {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
 }
 
 func runToDTO(run *model.TaskRun) runDTO {

@@ -204,8 +204,8 @@ func (s *SQLiteStore) ListTasks(ctx context.Context, filter TaskFilter) (Page[mo
 		args = append(args, filter.Type)
 	}
 	if filter.Query != "" {
-		where = append(where, "name LIKE ?")
-		args = append(args, "%"+filter.Query+"%")
+		where = append(where, `name LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+escapeLike(filter.Query)+"%")
 	}
 	clause := strings.Join(where, " AND ")
 
@@ -449,6 +449,11 @@ func boolToInt(v bool) int {
 		return 1
 	}
 	return 0
+}
+
+// escapeLike escapes user input for a LIKE pattern that uses ESCAPE '\'.
+func escapeLike(value string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(value)
 }
 
 func nullString(v string) any {

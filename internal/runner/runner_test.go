@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"os/exec"
 	"strconv"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -115,6 +117,53 @@ func TestExecuteSucceedsAndWritesLog(t *testing.T) {
 	info, err := os.Stat(full)
 	if err != nil || got.LogSize != info.Size() {
 		t.Fatalf("log size = %d, file size = %v err=%v", got.LogSize, info, err)
+	}
+}
+
+func TestExecuteDetachedChildIsSuccessAndNotRetried(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid is not available")
+	}
+	ctx := context.Background()
+	r, st, clk := newRunnerTest(t)
+	// Use a short WaitDelay so the test does not wait for the default 5s
+	// grace period; the behavior under test is the status/retry decision.
+	r.factory = func(model.TaskType) (executor.Executor, error) {
+		return &executor.ShellExecutor{WorkdirRoot: r.cfg.WorkDir, WaitDelay: 50 * time.Millisecond}, nil
+	}
+	task := runnerTask(t, "setsid sleep 1 &", 2, 10)
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	run := claimNewRun(t, st, task, clk.T)
+	r.execute(run)
+
+	got, err := st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.RunSucceeded {
+		t.Fatalf("status = %s, error = %q; want succeeded", got.Status, got.Error)
+	}
+	runs, err := st.ListRuns(ctx, store.RunFilter{TaskID: task.ID, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runs.Total != 1 {
+		t.Fatalf("runs = %d, want 1 (success must not create a retry)", runs.Total)
+	}
+}
+
+func TestTruncateKeepsValidUTF8(t *testing.T) {
+	got := truncate("你好世界", 4)
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncate produced invalid UTF-8: %q", got)
+	}
+	if got != "你" {
+		t.Fatalf("truncate = %q, want %q", got, "你")
+	}
+	if truncate("abc", 5) != "abc" {
+		t.Fatal("short value must be returned unchanged")
 	}
 }
 

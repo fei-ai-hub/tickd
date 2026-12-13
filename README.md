@@ -36,7 +36,7 @@ curl http://127.0.0.1:8080/readyz
 
 浏览器打开 `http://127.0.0.1:8080/ui/`，用 `TICKD_ADMIN_KEY` 或 `TICKD_OPERATOR_KEY` 登录即可管理任务。API Key 只在登录请求中使用，浏览器不会把它写入本地存储。
 
-`compose.yaml` 默认只把端口绑定到 `127.0.0.1`。需要从其他机器访问时，请在前面部署 TLS 反向代理，不要直接暴露明文 HTTP。
+`compose.yaml` 默认只把端口绑定到 `127.0.0.1`。需要从其他机器访问时，可在 `.env` 中设置 `TICKD_BIND_ADDR` 为具体网卡地址（例如 `10.10.10.6`）或 `0.0.0.0`，并确保网络环境可信；公网访问仍必须在前置 TLS 反向代理后面。
 
 ## 镜像发布
 
@@ -158,9 +158,11 @@ HTTP 任务示例：
 | `TICKD_MAX_QUEUE` | `1000` | 待执行队列上限 |
 | `TICKD_DEFAULT_TIMEOUT` | `300s` | 默认单次超时 |
 | `TICKD_MAX_TIMEOUT` | `3600s` | 单次超时硬上限 |
-| `TICKD_RETENTION_DAYS` | `30` | 运行记录保留天数 |
+| `TICKD_HTTP_ADDR` | `127.0.0.1:8080` | HTTP 监听地址；Compose 内为 `:8080` |
+| `TICKD_RETENTION_DAYS` | `30` | 运行记录保留天数；`0` 仅按每任务上限清理 |
 | `TICKD_ALERT_WEBHOOK_URL` | 空 | 告警 Webhook |
 | `TICKD_HTTP_ALLOWED_HOSTS` | 空 | HTTP 任务域名白名单 |
+| `TICKD_TRUSTED_PROXIES` | 空 | 可信反向代理 CIDR；反代部署时必须配置 |
 | `TICKD_AUTH_FAILURE_LIMIT` | `10` | 每 IP 每分钟认证失败上限 |
 
 完整列表和语义见设计文档。
@@ -204,7 +206,8 @@ node ui_test.mjs
 ## 安全说明
 
 - **能创建 Shell 任务等同于能在容器内执行任意命令。** 管理员密钥必须按高敏感凭据保管。
-- API 默认只绑定 `127.0.0.1`；公网访问必须加 TLS 反向代理。
+- API 默认只绑定 `127.0.0.1`；公网访问必须加 TLS 反向代理。部署在反向代理后面时设置 `TICKD_TRUSTED_PROXIES`，否则限流和审计会按代理 IP 统计，`X-Forwarded-Proto` 也不会被信任。
+- 任务列表不返回 `config`；`config` 只通过任务详情返回。运维密钥查看详情时，`env` 值和敏感 HTTP Header 会脱敏为 `***`。
 - Web UI 与 API 同源，静态资源嵌入二进制；会话 Cookie 为 `HttpOnly`、`SameSite=Strict`，HTTPS 下自动加 `Secure`。浏览器不持久化 API Key。
 - 会话保存在进程内存：空闲 30 分钟或满 12 小时失效，进程重启后需要重新登录。
 - `/metrics` 需要管理员或运维 API Key，并受 API 限流保护。

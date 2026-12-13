@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -87,5 +88,31 @@ func TestEnqueueDisabled(t *testing.T) {
 	}
 	if d.Enqueue(Payload{}) {
 		t.Fatal("disabled dispatcher should reject payload")
+	}
+}
+
+func TestEnqueueDropsOldestWhenFull(t *testing.T) {
+	d := New(config.Config{AlertWebhookURL: "http://example.invalid/", AlertTimeout: time.Second}, nil, nil)
+	for i := 0; i < queueSize; i++ {
+		if !d.Enqueue(Payload{Run: RunInfo{ID: strconv.Itoa(i)}}) {
+			t.Fatalf("enqueue %d failed", i)
+		}
+	}
+	if !d.Enqueue(Payload{Run: RunInfo{ID: "newest"}}) {
+		t.Fatal("enqueue newest failed")
+	}
+	if len(d.queue) != queueSize {
+		t.Fatalf("queue len = %d, want %d", len(d.queue), queueSize)
+	}
+	first := <-d.queue
+	if first.Run.ID != "1" {
+		t.Fatalf("oldest alert = %q, want 1 (0 should be dropped)", first.Run.ID)
+	}
+	var last Payload
+	for i := 0; i < queueSize-1; i++ {
+		last = <-d.queue
+	}
+	if last.Run.ID != "newest" {
+		t.Fatalf("last alert = %q, want newest", last.Run.ID)
 	}
 }

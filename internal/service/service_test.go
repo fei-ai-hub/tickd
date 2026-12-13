@@ -3,11 +3,15 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"tickd/internal/clock"
 	"tickd/internal/config"
+	"tickd/internal/logfile"
+	"tickd/internal/model"
 	"tickd/internal/runstate"
 	"tickd/internal/store"
 )
@@ -148,5 +152,137 @@ func TestUpdateWithoutScheduleChangeKeepsNextRun(t *testing.T) {
 	}
 	if updated.NextRunAt == nil || !updated.NextRunAt.Equal(originalNext) {
 		t.Fatalf("next changed from %v to %v", originalNext, updated.NextRunAt)
+	}
+}
+
+func TestPurgeRemovesOldRunsAndLogs(t *testing.T) {
+	ctx := context.Background()
+	svc, clk := newTestService(t)
+	svc.cfg.RetentionDays = 1
+	svc.cfg.MaxRunsPerTask = 1000
+
+	task, err := svc.CreateTask(ctx, shellTaskInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRun, err := svc.TriggerTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.store.ClaimNextRun(ctx, clk.T); err != nil {
+		t.Fatal(err)
+	}
+	oldRel := filepath.Join("2026", "01", "01", oldRun.ID+".log")
+	f, err := logfile.Create(svc.cfg.LogDir, oldRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("old\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, err := svc.store.FinishRun(ctx, oldRun.ID, store.RunFinish{
+		Status: model.RunSucceeded, FinishedAt: clk.T.Add(-48 * time.Hour), LogPath: oldRel, LogSize: 4,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	clk.Advance(time.Minute)
+	newRun, err := svc.TriggerTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.store.ClaimNextRun(ctx, clk.T); err != nil {
+		t.Fatal(err)
+	}
+	newRel := filepath.Join("2026", "01", "02", newRun.ID+".log")
+	f, err = logfile.Create(svc.cfg.LogDir, newRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("new\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, err := svc.store.FinishRun(ctx, newRun.ID, store.RunFinish{
+		Status: model.RunSucceeded, FinishedAt: clk.T, LogPath: newRel, LogSize: 4,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	total, err := svc.Purge(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 {
+		t.Fatalf("purged = %d, want 1", total)
+	}
+	if _, err := svc.store.GetRun(ctx, oldRun.ID); err != store.ErrNotFound {
+		t.Fatalf("old run still present: %v", err)
+	}
+	if _, err := svc.store.GetRun(ctx, newRun.ID); err != nil {
+		t.Fatalf("new run was deleted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(svc.cfg.LogDir, oldRel)); !os.IsNotExist(err) {
+		t.Fatalf("old log still present: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(svc.cfg.LogDir, newRel)); err != nil {
+		t.Fatalf("new log missing: %v", err)
+	}
+}
+
+func TestCleanupOrphanLogsKeepsReferencedFiles(t *testing.T) {
+	ctx := context.Background()
+	svc, clk := newTestService(t)
+
+	orphanRel := filepath.Join("2026", "01", "01", "orphan.log")
+	f, err := logfile.Create(svc.cfg.LogDir, orphanRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("orphan\n")
+	_ = f.Close()
+	orphanPath := filepath.Join(svc.cfg.LogDir, orphanRel)
+	old := clk.T.Add(-48 * time.Hour)
+	if err := os.Chtimes(orphanPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := svc.CreateTask(ctx, shellTaskInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := svc.TriggerTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.store.ClaimNextRun(ctx, clk.T); err != nil {
+		t.Fatal(err)
+	}
+	liveRel := filepath.Join("2026", "01", "02", run.ID+".log")
+	f, err = logfile.Create(svc.cfg.LogDir, liveRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("live\n")
+	_ = f.Close()
+	livePath := filepath.Join(svc.cfg.LogDir, liveRel)
+	if err := os.Chtimes(livePath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.store.FinishRun(ctx, run.ID, store.RunFinish{
+		Status: model.RunSucceeded, FinishedAt: clk.T, LogPath: liveRel, LogSize: 5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.CleanupOrphanLogs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
+		t.Fatalf("orphan log still present: %v", err)
+	}
+	if _, err := os.Stat(livePath); err != nil {
+		t.Fatalf("referenced log removed: %v", err)
 	}
 }

@@ -291,15 +291,12 @@ func validHeaderName(name string) bool {
 	if name == "" {
 		return false
 	}
-	for i, r := range name {
+	for _, r := range name {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
 		case r >= '0' && r <= '9':
 		case strings.ContainsRune("!#$%&'*+-.^_`|~", r):
 		default:
-			if i == 0 {
-				return false
-			}
 			return false
 		}
 	}

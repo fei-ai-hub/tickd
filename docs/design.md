@@ -186,7 +186,7 @@ for task in tasks:
     else if task.misfire_policy == "run_once":
         decision = 执行(scheduled_at=latest, misfire=true)
         // 多个错过的周期合并为最近一次
-    // "skip" 策略保持不执行
+    // "skip" 策略保持不执行；once 任务会写入 skipped(misfire) 记录
 
     next = 第一个 > now 的计划时间
     has_next = next 存在
@@ -256,7 +256,7 @@ running ─► interrupted    （进程崩溃，启动恢复时写入）
 | `failed` | 执行完成但结果不符合预期 |
 | `timed_out` | 超过任务超时时间被终止 |
 | `canceled` | 人工取消，或任务删除导致排队运行取消 |
-| `skipped` | 未执行，原因写入 `reason`（overlap、queue_full、task_disabled 等） |
+| `skipped` | 未执行，原因写入 `reason`（overlap、queue_full、task_disabled、misfire 等） |
 | `interrupted` | 进程崩溃或强制停机导致状态不明，默认不自动重跑 |
 
 状态流转只允许上述方向；终态不可修改。所有状态变更都带 `finished_at` / `duration_ms`。
@@ -466,7 +466,7 @@ Maintenance 每小时执行一次：
   - 签名内容：`timestamp + "." + body`
   - 算法：HMAC-SHA256，十六进制输出
   - 接收方应校验时间戳偏差（建议 5 分钟）防重放。
-- 投递失败重试 3 次，指数退避；仍失败则丢弃并记录日志和指标，不无限重试。
+- 最多投递 3 次（含首次），失败后指数退避；仍失败则丢弃并记录日志和指标，不无限重试。
 - 告警队列有上限，满时丢弃最旧告警并计数。
 
 ## 7. 数据模型
@@ -620,6 +620,7 @@ v1 使用环境变量配置两个密钥：
 | `TICKD_OPERATOR_KEY`（可选） | 只读任务与运行、手动触发、取消运行、查看日志；不能创建、修改、删除、暂停任务 |
 
 - 密钥长度至少 32 字符，启动时校验，不满足直接失败。
+- operator 读取任务详情时，`config.env` 的值和敏感 HTTP Header（Authorization、Cookie、token 等）会被替换为 `***`；任务列表不返回 `config`。
 - 支持 `TICKD_ADMIN_KEY_FILE` / `TICKD_OPERATOR_KEY_FILE` 从文件读取，适配 Docker Secret。
 - 比较使用恒定时间比较，避免时序侧信道。
 - 认证失败按 IP 限流并记录审计日志。
@@ -629,15 +630,15 @@ v0.2 的 Web UI 增加浏览器会话认证：
 
 - 登录接口用管理员/运维密钥换取服务端会话，设置 `HttpOnly` + `SameSite=Strict` Cookie；不把 API Key 存入 localStorage。
 - Cookie 认证的写请求必须携带 CSRF token；API Key 直接认证的请求不涉及 CSRF。
-- 会话只存内存，进程重启后全部失效；登录失败单独限流。
+- 会话只存内存，进程重启后全部失效；登录失败受认证失败限流保护。
 
 ### 8.3 任务接口
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
 | POST | `/tasks` | admin | 创建任务 |
-| GET | `/tasks` | admin/operator | 列表，支持 `enabled`、`type`、`q`、分页 |
-| GET | `/tasks/{id}` | admin/operator | 任务详情 |
+| GET | `/tasks` | admin/operator | 列表，支持 `enabled`、`type`、`q`、分页；不返回 `config` |
+| GET | `/tasks/{id}` | admin/operator | 任务详情，包含 `config`；operator 的敏感值会脱敏 |
 | PATCH | `/tasks/{id}` | admin | 局部更新 |
 | DELETE | `/tasks/{id}` | admin | 软删除 |
 | POST | `/tasks/{id}/run` | admin/operator | 手动触发，返回 run_id |
@@ -727,7 +728,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
-| `TICKD_HTTP_ADDR` | `:8080` | HTTP 监听地址 |
+| `TICKD_HTTP_ADDR` | `127.0.0.1:8080` | HTTP 监听地址；Compose/Dockerfile 显式设为 `:8080` |
 | `TICKD_DB_PATH` | `./data/tickd.db` | SQLite 路径（Compose 使用 `/data/tickd.db`） |
 | `TICKD_LOG_DIR` | `./data/logs` | 运行日志目录（Compose 使用 `/data/logs`） |
 | `TICKD_WORK_DIR` | `./data/work` | 任务工作目录根，也是默认工作目录（Compose 使用 `/data/work`） |
@@ -741,7 +742,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 | `TICKD_MAX_TIMEOUT` | `3600s` | 单次超时硬上限 |
 | `TICKD_MISFIRE_GRACE` | `60s` | 判定错过的宽限时间 |
 | `TICKD_SHUTDOWN_TIMEOUT` | `30s` | 优雅停机等待时间 |
-| `TICKD_RETENTION_DAYS` | `30` | 运行记录保留天数 |
+| `TICKD_RETENTION_DAYS` | `30` | 运行记录保留天数；`0` 关闭按时间清理，仅按每任务上限清理 |
 | `TICKD_MAX_RUNS_PER_TASK` | `1000` | 单任务运行记录上限 |
 | `TICKD_LOG_MAX_BYTES` | `10485760` | 单次日志上限（10 MiB） |
 | `TICKD_ALERT_WEBHOOK_URL` | 空 | 告警 Webhook 地址 |
@@ -753,7 +754,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 | `TICKD_RATE_LIMIT_BURST` | `40` | 限流突发容量 |
 | `TICKD_AUTH_FAILURE_LIMIT` | `10` | 每 IP 每分钟认证失败上限，0 关闭 |
 | `TICKD_HTTP_ALLOWED_HOSTS` | 空 | HTTP 任务域名白名单，逗号分隔；`.example.com` 匹配子域名 |
-| `TICKD_TRUSTED_PROXIES` | 空 | 可信反向代理 CIDR，逗号分隔 |
+| `TICKD_TRUSTED_PROXIES` | 空 | 可信反向代理 CIDR，逗号分隔；部署在反代后面时必须配置，否则 `ClientIP` 会变成代理 IP，`X-Forwarded-Proto` 也不会被信任 |
 | `TICKD_LOG_LEVEL` | `info` | `debug/info/warn/error` |
 | `TICKD_LOG_FORMAT` | `text` | `json/text`；Compose 默认 JSON |
 | `TZ` | `UTC` | 容器默认时区，任务仍按自身时区计算 |
@@ -784,6 +785,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - 管理员密钥默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE` / Docker Secret。告警 HMAC 密钥支持 `TICKD_ALERT_WEBHOOK_SECRET_FILE`。
 - 进程启动后会清除密钥环境变量，Shell 子进程过滤 `TICKD_*` 环境变量并拒绝 `${ENV:TICKD_*}`；服务进程设置 `PR_SET_DUMPABLE=0`，降低同 UID 子进程读取 `/proc/1/environ` 的风险。Docker inspect 仍可能保留容器创建时的环境变量，宿主机管理员应视为可信边界；真正的高隔离部署应把 Shell 执行器放到独立 UID/PID namespace 或独立容器。
 - HTTP 重定向默认拒绝跨 host 和 HTTPS→HTTP；Webhook 默认不跟随重定向。
+- `X-Forwarded-Proto` 只有在配置了 `TICKD_TRUSTED_PROXIES` 时才用于判断 HTTPS（Secure Cookie）；否则视为普通请求，避免直接客户端伪造该头。
 
 ### 10.3 容器加固
 
@@ -804,9 +806,9 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - 只接受 JSON，拒绝未知字段。
 - 关闭 CORS；Web UI 与 API 同源部署，不开启跨域。
 - Web UI 启用 CSP、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`；Cookie 使用 `HttpOnly` + `SameSite=Strict`，HTTPS 下加 `Secure`；Cookie 认证的写请求校验 CSRF token。
-- 登录接口单独限流，避免 API Key 爆破；日志内容按纯文本渲染，禁止插入 HTML。
+- 登录接口受 API 限流和认证失败限流保护，避免 API Key 爆破；日志内容按纯文本渲染，禁止插入 HTML。
 - `/metrics` 需要管理员或运维 API Key；HTTP method label 归一化，未匹配路由不进入指标，避免基数膨胀。
-- 所有写操作记录审计日志：时间、请求 ID、密钥角色、客户端 IP、路径/对象、结果。
+- 所有请求通过访问日志记录：时间、`request_id`、密钥角色、客户端 IP、方法、路径、状态码；任务创建/更新等操作的 `task_id` 另见应用日志。
 
 ## 11. 可观测性
 
@@ -824,6 +826,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 | `tickd_worker_busy` | gauge | 忙碌 worker 数 |
 | `tickd_alert_deliveries_total{result}` | counter | 告警投递结果 |
 | `tickd_http_requests_total{method,path,status}` | counter | API 请求量 |
+| `tickd_purged_runs_total` | counter | 历史清理删除的终态运行数 |
 
 ### 11.2 日志
 
@@ -878,8 +881,8 @@ services:
         max-size: "10m"
         max-file: "3"
     ports:
-      # 默认只绑定本机，公网访问请在前面加 TLS 反向代理。
-      - "127.0.0.1:${TICKD_PORT:-8080}:8080"
+      # 默认只绑定本机；局域网访问可设置 TICKD_BIND_ADDR，公网访问请加 TLS 反向代理。
+      - "${TICKD_BIND_ADDR:-127.0.0.1}:${TICKD_PORT:-8080}:8080"
     environment:
       TICKD_HTTP_ADDR: ":8080"
       TICKD_DB_PATH: "/data/tickd.db"

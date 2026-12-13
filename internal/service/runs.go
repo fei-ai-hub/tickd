@@ -146,6 +146,9 @@ func (s *Service) Purge(ctx context.Context) (int, error) {
 		}
 	}
 	if total > 0 {
+		if s.metrics != nil {
+			s.metrics.PurgedRuns.Add(float64(total))
+		}
 		s.logger.Info("purged run history", "runs", total)
 	}
 	return total, nil
@@ -165,7 +168,7 @@ func (s *Service) CleanupOrphanLogs(ctx context.Context) error {
 	if !info.IsDir() {
 		return fmt.Errorf("log path %s is not a directory", root)
 	}
-	cutoff := time.Now().Add(-24 * time.Hour)
+	cutoff := s.clock.Now().UTC().Add(-24 * time.Hour)
 	removed := 0
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {

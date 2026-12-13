@@ -198,7 +198,9 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 
 `GET /api/v1/tasks`
 
-查询参数：`enabled=true|false`、`type=shell|http`、`q=<name>`、`page`、`page_size`（最大 100）。
+查询参数：`enabled=true|false`、`type=shell|http`、`q=<name>`、`page`、`page_size`（最大 100，`page` 最大 1000000）。
+
+列表项**不包含** `config`，避免大配置随列表轮询传输；需要完整配置时调用任务详情接口。
 
 ```json
 {"items": [], "page": 1, "page_size": 20, "total": 0}
@@ -207,6 +209,8 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 ### 任务详情
 
 `GET /api/v1/tasks/{id}`
+
+返回完整任务对象，包含 `config`。使用 operator 密钥时，`config.env` 的值和敏感 HTTP Header（Authorization、Cookie、token 等）会替换为 `***`。
 
 ### 修改任务
 

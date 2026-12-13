@@ -24,6 +24,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.MaxWorkers != 4 || cfg.MaxQueue != 1000 || cfg.RetentionDays != 30 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
+	if cfg.HTTPAddr != "127.0.0.1:8080" {
+		t.Fatalf("default HTTP addr = %q", cfg.HTTPAddr)
+	}
 	if cfg.DefaultTimeout.String() != "5m0s" {
 		t.Fatalf("default timeout = %s", cfg.DefaultTimeout)
 	}

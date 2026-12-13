@@ -24,8 +24,9 @@ services:
         max-size: "10m"
         max-file: "3"
     ports:
-      # 默认只绑定本机；公网访问请在前面加 TLS 反向代理。
-      - "127.0.0.1:${TICKD_PORT:-8080}:8080"
+      # 默认只绑定本机；需要局域网访问时在 .env 里设置 TICKD_BIND_ADDR。
+      # 公网访问请在前面加 TLS 反向代理。
+      - "${TICKD_BIND_ADDR:-127.0.0.1}:${TICKD_PORT:-8080}:8080"
     environment:
       TICKD_HTTP_ADDR: ":8080"
       TICKD_DB_PATH: "/data/tickd.db"

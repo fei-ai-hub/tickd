@@ -22,7 +22,7 @@ import (
 const testAdminKey = "01234567890123456789012345678901"
 const testOperatorKey = "abcdefghijklmnopqrstuvwxyz123456"
 
-func newTestRouter(t *testing.T) (*gin.Engine, *service.Service) {
+func newTestRouter(t *testing.T, opts ...func(*config.Config)) (*gin.Engine, *service.Service) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	st, err := store.Open(context.Background(), t.TempDir()+"/test.db")
@@ -41,6 +41,9 @@ func newTestRouter(t *testing.T) (*gin.Engine, *service.Service) {
 		MaxTimeout:       60 * time.Second,
 		WorkDir:          t.TempDir(),
 		LogDir:           t.TempDir(),
+	}
+	for _, opt := range opts {
+		opt(&cfg)
 	}
 	svc := service.New(st, cfg, clk, nil, nil, runstate.New(), nil)
 	router := NewRouter(cfg, svc, nil, nil, nil, nil)
@@ -139,6 +142,124 @@ func TestAuthAndTaskLifecycle(t *testing.T) {
 	}
 }
 
+func TestTaskListOmitsConfigAndOperatorConfigIsRedacted(t *testing.T) {
+	router, _ := newTestRouter(t)
+
+	shellBody := taskBody("cfg-shell")
+	shellBody["config"] = map[string]any{
+		"command": "echo hi",
+		"env":     map[string]any{"API_TOKEN": "shell-secret"},
+	}
+	rec := doJSON(t, router, http.MethodPost, "/api/v1/tasks", testAdminKey, shellBody)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create shell status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var shellTask taskDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &shellTask); err != nil {
+		t.Fatal(err)
+	}
+
+	httpBody := map[string]any{
+		"name": "cfg-http",
+		"type": "http",
+		"schedule": map[string]any{
+			"kind": "interval", "interval_seconds": 60, "timezone": "UTC",
+		},
+		"config": map[string]any{
+			"method": "GET",
+			"url":    "https://example.com/",
+			"headers": map[string]any{
+				"Authorization": "Bearer http-secret",
+				"X-Trace":       "visible",
+			},
+		},
+		"timeout_seconds": 5,
+	}
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/tasks", testAdminKey, httpBody)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create http status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var httpTask taskDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &httpTask); err != nil {
+		t.Fatal(err)
+	}
+
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/tasks?page_size=10", testAdminKey, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list status = %d", rec.Code)
+	}
+	var list struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 2 {
+		t.Fatalf("list items = %d, want 2", len(list.Items))
+	}
+	for _, item := range list.Items {
+		if _, ok := item["config"]; ok {
+			t.Fatalf("list item %v must not include config", item["id"])
+		}
+		if item["name"] == "" {
+			t.Fatal("list item is missing name")
+		}
+	}
+
+	adminDetail := func(id string) map[string]any {
+		rec := doJSON(t, router, http.MethodGet, "/api/v1/tasks/"+id, testAdminKey, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("admin detail status = %d", rec.Code)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	operatorDetail := func(id string) map[string]any {
+		rec := doJSON(t, router, http.MethodGet, "/api/v1/tasks/"+id, testOperatorKey, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("operator detail status = %d", rec.Code)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	configOf := func(body map[string]any) map[string]any {
+		config, ok := body["config"].(map[string]any)
+		if !ok {
+			t.Fatalf("missing config in %v", body)
+		}
+		return config
+	}
+
+	adminShell := configOf(adminDetail(shellTask.ID))
+	if got := adminShell["env"].(map[string]any)["API_TOKEN"]; got != "shell-secret" {
+		t.Fatalf("admin shell env = %v", got)
+	}
+	operatorShell := configOf(operatorDetail(shellTask.ID))
+	if got := operatorShell["env"].(map[string]any)["API_TOKEN"]; got != "***" {
+		t.Fatalf("operator shell env = %v, want masked", got)
+	}
+
+	adminHTTP := configOf(adminDetail(httpTask.ID))
+	adminHeaders := adminHTTP["headers"].(map[string]any)
+	if adminHeaders["Authorization"] != "Bearer http-secret" || adminHeaders["X-Trace"] != "visible" {
+		t.Fatalf("admin http headers = %v", adminHeaders)
+	}
+	operatorHTTP := configOf(operatorDetail(httpTask.ID))
+	operatorHeaders := operatorHTTP["headers"].(map[string]any)
+	if operatorHeaders["Authorization"] != "***" {
+		t.Fatalf("operator Authorization = %v, want masked", operatorHeaders["Authorization"])
+	}
+	if operatorHeaders["X-Trace"] != "visible" {
+		t.Fatalf("operator X-Trace = %v, want visible", operatorHeaders["X-Trace"])
+	}
+}
+
 func TestValidationErrors(t *testing.T) {
 	router, _ := newTestRouter(t)
 
@@ -154,6 +275,11 @@ func TestValidationErrors(t *testing.T) {
 	rec = doJSON(t, router, http.MethodPost, "/api/v1/tasks", testAdminKey, unknown)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("unknown field status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/tasks?page=1000001", testAdminKey, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("oversized page status = %d body=%s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -210,7 +336,9 @@ func TestSessionLoginCSRFAndRole(t *testing.T) {
 }
 
 func TestSessionCookieSecureBehindProxy(t *testing.T) {
-	router, _ := newTestRouter(t)
+	router, _ := newTestRouter(t, func(cfg *config.Config) {
+		cfg.TrustedProxies = []string{"127.0.0.1"}
+	})
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/session", nil)
 	req.Header.Set("X-API-Key", testAdminKey)
 	req.Header.Set("X-Forwarded-Proto", "https")
@@ -222,6 +350,22 @@ func TestSessionCookieSecureBehindProxy(t *testing.T) {
 	cookies := rec.Result().Cookies()
 	if len(cookies) != 1 || !cookies[0].Secure {
 		t.Fatalf("cookie should be Secure behind HTTPS proxy: %+v", cookies)
+	}
+}
+
+func TestSessionCookieIgnoresForwardedProtoWithoutTrustedProxy(t *testing.T) {
+	router, _ := newTestRouter(t)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/session", nil)
+	req.Header.Set("X-API-Key", testAdminKey)
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].Secure {
+		t.Fatalf("untrusted X-Forwarded-Proto must not set Secure: %+v", cookies)
 	}
 }
 
@@ -302,5 +446,79 @@ func TestHealthAndReady(t *testing.T) {
 	rec := doJSON(t, router, http.MethodGet, "/api/v1/does-not-exist", testAdminKey, nil)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown route status = %d", rec.Code)
+	}
+}
+
+func TestUpdateTriggerRunLogAndCancelEndpoints(t *testing.T) {
+	router, _ := newTestRouter(t)
+
+	rec := doJSON(t, router, http.MethodPost, "/api/v1/tasks", testAdminKey, taskBody("endpoint-task"))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var task taskDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &task); err != nil {
+		t.Fatal(err)
+	}
+
+	rec = doJSON(t, router, http.MethodPatch, "/api/v1/tasks/"+task.ID, testAdminKey,
+		map[string]any{"description": "updated"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var updated taskDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Description != "updated" {
+		t.Fatalf("description = %q", updated.Description)
+	}
+	if len(updated.Config) == 0 {
+		t.Fatal("admin update response must include config")
+	}
+
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/tasks/"+task.ID+"/run", testOperatorKey, nil)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("trigger status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var triggered runIDResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &triggered); err != nil {
+		t.Fatal(err)
+	}
+
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/runs/"+triggered.RunID, testOperatorKey, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get run status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var run runDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &run); err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != "queued" {
+		t.Fatalf("run status = %q", run.Status)
+	}
+
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/runs/"+triggered.RunID+"/log", testOperatorKey, nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing log status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/runs/"+triggered.RunID+"/cancel", testOperatorKey, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cancel queued status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if body := rec.Body.String(); !strings.Contains(body, `"status":"canceled"`) {
+		t.Fatalf("cancel body = %s", body)
+	}
+
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/runs/"+triggered.RunID, testOperatorKey, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get canceled run status = %d", rec.Code)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &run); err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != "canceled" {
+		t.Fatalf("run status after cancel = %q", run.Status)
 	}
 }

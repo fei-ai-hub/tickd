@@ -85,7 +85,7 @@ func (h *Handlers) setSessionCookie(c *gin.Context, sess *session.Session) {
 		Value:    sess.ID,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   requestIsHTTPS(c),
+		Secure:   h.requestIsHTTPS(c),
 		SameSite: http.SameSiteStrictMode,
 		Expires:  sess.ExpiresAt,
 		MaxAge:   maxAge,
@@ -98,16 +98,19 @@ func (h *Handlers) clearSessionCookie(c *gin.Context) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   requestIsHTTPS(c),
+		Secure:   h.requestIsHTTPS(c),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,
 		Expires:  time.Unix(1, 0),
 	})
 }
 
-func requestIsHTTPS(c *gin.Context) bool {
+func (h *Handlers) requestIsHTTPS(c *gin.Context) bool {
 	if c.Request.TLS != nil {
 		return true
+	}
+	if !h.trustProxy {
+		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")), "https")
 }

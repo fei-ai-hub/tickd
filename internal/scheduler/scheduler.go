@@ -178,6 +178,38 @@ func (s *Scheduler) tickTask(ctx context.Context, task *model.Task, now time.Tim
 	}
 
 	if !shouldRun {
+		// A once task has no further occurrence: advancing the schedule would
+		// silently lose the only run it will ever have. Record the skip so
+		// operators can see why the task never ran.
+		if !hasNext && task.ScheduleKind == model.ScheduleOnce {
+			snapshotData, err := snapshot.Build(task)
+			if err != nil {
+				return 0, err
+			}
+			scheduledAt := (*task.NextRunAt).UTC()
+			skipped := &model.TaskRun{
+				ID:                   newRunID(),
+				TaskID:               task.ID,
+				TaskName:             task.Name,
+				TaskType:             task.Type,
+				Trigger:              model.TriggerSchedule,
+				Attempt:              1,
+				ScheduledAt:          scheduledAt,
+				Misfire:              true,
+				DispatchWhenDisabled: true,
+				ConfigSnapshot:       snapshotData,
+				CreatedAt:            now,
+			}
+			created, err := s.store.SkipScheduledRun(ctx, task.ID, *task.NextRunAt, nextPtr, enabled, skipped, "misfire")
+			if err != nil {
+				return 0, err
+			}
+			if created {
+				s.logger.Info("once task skipped after misfire", "task_id", task.ID,
+					"scheduled_at", scheduledAt.Format(time.RFC3339))
+			}
+			return lag, nil
+		}
 		created, err := s.store.AdvanceTaskSchedule(ctx, task.ID, *task.NextRunAt, nextPtr, enabled)
 		if err != nil {
 			return 0, err

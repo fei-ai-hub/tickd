@@ -105,14 +105,6 @@ func (m *Manager) Delete(id string) {
 	delete(m.sessions, id)
 }
 
-// Sweep removes expired sessions.
-func (m *Manager) Sweep() {
-	now := m.clock.Now().UTC()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.sweepLocked(now)
-}
-
 // Len returns the number of live sessions.
 func (m *Manager) Len() int {
 	m.mu.Lock()

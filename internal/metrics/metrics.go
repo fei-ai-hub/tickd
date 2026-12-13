@@ -23,6 +23,7 @@ type Metrics struct {
 	WorkerBusy      prometheus.Gauge
 	AlertDeliveries *prometheus.CounterVec
 	HTTPRequests    *prometheus.CounterVec
+	PurgedRuns      prometheus.Counter
 }
 
 // New creates and registers all tickd metrics.
@@ -62,9 +63,13 @@ func New(st *store.SQLiteStore, logger *slog.Logger) *Metrics {
 			Name: "tickd_http_requests_total",
 			Help: "HTTP API requests by method, route and status.",
 		}, []string{"method", "path", "status"}),
+		PurgedRuns: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "tickd_purged_runs_total",
+			Help: "Terminal runs deleted by retention.",
+		}),
 	}
 	reg.MustRegister(m.RunsTotal, m.RunDuration, m.SchedulerLag, m.SchedulerTicks,
-		m.WorkerBusy, m.AlertDeliveries, m.HTTPRequests)
+		m.WorkerBusy, m.AlertDeliveries, m.HTTPRequests, m.PurgedRuns)
 	if st != nil {
 		reg.MustRegister(&dbCollector{
 			store:       st,

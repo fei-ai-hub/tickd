@@ -146,6 +146,46 @@ func TestMisfireSkipAndRunOnce(t *testing.T) {
 	}
 }
 
+func TestOnceMisfireSkipRecordsSkippedRun(t *testing.T) {
+	ctx := context.Background()
+	s, st, clk, _ := newSchedulerTest(t)
+	runAt := clk.T.Add(-10 * time.Minute)
+	task := schedulerTask(t, runAt, model.MisfireSkip)
+	task.ScheduleKind = model.ScheduleOnce
+	task.RunAt = &runAt
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Tick(ctx, clk.T); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Enabled || got.NextRunAt != nil {
+		t.Fatalf("once task should be exhausted: %+v", got)
+	}
+	runs, err := st.ListRuns(ctx, store.RunFilter{TaskID: task.ID, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runs.Total != 1 {
+		t.Fatalf("runs = %d, want one skipped run", runs.Total)
+	}
+	run := runs.Items[0]
+	if run.Status != model.RunSkipped || run.Reason != "misfire" || !run.Misfire {
+		t.Fatalf("run = %+v, want skipped/misfire", run)
+	}
+	claimed, err := st.ClaimNextRun(ctx, clk.T)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed != nil {
+		t.Fatalf("skipped run must not be claimable: %+v", claimed)
+	}
+}
+
 func TestOnceTaskDisabledAfterTick(t *testing.T) {
 	ctx := context.Background()
 	s, st, clk, _ := newSchedulerTest(t)

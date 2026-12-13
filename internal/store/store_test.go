@@ -391,3 +391,23 @@ func TestPurgeRuns(t *testing.T) {
 		t.Fatalf("expected run deleted, got %v", err)
 	}
 }
+
+func TestListTasksSearchTreatsWildcardsLiterally(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Now().UTC()
+	for _, name := range []string{"a_b", "axb"} {
+		task := newTestTask(t, now.Add(time.Minute))
+		task.Name = name
+		if err := st.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := st.ListTasks(ctx, TaskFilter{Query: "a_b", Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 1 || len(page.Items) != 1 || page.Items[0].Name != "a_b" {
+		t.Fatalf("search result = %+v, want only literal a_b", page)
+	}
+}
