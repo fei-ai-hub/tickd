@@ -15,7 +15,7 @@
 - 手动触发、暂停/恢复、取消运行
 - 运行历史、日志文件、日志尾部查询
 - SQLite 持久化，WAL 模式，无外部数据库依赖
-- API Key 鉴权（管理员 / 运维两种权限）、限流、认证失败限流
+- Web UI 用户名/密码登录；API Key 鉴权（管理员 / 运维两种权限）、限流、认证失败限流
 - 通用 Webhook 告警，支持 HMAC-SHA256 签名
 - Prometheus 指标、健康检查、优雅停机
 - Docker Compose 单容器部署，镜像固定版本
@@ -25,7 +25,9 @@
 ```bash
 cp .env.example .env
 chmod 600 .env
-# 编辑 .env，把 TICKD_ADMIN_KEY 换成至少 32 字符的随机值
+# 编辑 .env：
+#   TICKD_ADMIN_KEY      换成至少 32 字符的随机值（API 客户端使用）
+#   TICKD_ADMIN_PASSWORD 换成至少 12 字符的密码（Web UI 登录使用）
 # 可用：openssl rand -hex 32
 
 docker compose up -d --build
@@ -34,7 +36,7 @@ curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/readyz
 ```
 
-浏览器打开 `http://127.0.0.1:8080/ui/`，用 `TICKD_ADMIN_KEY` 或 `TICKD_OPERATOR_KEY` 登录即可管理任务。API Key 只在登录请求中使用，浏览器不会把它写入本地存储。
+浏览器打开 `http://127.0.0.1:8080/ui/`，用 `TICKD_ADMIN_USERNAME` / `TICKD_ADMIN_PASSWORD` 登录即可管理任务；设置 `TICKD_OPERATOR_PASSWORD` 后也可以用运维账号只读登录。用户名/密码只在登录请求中使用，浏览器不会写入本地存储。API Key 只用于脚本或其他 API 客户端。
 
 `compose.yaml` 默认只把端口绑定到 `127.0.0.1`。需要从其他机器访问时，可在 `.env` 中设置 `TICKD_BIND_ADDR` 为具体网卡地址（例如 `10.10.10.6`）或 `0.0.0.0`，并确保网络环境可信；公网访问仍必须在前置 TLS 反向代理后面。
 
@@ -127,7 +129,7 @@ HTTP 任务示例：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST/GET/DELETE | `/api/v1/session` | 浏览器登录、查询会话、退出登录 |
+| POST/GET/DELETE | `/api/v1/session` | 浏览器用户名/密码登录、查询会话、退出登录 |
 | POST | `/api/v1/tasks` | 创建任务（管理员） |
 | GET | `/api/v1/tasks` | 任务列表 |
 | GET/PATCH/DELETE | `/api/v1/tasks/{id}` | 详情 / 修改 / 软删除 |
@@ -139,7 +141,7 @@ HTTP 任务示例：
 | POST | `/api/v1/runs/{id}/cancel` | 取消运行 |
 | GET | `/healthz`、`/readyz`、`/metrics` | 健康检查与指标 |
 
-鉴权支持 `X-API-Key: <key>` 或 `Authorization: Bearer <key>`。管理员密钥拥有全部权限；可选的运维密钥只能读、触发和取消，不能创建或修改任务。Web UI 使用同一套密钥登录，服务端签发 `HttpOnly` 会话 Cookie，写操作额外校验 CSRF token。
+API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权。管理员密钥拥有全部权限；可选的运维密钥只能读、触发和取消，不能创建或修改任务。Web UI 使用独立的用户名/密码登录，服务端签发 `HttpOnly` 会话 Cookie，写操作额外校验 CSRF token；API Key 不会出现在浏览器中。
 
 完整设计见 [`docs/design.md`](docs/design.md)，接口细节见 [`docs/api.md`](docs/api.md)。
 
@@ -149,9 +151,15 @@ HTTP 任务示例：
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `TICKD_ADMIN_KEY` | 必填（Compose） | 管理员密钥，至少 32 字符 |
-| `TICKD_ADMIN_KEY_FILE` | 与 key 二选一 | 管理员密钥文件，文件必须可被容器 UID 10001 读取 |
-| `TICKD_OPERATOR_KEY` | 空 | 运维密钥，可选 |
+| `TICKD_ADMIN_KEY` | 必填（Compose） | API 客户端管理员密钥，至少 32 字符 |
+| `TICKD_ADMIN_KEY_FILE` | 与 key 二选一 | 管理员 API 密钥文件，文件必须可被容器 UID 10001 读取 |
+| `TICKD_OPERATOR_KEY` | 空 | API 客户端运维密钥，可选 |
+| `TICKD_ADMIN_USERNAME` | `admin` | Web UI 管理员用户名 |
+| `TICKD_ADMIN_PASSWORD` | 空 | Web UI 管理员密码，至少 12 字符、最多 72 字节；未设置时禁用密码登录 |
+| `TICKD_ADMIN_PASSWORD_FILE` | 与 password 二选一 | 管理员密码文件 |
+| `TICKD_OPERATOR_USERNAME` | `operator` | Web UI 运维用户名；仅在设置对应密码时生效 |
+| `TICKD_OPERATOR_PASSWORD` | 空 | Web UI 运维密码，可选 |
+| `TICKD_OPERATOR_PASSWORD_FILE` | 与 password 二选一 | 运维密码文件 |
 | `TICKD_ALERT_WEBHOOK_SECRET_FILE` | 空 | 告警 HMAC 密钥文件 |
 | `TICKD_ALERT_WEBHOOK_SECRET` | 空 | 告警 HMAC 密钥，至少 16 字符 |
 | `TICKD_MAX_WORKERS` | `4` | 全局并发执行数 |
@@ -173,6 +181,8 @@ HTTP 任务示例：
 
 ```bash
 export TICKD_ADMIN_KEY="$(openssl rand -hex 32)"
+export TICKD_ADMIN_USERNAME=admin
+export TICKD_ADMIN_PASSWORD='replace-with-a-strong-password'
 export TICKD_DB_PATH=./data/tickd.db
 export TICKD_LOG_DIR=./data/logs
 export TICKD_WORK_DIR=./data/work
@@ -197,7 +207,8 @@ npm install
 npx playwright install chromium
 TICKD_UI_URL=http://127.0.0.1:8080 \
 TICKD_ADMIN_KEY="$TICKD_ADMIN_KEY" \
-TICKD_OPERATOR_KEY="$TICKD_OPERATOR_KEY" \
+TICKD_ADMIN_PASSWORD="$TICKD_ADMIN_PASSWORD" \
+TICKD_OPERATOR_PASSWORD="${TICKD_OPERATOR_PASSWORD:-}" \
 node ui_test.mjs
 ```
 
@@ -205,14 +216,15 @@ node ui_test.mjs
 
 ## 安全说明
 
-- **能创建 Shell 任务等同于能在容器内执行任意命令。** 管理员密钥必须按高敏感凭据保管。
+- **能创建 Shell 任务等同于能在容器内执行任意命令。** Web UI 管理员密码和 `TICKD_ADMIN_KEY` 都必须按高敏感凭据保管。
 - API 默认只绑定 `127.0.0.1`；公网访问必须加 TLS 反向代理。部署在反向代理后面时设置 `TICKD_TRUSTED_PROXIES`，否则限流和审计会按代理 IP 统计，`X-Forwarded-Proto` 也不会被信任。
 - 任务列表不返回 `config`；`config` 只通过任务详情返回。运维密钥查看详情时，`env` 值和敏感 HTTP Header 会脱敏为 `***`。
-- Web UI 与 API 同源，静态资源嵌入二进制；会话 Cookie 为 `HttpOnly`、`SameSite=Strict`，HTTPS 下自动加 `Secure`。浏览器不持久化 API Key。
+- Web UI 与 API 同源，静态资源嵌入二进制；会话 Cookie 为 `HttpOnly`、`SameSite=Strict`，HTTPS 下自动加 `Secure`。浏览器不持久化用户名、密码或 API Key。
+- Web UI 密码在启动时用 bcrypt 哈希后只保存在内存；`TICKD_*PASSWORD*` 环境变量在启动后清除。
 - 会话保存在进程内存：空闲 30 分钟或满 12 小时失效，进程重启后需要重新登录。
 - `/metrics` 需要管理员或运维 API Key，并受 API 限流保护。
 - 容器以非 root 运行，只读根文件系统，仅 `/data` 和 `/tmp` 可写，并移除全部 capabilities；Compose 默认启用 `init`、PID/内存/CPU 限制和 Docker 日志轮转。
-- 管理员密钥默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE` 和 Docker Secret。告警 HMAC 密钥也支持文件。
+- 管理员密钥和 Web UI 密码默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE`、`TICKD_ADMIN_PASSWORD_FILE` 和 Docker Secret。告警 HMAC 密钥也支持文件。
 - HTTP 任务默认拒绝回环、私网、链路本地和保留地址，防止 SSRF；确需访问内网时在任务配置中显式设置 `allow_private_networks: true`。
 - HTTP 日志和错误只保留 scheme + host，敏感 URL path/query 会脱敏；Shell 子进程会过滤 `TICKD_*` 环境变量并拒绝 `${ENV:TICKD_*}`，服务进程会清除密钥环境变量并设置 `PR_SET_DUMPABLE=0`。
 - 任务日志可能包含业务敏感信息，运维密钥也拥有日志读取权限。真正的高隔离部署应把 Shell 执行器放到独立 UID/容器。
@@ -224,4 +236,5 @@ node ui_test.mjs
 - `v0.1.1`：修复代码审查发现的一次性任务、并发更新、取消恢复、日志可靠性、密钥泄露和部署加固问题
 - `v0.2`：内置 Web UI（同源部署、会话 Cookie + CSRF、任务与运行管理、日志查看）
 - `v0.2.1`：升级 `golang.org/x/net` 和 `quic-go`，修复 govulncheck 报告的 HTTP/2、HTTP/3 漏洞
+- `v0.2.2`（未发布）：Web UI 改为用户名/密码登录，API Key 继续用于 API 客户端
 - DAG / 任务依赖：暂不排期，若后续确认将使用独立的工作流模型

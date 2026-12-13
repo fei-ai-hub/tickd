@@ -7,7 +7,7 @@
 
 ## 鉴权
 
-支持两种 Header：
+API 客户端支持两种 Header：
 
 ```http
 X-API-Key: <key>
@@ -24,7 +24,9 @@ Authorization: Bearer <key>
 | `TICKD_ADMIN_KEY` | 全部权限 |
 | `TICKD_OPERATOR_KEY` | 读取任务和运行、手动触发、取消运行、读取日志；不能创建、修改、删除、暂停/恢复任务 |
 
-认证失败按客户端 IP 限流。响应头 `X-Request-ID` 可用于排查。
+API Key 只用于程序化 API 客户端，不能用于 Web UI 登录。认证失败按客户端 IP 限流。响应头 `X-Request-ID` 可用于排查。
+
+Web UI 使用独立的用户名和密码，由 `TICKD_ADMIN_USERNAME` / `TICKD_ADMIN_PASSWORD` 和可选的 `TICKD_OPERATOR_USERNAME` / `TICKD_OPERATOR_PASSWORD` 配置。密码至少 12 字符、最多 72 字节，服务端启动时用 bcrypt 哈希后只保存在内存。
 
 ## Web UI 与浏览器会话
 
@@ -32,9 +34,9 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 
 浏览器登录流程：
 
-1. `POST /api/v1/session`，在 `X-API-Key` 或 `Authorization: Bearer` 中提交管理员/运维密钥。
+1. `POST /api/v1/session`，提交 JSON 用户名和密码。
 2. 服务端设置 `HttpOnly; SameSite=Strict; Path=/` 的 `tickd_session` Cookie；HTTPS 下自动带 `Secure`。
-3. 响应返回当前角色和 CSRF token。浏览器只在内存中保存 CSRF token，不把 API Key 写入 localStorage/sessionStorage。
+3. 响应返回当前角色和 CSRF token。浏览器只在内存中保存 CSRF token，不把用户名或密码写入 localStorage/sessionStorage。
 4. 使用 Cookie 认证时，所有非 GET/HEAD/OPTIONS 请求必须带 `X-CSRF-Token`；API Key 认证的请求不校验 CSRF。
 
 会话保存在服务端内存，空闲 30 分钟或创建满 12 小时后失效；进程重启后全部失效，需要重新登录。
@@ -55,7 +57,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 | HTTP | code | 场景 |
 |---|---|---|
 | 400 | `invalid_request` | JSON 或字段不合法 |
-| 401 | `unauthorized` | 缺少或错误的密钥 |
+| 401 | `unauthorized` | 缺少或错误的用户名/密码或密钥 |
 | 403 | `forbidden` | 密钥或会话权限不足 |
 | 403 | `csrf_invalid` | 会话请求缺少或使用了错误的 CSRF token |
 | 404 | `not_found` / `log_not_found` | 资源或日志不存在 |
@@ -65,6 +67,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 | 422 | `invalid_schedule` | cron、时区、run_at 不合法 |
 | 429 | `rate_limited` | 请求或认证失败过多 |
 | 500 | `internal` | 未预期错误 |
+| 503 | `auth_not_configured` | 未配置 Web UI 用户名/密码 |
 | 503 | `shutting_down` | 进程正在停机 |
 
 ## 会话接口
@@ -73,7 +76,16 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 
 `POST /api/v1/session`
 
-使用 API Key 认证。成功返回 `200`，设置会话 Cookie：
+使用用户名和密码认证，请求体：
+
+```json
+{
+  "username": "admin",
+  "password": "replace-with-a-strong-password"
+}
+```
+
+成功返回 `200`，设置会话 Cookie：
 
 ```json
 {
@@ -83,11 +95,13 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 }
 ```
 
+用户名或密码错误返回 `401 unauthorized`，不区分具体原因；失败次数按客户端 IP 限流。未配置密码登录时返回 `503 auth_not_configured`。
+
 ### 查询当前会话
 
 `GET /api/v1/session`
 
-返回与登录相同的结构。没有有效 Cookie 时返回 `401 unauthorized`。也可以使用 API Key 调用，但不会创建会话。
+返回与登录相同的结构，需要有效的会话 Cookie。没有有效 Cookie 时返回 `401 unauthorized`。
 
 ### 退出登录
 

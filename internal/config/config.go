@@ -11,6 +11,15 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
+)
+
+const (
+	// MinPasswordLength is the minimum accepted Web UI password length.
+	MinPasswordLength = 12
+	// MaxPasswordLength is the bcrypt input limit in bytes.
+	MaxPasswordLength = 72
 )
 
 // Config holds runtime configuration loaded from TICKD_* environment variables.
@@ -22,6 +31,13 @@ type Config struct {
 
 	AdminKey    string
 	OperatorKey string
+
+	// Password credentials are used for interactive Web UI login. API keys
+	// above remain valid for programmatic API clients.
+	AdminUsername        string
+	AdminPasswordHash    []byte
+	OperatorUsername     string
+	OperatorPasswordHash []byte
 
 	LogLevel  slog.Level
 	LogFormat string
@@ -71,18 +87,40 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("TICKD_OPERATOR_KEY must differ from TICKD_ADMIN_KEY")
 	}
 
+	adminUsername, adminPasswordHash, err := loadPassword(
+		"TICKD_ADMIN_USERNAME", "admin",
+		"TICKD_ADMIN_PASSWORD", "TICKD_ADMIN_PASSWORD_FILE",
+	)
+	if err != nil {
+		return Config{}, err
+	}
+	operatorUsername, operatorPasswordHash, err := loadPassword(
+		"TICKD_OPERATOR_USERNAME", "operator",
+		"TICKD_OPERATOR_PASSWORD", "TICKD_OPERATOR_PASSWORD_FILE",
+	)
+	if err != nil {
+		return Config{}, err
+	}
+	if adminPasswordHash != nil && operatorPasswordHash != nil && adminUsername == operatorUsername {
+		return Config{}, fmt.Errorf("TICKD_OPERATOR_USERNAME must differ from TICKD_ADMIN_USERNAME")
+	}
+
 	cfg := Config{
-		HTTPAddr:           strings.TrimSpace(getenv("TICKD_HTTP_ADDR", "127.0.0.1:8080")),
-		DBPath:             strings.TrimSpace(getenv("TICKD_DB_PATH", "./data/tickd.db")),
-		LogDir:             strings.TrimSpace(getenv("TICKD_LOG_DIR", "./data/logs")),
-		WorkDir:            strings.TrimSpace(getenv("TICKD_WORK_DIR", "./data/work")),
-		AdminKey:           adminKey,
-		OperatorKey:        operatorKey,
-		LogFormat:          strings.ToLower(strings.TrimSpace(getenv("TICKD_LOG_FORMAT", "text"))),
-		RetentionDays:      0,
-		RateLimitRPS:       0,
-		RateLimitBurst:     0,
-		AlertOnInterrupted: true,
+		HTTPAddr:             strings.TrimSpace(getenv("TICKD_HTTP_ADDR", "127.0.0.1:8080")),
+		DBPath:               strings.TrimSpace(getenv("TICKD_DB_PATH", "./data/tickd.db")),
+		LogDir:               strings.TrimSpace(getenv("TICKD_LOG_DIR", "./data/logs")),
+		WorkDir:              strings.TrimSpace(getenv("TICKD_WORK_DIR", "./data/work")),
+		AdminKey:             adminKey,
+		OperatorKey:          operatorKey,
+		AdminUsername:        adminUsername,
+		AdminPasswordHash:    adminPasswordHash,
+		OperatorUsername:     operatorUsername,
+		OperatorPasswordHash: operatorPasswordHash,
+		LogFormat:            strings.ToLower(strings.TrimSpace(getenv("TICKD_LOG_FORMAT", "text"))),
+		RetentionDays:        0,
+		RateLimitRPS:         0,
+		RateLimitBurst:       0,
+		AlertOnInterrupted:   true,
 	}
 	if cfg.HTTPAddr == "" {
 		return Config{}, fmt.Errorf("TICKD_HTTP_ADDR must not be empty")
@@ -212,6 +250,57 @@ func loadSecret(keyEnv, fileEnv string) (string, error) {
 		value = strings.TrimSpace(string(data))
 	}
 	return value, nil
+}
+
+// loadPassword loads a Web UI username/password pair. An empty password
+// disables password login for that role; the username is only meaningful when
+// a password is configured.
+func loadPassword(usernameEnv, defaultUsername, passwordEnv, passwordFileEnv string) (string, []byte, error) {
+	password, err := loadSecret(passwordEnv, passwordFileEnv)
+	if err != nil {
+		return "", nil, err
+	}
+	if password == "" {
+		return "", nil, nil
+	}
+	username := strings.TrimSpace(getenv(usernameEnv, defaultUsername))
+	if username == "" {
+		username = defaultUsername
+	}
+	if err := validateUsername(usernameEnv, username); err != nil {
+		return "", nil, err
+	}
+	if len(password) < MinPasswordLength {
+		return "", nil, fmt.Errorf("%s must be at least %d characters", passwordEnv, MinPasswordLength)
+	}
+	if len(password) > MaxPasswordLength {
+		return "", nil, fmt.Errorf("%s must not exceed %d bytes", passwordEnv, MaxPasswordLength)
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return "", nil, fmt.Errorf("hash %s: %w", passwordEnv, err)
+	}
+	return username, hash, nil
+}
+
+func validateUsername(env, username string) error {
+	if username == "" {
+		return fmt.Errorf("%s must not be empty", env)
+	}
+	if len(username) > 64 {
+		return fmt.Errorf("%s must not exceed 64 bytes", env)
+	}
+	for _, r := range username {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case r == '.', r == '_', r == '-', r == '@':
+		default:
+			return fmt.Errorf("%s contains unsupported character %q", env, r)
+		}
+	}
+	return nil
 }
 
 func parseInt(key, fallback string, min, max int) (int, error) {

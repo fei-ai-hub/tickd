@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 func setBaseEnv(t *testing.T) {
@@ -56,6 +58,100 @@ func TestLoadReadsKeyFile(t *testing.T) {
 	}
 	if cfg.AdminKey != key {
 		t.Fatalf("admin key = %q", cfg.AdminKey)
+	}
+}
+
+func TestLoadPasswordCredentials(t *testing.T) {
+	setBaseEnv(t)
+	t.Setenv("TICKD_ADMIN_USERNAME", "alice")
+	t.Setenv("TICKD_ADMIN_PASSWORD", "strong-password-123")
+	t.Setenv("TICKD_OPERATOR_USERNAME", "bob")
+	t.Setenv("TICKD_OPERATOR_PASSWORD", "strong-password-456")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AdminUsername != "alice" || cfg.OperatorUsername != "bob" {
+		t.Fatalf("usernames = %q / %q", cfg.AdminUsername, cfg.OperatorUsername)
+	}
+	if err := bcrypt.CompareHashAndPassword(cfg.AdminPasswordHash, []byte("strong-password-123")); err != nil {
+		t.Fatalf("admin password hash does not match: %v", err)
+	}
+	if err := bcrypt.CompareHashAndPassword(cfg.OperatorPasswordHash, []byte("strong-password-456")); err != nil {
+		t.Fatalf("operator password hash does not match: %v", err)
+	}
+}
+
+func TestLoadReadsPasswordFile(t *testing.T) {
+	setBaseEnv(t)
+	path := filepath.Join(t.TempDir(), "password")
+	if err := os.WriteFile(path, []byte("strong-password-123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TICKD_ADMIN_PASSWORD", "")
+	t.Setenv("TICKD_ADMIN_PASSWORD_FILE", path)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bcrypt.CompareHashAndPassword(cfg.AdminPasswordHash, []byte("strong-password-123")); err != nil {
+		t.Fatalf("password hash does not match file content: %v", err)
+	}
+}
+
+func TestLoadPasswordDefaultsUsernames(t *testing.T) {
+	setBaseEnv(t)
+	// Compose always defines these variables, using an empty value when the
+	// user did not set them.
+	t.Setenv("TICKD_ADMIN_USERNAME", "")
+	t.Setenv("TICKD_OPERATOR_USERNAME", "")
+	t.Setenv("TICKD_ADMIN_PASSWORD", "strong-password-123")
+	t.Setenv("TICKD_OPERATOR_PASSWORD", "strong-password-456")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AdminUsername != "admin" || cfg.OperatorUsername != "operator" {
+		t.Fatalf("default usernames = %q / %q", cfg.AdminUsername, cfg.OperatorUsername)
+	}
+}
+
+func TestLoadRejectsShortPassword(t *testing.T) {
+	setBaseEnv(t)
+	t.Setenv("TICKD_ADMIN_PASSWORD", "short")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected short password to fail")
+	}
+}
+
+func TestLoadRejectsLongPassword(t *testing.T) {
+	setBaseEnv(t)
+	t.Setenv("TICKD_ADMIN_PASSWORD", strings.Repeat("a", 73))
+	if _, err := Load(); err == nil {
+		t.Fatal("expected password over 72 bytes to fail")
+	}
+}
+
+func TestLoadDisablesLoginWithoutPassword(t *testing.T) {
+	setBaseEnv(t)
+	t.Setenv("TICKD_ADMIN_USERNAME", "alice")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AdminUsername != "" || len(cfg.AdminPasswordHash) != 0 {
+		t.Fatalf("password login should be disabled: %+v", cfg)
+	}
+}
+
+func TestLoadRejectsDuplicateUsernames(t *testing.T) {
+	setBaseEnv(t)
+	t.Setenv("TICKD_ADMIN_USERNAME", "same")
+	t.Setenv("TICKD_ADMIN_PASSWORD", "strong-password-123")
+	t.Setenv("TICKD_OPERATOR_USERNAME", "same")
+	t.Setenv("TICKD_OPERATOR_PASSWORD", "strong-password-456")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected duplicate usernames to fail")
 	}
 }
 

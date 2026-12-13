@@ -140,9 +140,10 @@
     window.clearTimeout(toast.timer);
     $('app').hidden = true;
     $('login-view').hidden = false;
-    $('api-key').value = '';
+    $('username').value = '';
+    $('password').value = '';
     setLoginError(message || '');
-    window.setTimeout(() => $('api-key').focus(), 0);
+    window.setTimeout(() => $('username').focus(), 0);
   }
 
   async function api(path, options = {}) {
@@ -182,8 +183,9 @@
 
   async function login(event) {
     event.preventDefault();
-    const key = $('api-key').value.trim();
-    if (!key) return;
+    const username = $('username').value.trim();
+    const password = $('password').value;
+    if (!username || !password) return;
     setLoginError('');
     const button = $('login-form').querySelector('button[type=submit]');
     button.disabled = true;
@@ -191,7 +193,8 @@
       const resp = await fetch(API + '/session', {
         method: 'POST',
         credentials: 'same-origin',
-        headers: { 'X-API-Key': key },
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
       });
       const text = await resp.text();
       let data = null;
@@ -207,7 +210,7 @@
       }
       state.csrf = data.csrf_token;
       state.role = data.role;
-      $('api-key').value = '';
+      $('password').value = '';
       await enterApp();
     } catch (err) {
       setLoginError(err.message);

@@ -32,6 +32,12 @@ type Handlers struct {
 	metrics    http.Handler
 	sessions   *session.Manager
 	trustProxy bool
+
+	adminUsername        string
+	adminPasswordHash    []byte
+	operatorUsername     string
+	operatorPasswordHash []byte
+	authFailures         *authFailureLimiter
 }
 
 func (h *Handlers) createTask(c *gin.Context) {

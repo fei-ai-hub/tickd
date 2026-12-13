@@ -49,7 +49,7 @@ tickd 的目标是提供一个**单机自托管、API 优先**的定时任务执
 - 手动触发、暂停/恢复、取消运行
 - 运行历史、日志文件、日志尾部查询
 - 历史数据与日志的定期清理
-- API Key 鉴权、请求限流、审计日志
+- Web UI 用户名/密码登录、API Key 鉴权、请求限流、审计日志
 - 通用 Webhook 告警，支持 HMAC 签名
 - Prometheus 指标、健康检查、优雅停机
 - Docker Compose 单容器部署，镜像固定版本
@@ -126,7 +126,7 @@ tickd 的目标是提供一个**单机自托管、API 优先**的定时任务执
 | D7 | 通用 Webhook 告警 | 独立项目不绑定 notify-hub | 直接调用 notify-hub API |
 | D8 | Shell 使用独立进程组，两级信号终止 | 保证子进程被清理，避免孤儿进程 | 只 kill 父进程 |
 | D9 | 时间统一存 UTC，调度按任务时区计算 | 避免跨时区和夏令时歧义 | 全部存本地时间 |
-| D10 | Web UI 使用同源会话认证 | 浏览器登录后使用 HttpOnly Cookie + CSRF，不把 API Key 放进 localStorage | 前端保存 API Key |
+| D10 | Web UI 使用用户名/密码 + 同源会话认证 | 浏览器提交用户名/密码后使用 HttpOnly Cookie + CSRF，不把凭据放进 localStorage；API Key 留给程序化客户端 | 前端保存 API Key |
 
 ## 6. 详细设计
 
@@ -608,11 +608,12 @@ CREATE INDEX ix_runs_finished
 | 422 | `invalid_schedule` | cron、时区、run_at 不合法 |
 | 429 | `rate_limited` | 超过限流 |
 | 500 | `internal` | 未预期错误 |
+| 503 | `auth_not_configured` | 未配置 Web UI 用户名/密码 |
 | 503 | `shutting_down` | 进程停机中 |
 
 ### 8.2 鉴权与权限
 
-v1 使用环境变量配置两个密钥：
+API 客户端使用环境变量配置两个密钥：
 
 | 密钥 | 权限 |
 |---|---|
@@ -626,11 +627,19 @@ v1 使用环境变量配置两个密钥：
 - 认证失败按 IP 限流并记录审计日志。
 - v1 不支持在线创建/轮换密钥，轮换需要更新环境变量并重启。
 
-v0.2 的 Web UI 增加浏览器会话认证：
+Web UI 使用独立的用户名/密码登录：
 
-- 登录接口用管理员/运维密钥换取服务端会话，设置 `HttpOnly` + `SameSite=Strict` Cookie；不把 API Key 存入 localStorage。
+| 配置 | 说明 |
+|---|---|
+| `TICKD_ADMIN_USERNAME` / `TICKD_ADMIN_PASSWORD` | 管理员用户名和密码；用户名默认 `admin` |
+| `TICKD_OPERATOR_USERNAME` / `TICKD_OPERATOR_PASSWORD`（可选） | 运维用户名和密码；设置密码后才启用，用户名默认 `operator` |
+
+- 密码至少 12 字符、最多 72 字节（bcrypt 上限），启动时校验并哈希，明文不保存在进程配置中。
+- 支持 `TICKD_ADMIN_PASSWORD_FILE` / `TICKD_OPERATOR_PASSWORD_FILE` 从文件读取，适配 Docker Secret。
+- 对比使用 bcrypt；未知用户名也执行一次 bcrypt 比较，降低用户名枚举的时序差异。
+- 登录成功后才签发会话，设置 `HttpOnly` + `SameSite=Strict` Cookie；不把用户名/密码存入 localStorage。
 - Cookie 认证的写请求必须携带 CSRF token；API Key 直接认证的请求不涉及 CSRF。
-- 会话只存内存，进程重启后全部失效；登录失败受认证失败限流保护。
+- 会话只存内存，进程重启后全部失效；登录失败与 API Key 失败共用按 IP 的认证失败限流。
 
 ### 8.3 任务接口
 
@@ -713,13 +722,13 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - **同源部署**：UI 静态资源通过 `go:embed` 编进二进制，从 `/ui/` 提供，访问 `/` 重定向到 `/ui/`；API 仍在 `/api/v1`，不启用 CORS，不新增前端容器。
 - **页面范围**：任务列表、创建/编辑、详情、暂停/恢复、手动触发；运行列表与筛选；运行详情与日志 tail；取消运行。首版 UI 不提供任务依赖图。
 - **会话接口**：
-  - `POST /api/v1/session`：用 admin/operator API Key 登录，成功返回角色和 CSRF token，并设置 `tickd_session` Cookie。
+  - `POST /api/v1/session`：用管理员/运维用户名和密码登录，成功返回角色和 CSRF token，并设置 `tickd_session` Cookie。
   - `GET /api/v1/session`：返回当前角色和 CSRF token。
   - `DELETE /api/v1/session`：退出登录，服务端销毁会话。
 - **Cookie 属性**：`HttpOnly`、`SameSite=Strict`、`Path=/`；HTTPS 下增加 `Secure`。
 - **CSRF**：Cookie 认证的所有非 GET 请求必须带 `X-CSRF-Token`；API Key 认证的请求不校验 CSRF。
 - **会话生命周期**：256-bit 随机 ID，服务端内存存储；空闲 30 分钟或绝对 12 小时过期；进程重启后全部失效，需要重新登录。
-- **密钥处理**：浏览器只在登录时提交一次 Key，不写入 localStorage/sessionStorage；页面不展示解析后的环境变量。
+- **凭据处理**：浏览器只在登录时提交一次用户名和密码，不写入 localStorage/sessionStorage；CSRF token 只保存在内存；页面不展示解析后的环境变量。
 - **前端技术栈**：原生 ES2020 + HTML/CSS 单页应用，无框架、无运行时构建链；源码位于 `web/`，通过 `go:embed` 编入二进制。约束同源、嵌入式发布和上述安全属性。
 - **权限映射**：管理员登录后可创建、编辑、删除、暂停/恢复任务；运维登录后只能查看、手动触发、取消运行和读取日志，界面同时隐藏管理员操作。
 - **DAG**：不在 UI 规划内；若后续确认，单独设计工作流模型和页面，不复用任务详情页强行拼装。
@@ -732,10 +741,16 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 | `TICKD_DB_PATH` | `./data/tickd.db` | SQLite 路径（Compose 使用 `/data/tickd.db`） |
 | `TICKD_LOG_DIR` | `./data/logs` | 运行日志目录（Compose 使用 `/data/logs`） |
 | `TICKD_WORK_DIR` | `./data/work` | 任务工作目录根，也是默认工作目录（Compose 使用 `/data/work`） |
-| `TICKD_ADMIN_KEY` | 必填 | 管理员密钥，至少 32 字符 |
-| `TICKD_ADMIN_KEY_FILE` | 空 | 管理员密钥文件，二选一；文件必须可被容器 UID 10001 读取 |
-| `TICKD_OPERATOR_KEY` | 空 | 运维密钥 |
-| `TICKD_OPERATOR_KEY_FILE` | 空 | 运维密钥文件 |
+| `TICKD_ADMIN_KEY` | 必填 | API 客户端管理员密钥，至少 32 字符 |
+| `TICKD_ADMIN_KEY_FILE` | 空 | 管理员 API 密钥文件，二选一；文件必须可被容器 UID 10001 读取 |
+| `TICKD_OPERATOR_KEY` | 空 | API 客户端运维密钥 |
+| `TICKD_OPERATOR_KEY_FILE` | 空 | 运维 API 密钥文件 |
+| `TICKD_ADMIN_USERNAME` | `admin` | Web UI 管理员用户名 |
+| `TICKD_ADMIN_PASSWORD` | 空 | Web UI 管理员密码，至少 12 字符、最多 72 字节；未设置时禁用密码登录 |
+| `TICKD_ADMIN_PASSWORD_FILE` | 空 | 管理员密码文件，二选一 |
+| `TICKD_OPERATOR_USERNAME` | `operator` | Web UI 运维用户名；仅在设置对应密码时生效 |
+| `TICKD_OPERATOR_PASSWORD` | 空 | Web UI 运维密码，可选 |
+| `TICKD_OPERATOR_PASSWORD_FILE` | 空 | 运维密码文件，二选一 |
 | `TICKD_MAX_WORKERS` | `4` | 全局并发执行数 |
 | `TICKD_MAX_QUEUE` | `1000` | 待执行队列上限 |
 | `TICKD_DEFAULT_TIMEOUT` | `300s` | 默认单次超时 |
@@ -770,7 +785,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 | 威胁 | 缓解 |
 |---|---|
 | API 暴露公网被扫描 | 默认只绑定 `127.0.0.1`，前置 TLS 反向代理；强密钥 |
-| 管理员密钥泄露 | 支持文件挂载 Docker Secret；审计所有写操作；限制容器权限 |
+| 管理员密钥/密码泄露 | 支持文件挂载 Docker Secret；密码用 bcrypt 哈希；审计所有写操作；限制容器权限 |
 | 运维密钥泄露 | 只能触发/取消/查看，不能改任务；可单独轮换 |
 | HTTP 任务被用于 SSRF | 默认拒绝私网/回环/链路本地地址，DNS 解析和重定向均检查 |
 | 任务读取宿主机敏感文件 | 容器只挂载 `/data`，只读根文件系统；不挂载 Docker socket |
@@ -782,8 +797,8 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 
 - 任务配置中的环境变量值支持 `${ENV:NAME}` 引用，运行时从进程环境解析；HTTP 日志和错误信息只保留 scheme + host，path/query 会脱敏，解析后的值不写数据库、不写日志。
 - Shell 命令和 HTTP Header 中同样支持 `${ENV:NAME}`；Shell 命令中的引用会被转换为安全的 shell 变量引用，不会把值直接插入命令源码。敏感值应放在 `config.env` 中并通过安全引用使用。
-- 管理员密钥默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE` / Docker Secret。告警 HMAC 密钥支持 `TICKD_ALERT_WEBHOOK_SECRET_FILE`。
-- 进程启动后会清除密钥环境变量，Shell 子进程过滤 `TICKD_*` 环境变量并拒绝 `${ENV:TICKD_*}`；服务进程设置 `PR_SET_DUMPABLE=0`，降低同 UID 子进程读取 `/proc/1/environ` 的风险。Docker inspect 仍可能保留容器创建时的环境变量，宿主机管理员应视为可信边界；真正的高隔离部署应把 Shell 执行器放到独立 UID/PID namespace 或独立容器。
+- 管理员密钥和 Web UI 密码默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE`、`TICKD_ADMIN_PASSWORD_FILE` / Docker Secret。Web UI 密码在启动时用 bcrypt 哈希，配置结构中不保留明文。告警 HMAC 密钥支持 `TICKD_ALERT_WEBHOOK_SECRET_FILE`。
+- 进程启动后会清除密钥和密码环境变量，Shell 子进程过滤 `TICKD_*` 环境变量并拒绝 `${ENV:TICKD_*}`；服务进程设置 `PR_SET_DUMPABLE=0`，降低同 UID 子进程读取 `/proc/1/environ` 的风险。Docker inspect 仍可能保留容器创建时的环境变量，宿主机管理员应视为可信边界；真正的高隔离部署应把 Shell 执行器放到独立 UID/PID namespace 或独立容器。
 - HTTP 重定向默认拒绝跨 host 和 HTTPS→HTTP；Webhook 默认不跟随重定向。
 - `X-Forwarded-Proto` 只有在配置了 `TICKD_TRUSTED_PROXIES` 时才用于判断 HTTPS（Secure Cookie）；否则视为普通请求，避免直接客户端伪造该头。
 
@@ -806,7 +821,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - 只接受 JSON，拒绝未知字段。
 - 关闭 CORS；Web UI 与 API 同源部署，不开启跨域。
 - Web UI 启用 CSP、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`；Cookie 使用 `HttpOnly` + `SameSite=Strict`，HTTPS 下加 `Secure`；Cookie 认证的写请求校验 CSRF token。
-- 登录接口受 API 限流和认证失败限流保护，避免 API Key 爆破；日志内容按纯文本渲染，禁止插入 HTML。
+- 登录接口受 API 限流和认证失败限流保护，避免密码或 API Key 爆破；日志内容按纯文本渲染，禁止插入 HTML。
 - `/metrics` 需要管理员或运维 API Key；HTTP method label 归一化，未匹配路由不进入指标，避免基数膨胀。
 - 所有请求通过访问日志记录：时间、`request_id`、密钥角色、客户端 IP、方法、路径、状态码；任务创建/更新等操作的 `task_id` 另见应用日志。
 
@@ -839,7 +854,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - `duration_ms`、`status`
 - `error`
 
-日志不记录 API Key、解析后的环境变量和 HTTP Authorization Header。
+日志不记录 API Key、Web UI 密码、解析后的环境变量和 HTTP Authorization Header。
 
 ### 11.3 健康检查
 
@@ -890,6 +905,10 @@ services:
       TICKD_WORK_DIR: "/data/work"
       TICKD_ADMIN_KEY: "${TICKD_ADMIN_KEY:?TICKD_ADMIN_KEY must be set in .env}"
       TICKD_OPERATOR_KEY: "${TICKD_OPERATOR_KEY:-}"
+      TICKD_ADMIN_USERNAME: "${TICKD_ADMIN_USERNAME:-admin}"
+      TICKD_ADMIN_PASSWORD: "${TICKD_ADMIN_PASSWORD:-}"
+      TICKD_OPERATOR_USERNAME: "${TICKD_OPERATOR_USERNAME:-}"
+      TICKD_OPERATOR_PASSWORD: "${TICKD_OPERATOR_PASSWORD:-}"
       TICKD_MAX_WORKERS: "${TICKD_MAX_WORKERS:-4}"
       TICKD_SHUTDOWN_TIMEOUT: "30s"
       TICKD_RETENTION_DAYS: "${TICKD_RETENTION_DAYS:-30}"

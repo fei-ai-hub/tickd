@@ -24,12 +24,18 @@ func NewRouter(cfg config.Config, svc *service.Service, m *metrics.Metrics,
 	if logger == nil {
 		logger = slog.Default()
 	}
+	authFailures := newAuthFailureLimiter(cfg.AuthFailureLimit)
 	h := &Handlers{
 		service: svc, logger: logger, ready: ready, sessions: session.NewManager(nil),
 		// X-Forwarded-Proto is only meaningful when the deployment explicitly
 		// declares trusted reverse proxies; otherwise a direct client could
 		// force the Secure cookie flag on plain HTTP.
-		trustProxy: len(cfg.TrustedProxies) > 0,
+		trustProxy:           len(cfg.TrustedProxies) > 0,
+		adminUsername:        cfg.AdminUsername,
+		adminPasswordHash:    cfg.AdminPasswordHash,
+		operatorUsername:     cfg.OperatorUsername,
+		operatorPasswordHash: cfg.OperatorPasswordHash,
+		authFailures:         authFailures,
 	}
 	if m != nil {
 		h.metrics = m.Handler()
@@ -52,7 +58,6 @@ func NewRouter(cfg config.Config, svc *service.Service, m *metrics.Metrics,
 		recoveryMiddleware(logger),
 	)
 
-	authFailures := newAuthFailureLimiter(cfg.AuthFailureLimit)
 	adminOnly := authMiddleware(cfg.AdminKey, cfg.OperatorKey, false, h.sessions, authFailures, logger)
 	adminOrOperator := authMiddleware(cfg.AdminKey, cfg.OperatorKey, true, h.sessions, authFailures, logger)
 	rateLimit := rateLimitMiddleware(cfg.RateLimitRPS, cfg.RateLimitBurst)
@@ -75,6 +80,13 @@ func NewRouter(cfg config.Config, svc *service.Service, m *metrics.Metrics,
 	api := router.Group("/api/v1")
 	api.Use(bodyLimitMiddleware(maxBodyBytes))
 
+	// Session endpoints manage their own cookie/CSRF checks. They are outside
+	// the API-key/session middleware so a stale session cookie does not count
+	// as a failed credential and lock the client IP out of the login form.
+	api.GET("/session", rateLimit, h.sessionInfo)
+	api.POST("/session", rateLimit, h.login)
+	api.DELETE("/session", rateLimit, h.logout)
+
 	adminAPI := api.Group("", rateLimit, adminOnly)
 	adminAPI.POST("/tasks", h.createTask)
 	adminAPI.PATCH("/tasks/:id", h.updateTask)
@@ -83,9 +95,6 @@ func NewRouter(cfg config.Config, svc *service.Service, m *metrics.Metrics,
 	adminAPI.POST("/tasks/:id/resume", h.resumeTask)
 
 	operatorAPI := api.Group("", rateLimit, adminOrOperator)
-	operatorAPI.POST("/session", h.login)
-	operatorAPI.GET("/session", h.sessionInfo)
-	operatorAPI.DELETE("/session", h.logout)
 	operatorAPI.GET("/tasks", h.listTasks)
 	operatorAPI.GET("/tasks/:id", h.getTask)
 	operatorAPI.POST("/tasks/:id/run", h.triggerTask)

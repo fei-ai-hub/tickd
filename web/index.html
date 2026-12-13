@@ -12,9 +12,11 @@
     <form id="login-form" class="login-card">
       <div class="brand">tickd</div>
       <h1>登录管理界面</h1>
-      <p class="muted">使用管理员或运维 API Key 登录。密钥只在登录请求中使用，不会写入浏览器存储。</p>
-      <label for="api-key">API Key</label>
-      <input id="api-key" type="password" autocomplete="current-password" required>
+      <p class="muted">使用用户名和密码登录。凭据只在登录请求中使用，不会写入浏览器存储。</p>
+      <label for="username">用户名</label>
+      <input id="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+      <label for="password">密码</label>
+      <input id="password" type="password" autocomplete="current-password" required>
       <button type="submit" class="primary">登录</button>
       <p id="login-error" class="error" hidden></p>
     </form>

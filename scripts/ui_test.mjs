@@ -1,7 +1,8 @@
 // Web UI end-to-end test. Requires a running tickd instance and Playwright.
 //
 //   TICKD_UI_URL=http://127.0.0.1:8080 \
-//   TICKD_ADMIN_KEY=... TICKD_OPERATOR_KEY=... \
+//   TICKD_ADMIN_KEY=... TICKD_ADMIN_PASSWORD=... \
+//   TICKD_OPERATOR_PASSWORD=... \
 //   node scripts/ui_test.mjs
 //
 // Install dependencies once:
@@ -13,12 +14,18 @@ import { chromium } from 'playwright';
 
 const base = (process.env.TICKD_UI_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
 const adminKey = process.env.TICKD_ADMIN_KEY || '';
-const operatorKey = process.env.TICKD_OPERATOR_KEY || '';
+const adminUsername = process.env.TICKD_ADMIN_USERNAME || 'admin';
+const adminPassword = process.env.TICKD_ADMIN_PASSWORD || '';
+const operatorUsername = process.env.TICKD_OPERATOR_USERNAME || 'operator';
+const operatorPassword = process.env.TICKD_OPERATOR_PASSWORD || '';
 const screenshotDir = process.env.UI_TEST_SCREENSHOT_DIR || '/tmp/tickd-ui-test';
 const headless = process.env.UI_TEST_HEADLESS !== 'false';
 
 if (!adminKey) {
-  throw new Error('TICKD_ADMIN_KEY is required');
+  throw new Error('TICKD_ADMIN_KEY is required for API cleanup');
+}
+if (!adminPassword) {
+  throw new Error('TICKD_ADMIN_PASSWORD is required for UI login');
 }
 
 const suffix = `${Date.now()}-${Math.floor(Math.random() * 1000)}`;
@@ -73,9 +80,10 @@ async function waitForRun(runID, timeoutMs = 20000) {
   }
 }
 
-async function login(key) {
+async function login(username, password) {
   await page.locator('#login-view').waitFor({ state: 'visible' });
-  await page.fill('#api-key', key);
+  await page.fill('#username', username);
+  await page.fill('#password', password);
   const responsePromise = page.waitForResponse(
     (response) => response.url() === `${base}/api/v1/session` && response.request().method() === 'POST',
   );
@@ -96,7 +104,7 @@ try {
   await page.locator('#login-view').waitFor({ state: 'visible' });
 
   // Login and session cookie attributes.
-  await login(adminKey);
+  await login(adminUsername, adminPassword);
   assert.equal((await page.locator('#role-label').textContent()).trim(), 'admin');
   const cookies = await context.cookies(base);
   const sessionCookie = cookies.find((cookie) => cookie.name === 'tickd_session');
@@ -104,7 +112,7 @@ try {
   assert.equal(sessionCookie.httpOnly, true, 'session cookie must be HttpOnly');
   assert.equal(sessionCookie.sameSite, 'Strict', 'session cookie must be SameSite=Strict');
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0,
-    'the API key must not be written to browser storage');
+    'credentials must not be written to browser storage');
 
   // Create an interval task through the UI.
   await page.click('#new-task-btn');
@@ -235,8 +243,8 @@ try {
   assert.equal((await context.cookies(base)).some((cookie) => cookie.name === 'tickd_session'), false);
 
   // Operator sessions can view and trigger, but not create/edit/delete.
-  if (operatorKey) {
-    await login(operatorKey);
+  if (operatorPassword) {
+    await login(operatorUsername, operatorPassword);
     assert.equal((await page.locator('#role-label').textContent()).trim(), 'operator');
     assert.equal(await page.locator('#new-task-btn').isHidden(), true, 'operator must not see the create button');
     const operatorRow = await taskRow(taskName);

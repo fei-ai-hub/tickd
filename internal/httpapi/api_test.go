@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/crypto/bcrypt"
 
 	"tickd/internal/clock"
 	"tickd/internal/config"
@@ -21,6 +22,10 @@ import (
 
 const testAdminKey = "01234567890123456789012345678901"
 const testOperatorKey = "abcdefghijklmnopqrstuvwxyz123456"
+const testAdminUsername = "admin"
+const testAdminPassword = "test-admin-password"
+const testOperatorUsername = "operator"
+const testOperatorPassword = "test-operator-password"
 
 func newTestRouter(t *testing.T, opts ...func(*config.Config)) (*gin.Engine, *service.Service) {
 	t.Helper()
@@ -32,15 +37,27 @@ func newTestRouter(t *testing.T, opts ...func(*config.Config)) (*gin.Engine, *se
 	t.Cleanup(func() { _ = st.Close() })
 	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
 	clk := &clock.Fake{T: now}
+	adminPasswordHash, err := bcrypt.GenerateFromPassword([]byte(testAdminPassword), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	operatorPasswordHash, err := bcrypt.GenerateFromPassword([]byte(testOperatorPassword), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg := config.Config{
-		AdminKey:         testAdminKey,
-		OperatorKey:      testOperatorKey,
-		AuthFailureLimit: 10,
-		MaxQueue:         100,
-		DefaultTimeout:   10 * time.Second,
-		MaxTimeout:       60 * time.Second,
-		WorkDir:          t.TempDir(),
-		LogDir:           t.TempDir(),
+		AdminKey:             testAdminKey,
+		OperatorKey:          testOperatorKey,
+		AdminUsername:        testAdminUsername,
+		AdminPasswordHash:    adminPasswordHash,
+		OperatorUsername:     testOperatorUsername,
+		OperatorPasswordHash: operatorPasswordHash,
+		AuthFailureLimit:     10,
+		MaxQueue:             100,
+		DefaultTimeout:       10 * time.Second,
+		MaxTimeout:           60 * time.Second,
+		WorkDir:              t.TempDir(),
+		LogDir:               t.TempDir(),
 	}
 	for _, opt := range opts {
 		opt(&cfg)
@@ -286,7 +303,7 @@ func TestValidationErrors(t *testing.T) {
 func TestSessionLoginCSRFAndRole(t *testing.T) {
 	router, _ := newTestRouter(t)
 
-	rec := doJSON(t, router, http.MethodPost, "/api/v1/session", testAdminKey, nil)
+	rec := doLogin(t, router, testAdminUsername, testAdminPassword)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("login status = %d body=%s", rec.Code, rec.Body.String())
 	}
@@ -314,7 +331,7 @@ func TestSessionLoginCSRFAndRole(t *testing.T) {
 		t.Fatalf("session create status = %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	operatorRec := doJSON(t, router, http.MethodPost, "/api/v1/session", testOperatorKey, nil)
+	operatorRec := doLogin(t, router, testOperatorUsername, testOperatorPassword)
 	if operatorRec.Code != http.StatusOK {
 		t.Fatalf("operator login status = %d", operatorRec.Code)
 	}
@@ -327,6 +344,9 @@ func TestSessionLoginCSRFAndRole(t *testing.T) {
 		t.Fatalf("operator create status = %d body=%s", rec.Code, rec.Body.String())
 	}
 
+	if rec := doSession(t, router, http.MethodDelete, "/api/v1/session", nil, cookie, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("logout without CSRF status = %d body=%s", rec.Code, rec.Body.String())
+	}
 	if rec := doSession(t, router, http.MethodDelete, "/api/v1/session", nil, cookie, login.CSRFToken); rec.Code != http.StatusNoContent {
 		t.Fatalf("logout status = %d", rec.Code)
 	}
@@ -339,8 +359,7 @@ func TestSessionCookieSecureBehindProxy(t *testing.T) {
 	router, _ := newTestRouter(t, func(cfg *config.Config) {
 		cfg.TrustedProxies = []string{"127.0.0.1"}
 	})
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/session", nil)
-	req.Header.Set("X-API-Key", testAdminKey)
+	req := newLoginRequest(t, testAdminUsername, testAdminPassword)
 	req.Header.Set("X-Forwarded-Proto", "https")
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
@@ -355,8 +374,7 @@ func TestSessionCookieSecureBehindProxy(t *testing.T) {
 
 func TestSessionCookieIgnoresForwardedProtoWithoutTrustedProxy(t *testing.T) {
 	router, _ := newTestRouter(t)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/session", nil)
-	req.Header.Set("X-API-Key", testAdminKey)
+	req := newLoginRequest(t, testAdminUsername, testAdminPassword)
 	req.Header.Set("X-Forwarded-Proto", "https")
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
@@ -430,6 +448,67 @@ func doSession(t *testing.T, router http.Handler, method, path string, body any,
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	return rec
+}
+
+func newLoginRequest(t *testing.T, username, password string) *http.Request {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{"username": username, "password": password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/session", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	return req
+}
+
+func doLogin(t *testing.T, router http.Handler, username, password string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, newLoginRequest(t, username, password))
+	return rec
+}
+
+func TestPasswordLoginRejectsBadCredentialsAndRateLimits(t *testing.T) {
+	router, _ := newTestRouter(t)
+
+	for _, tc := range []struct {
+		name     string
+		username string
+		password string
+	}{
+		{name: "wrong password", username: testAdminUsername, password: "wrong-password"},
+		{name: "unknown user", username: "nobody", password: testAdminPassword},
+		{name: "overlong password", username: testAdminUsername, password: strings.Repeat("a", 73)},
+	} {
+		rec := doLogin(t, router, tc.username, tc.password)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s status = %d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// The limiter is shared with API-key authentication. Keep failing until
+	// the per-IP bucket is exhausted, then expect 429.
+	for i := 0; i < 10; i++ {
+		rec := doLogin(t, router, testAdminUsername, "wrong-password")
+		if rec.Code == http.StatusTooManyRequests {
+			return
+		}
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("failure %d status = %d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	t.Fatal("expected login failures to be rate limited")
+}
+
+func TestPasswordLoginNotConfigured(t *testing.T) {
+	router, _ := newTestRouter(t, func(cfg *config.Config) {
+		cfg.AdminPasswordHash = nil
+		cfg.OperatorPasswordHash = nil
+	})
+	rec := doLogin(t, router, testAdminUsername, testAdminPassword)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
 }
 
 func TestHealthAndReady(t *testing.T) {

@@ -134,6 +134,7 @@ func run() error {
 			"log_dir", cfg.LogDir,
 			"work_dir", cfg.WorkDir,
 			"max_workers", cfg.MaxWorkers,
+			"password_login", len(cfg.AdminPasswordHash) > 0 || len(cfg.OperatorPasswordHash) > 0,
 			"alerting", alerts.Enabled())
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
@@ -268,6 +269,8 @@ func clearSecretEnv() {
 	for _, key := range []string{
 		"TICKD_ADMIN_KEY", "TICKD_ADMIN_KEY_FILE",
 		"TICKD_OPERATOR_KEY", "TICKD_OPERATOR_KEY_FILE",
+		"TICKD_ADMIN_PASSWORD", "TICKD_ADMIN_PASSWORD_FILE",
+		"TICKD_OPERATOR_PASSWORD", "TICKD_OPERATOR_PASSWORD_FILE",
 		"TICKD_ALERT_WEBHOOK_SECRET", "TICKD_ALERT_WEBHOOK_SECRET_FILE",
 		"TICKD_ALERT_WEBHOOK_URL",
 	} {
