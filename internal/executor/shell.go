@@ -87,6 +87,9 @@ func (e *ShellExecutor) Execute(ctx context.Context, snapshot model.RunSnapshot,
 
 	select {
 	case err := <-waitCh:
+		if errors.Is(err, exec.ErrWaitDelay) {
+			fmt.Fprintf(log, "[tickd] note: command exited but a background process still holds stdout/stderr\n")
+		}
 		return shellResult(cmd, err)
 	case <-ctx.Done():
 		terminateGroup(cmd, syscall.SIGTERM)
@@ -113,6 +116,14 @@ func shellResult(cmd *exec.Cmd, err error) Result {
 	}
 	exitCode := code
 	if err == nil {
+		return Result{ExitCode: &exitCode}
+	}
+	// A successful command may leave a background child holding the
+	// stdout/stderr pipes open. Wait then returns ErrWaitDelay after the grace
+	// period; the command itself exited 0, so this is not a failure. Treating
+	// it as one would also trigger a retry that starts the background process
+	// a second time.
+	if code == 0 && errors.Is(err, exec.ErrWaitDelay) {
 		return Result{ExitCode: &exitCode}
 	}
 	return Result{ExitCode: &exitCode, Retryable: true, Err: fmt.Errorf("shell command failed: %w", err)}

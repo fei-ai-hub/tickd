@@ -191,6 +191,25 @@ func TestShellExecutorDetachedChildDoesNotBlock(t *testing.T) {
 	}
 }
 
+func TestShellExecutorDetachedChildExitZeroIsSuccess(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid is not available")
+	}
+	exec := &ShellExecutor{WorkdirRoot: t.TempDir(), WaitDelay: 100 * time.Millisecond}
+	snap := snapshotFor(t, model.TaskTypeShell, ShellConfig{Command: "setsid sleep 2 &"})
+	var log bytes.Buffer
+	result := exec.Execute(context.Background(), snap, &log)
+	if result.Err != nil {
+		t.Fatalf("detached child must not fail the command: %v (log=%q)", result.Err, log.String())
+	}
+	if result.ExitCode == nil || *result.ExitCode != 0 {
+		t.Fatalf("exit code = %v, want 0", result.ExitCode)
+	}
+	if !strings.Contains(log.String(), "background process") {
+		t.Fatalf("log should record the detached child note: %q", log.String())
+	}
+}
+
 func TestHTTPExecutorRedactsExpandedURL(t *testing.T) {
 	t.Setenv("TEST_URL_SECRET", "super-secret-token")
 	exec := &HTTPExecutor{}
@@ -273,5 +292,54 @@ func TestHostAllowed(t *testing.T) {
 func TestExpandEnvRefsMissing(t *testing.T) {
 	if _, err := ExpandEnvRefs("${ENV:TICKD_DOES_NOT_EXIST}", LookupEnv); err == nil {
 		t.Fatal("expected missing env var to fail")
+	}
+}
+
+func TestValidateHTTPRejectsUnsafeConfigs(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  HTTPConfig
+	}{
+		{"unsupported scheme", HTTPConfig{Method: "GET", URL: "file:///etc/passwd"}},
+		{"userinfo", HTTPConfig{Method: "GET", URL: "http://user:pass@example.com/"}},
+		{"unsupported method", HTTPConfig{Method: "TRACE", URL: "https://example.com/"}},
+		{"header line break", HTTPConfig{Method: "GET", URL: "https://example.com/", Headers: map[string]string{"X-Test": "a\r\nb"}}},
+		{"host header", HTTPConfig{Method: "GET", URL: "https://example.com/", Headers: map[string]string{"Host": "evil.example"}}},
+		{"expected status out of range", HTTPConfig{Method: "GET", URL: "https://example.com/", ExpectedStatus: []int{700}}},
+		{"body too large", HTTPConfig{Method: "POST", URL: "https://example.com/", Body: strings.Repeat("x", maxHTTPBodyBytes+1)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateConfig(model.TaskTypeHTTP, raw, t.TempDir(), nil); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+
+	valid, err := json.Marshal(HTTPConfig{Method: "GET", URL: "https://example.com/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateConfig(model.TaskTypeHTTP, valid, t.TempDir(), nil); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+}
+
+func TestValidHeaderName(t *testing.T) {
+	valid := []string{"Content-Type", "X-Trace", "x-api-key", "A!#$%&'*+-.^_`|~"}
+	for _, name := range valid {
+		if !validHeaderName(name) {
+			t.Fatalf("validHeaderName(%q) = false", name)
+		}
+	}
+	invalid := []string{"", "Bad Header", "Host", "content-length", "Bad\r\nName"}
+	for _, name := range invalid {
+		if validHeaderName(name) {
+			t.Fatalf("validHeaderName(%q) = true", name)
+		}
 	}
 }
