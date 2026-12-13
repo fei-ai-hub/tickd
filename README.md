@@ -2,7 +2,7 @@
 
 单机自托管的定时任务执行系统。通过 API 管理 Shell / HTTP 任务，支持 cron、固定间隔和一次性调度，记录每次运行的日志和结果，失败时可通过 Webhook 告警。
 
-当前版本：`0.2.1`（内置同源 Web 管理界面；DAG 暂不排期）。
+当前版本：`0.2.2`（内置同源 Web 管理界面；DAG 暂不排期）。
 
 ## 特性
 
@@ -30,6 +30,10 @@ chmod 600 .env
 #   TICKD_ADMIN_PASSWORD 换成至少 12 字符的密码（Web UI 登录使用）
 # 可用：openssl rand -hex 32
 
+# 容器以 UID 10001 运行，数据目录必须是宿主机 bind mount 且可写
+mkdir -p data
+sudo chown -R 10001:10001 data
+
 docker compose up -d --build
 docker compose ps
 curl http://127.0.0.1:8080/healthz
@@ -45,7 +49,7 @@ curl http://127.0.0.1:8080/readyz
 GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
 
 - 默认分支每次推送：`ghcr.io/fei-ai-hub/tickd:main`
-- 推送 `v*` Git tag：发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.2.1`），同时更新 `latest`
+- 推送 `v*` Git tag：发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.2.2`），同时更新 `latest`
 - `main` 只跟随默认分支，不会被稳定版发布覆盖
 
 镜像同时支持 `linux/amd64` 和 `linux/arm64`。发布新的稳定版本：
@@ -59,7 +63,7 @@ git push origin v0.2.2
 
 ```bash
 docker pull ghcr.io/fei-ai-hub/tickd:main
-docker pull ghcr.io/fei-ai-hub/tickd:v0.2.1
+docker pull ghcr.io/fei-ai-hub/tickd:v0.2.2
 docker pull ghcr.io/fei-ai-hub/tickd:latest
 ```
 
@@ -183,9 +187,9 @@ API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权�
 export TICKD_ADMIN_KEY="$(openssl rand -hex 32)"
 export TICKD_ADMIN_USERNAME=admin
 export TICKD_ADMIN_PASSWORD='replace-with-a-strong-password'
-export TICKD_DB_PATH=./data/tickd.db
-export TICKD_LOG_DIR=./data/logs
-export TICKD_WORK_DIR=./data/work
+export TICKD_DB_PATH=./data-dev/tickd.db
+export TICKD_LOG_DIR=./data-dev/logs
+export TICKD_WORK_DIR=./data-dev/work
 export TICKD_LOG_FORMAT=text
 
 go run ./cmd/tickd
@@ -236,5 +240,5 @@ node ui_test.mjs
 - `v0.1.1`：修复代码审查发现的一次性任务、并发更新、取消恢复、日志可靠性、密钥泄露和部署加固问题
 - `v0.2`：内置 Web UI（同源部署、会话 Cookie + CSRF、任务与运行管理、日志查看）
 - `v0.2.1`：升级 `golang.org/x/net` 和 `quic-go`，修复 govulncheck 报告的 HTTP/2、HTTP/3 漏洞
-- `v0.2.2`（未发布）：Web UI 改为用户名/密码登录，API Key 继续用于 API 客户端
+- `v0.2.2`：Web UI 改为用户名/密码登录；数据目录改为 bind mount；API Key 继续用于 API 客户端
 - DAG / 任务依赖：暂不排期，若后续确认将使用独立的工作流模型

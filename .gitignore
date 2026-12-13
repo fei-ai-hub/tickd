@@ -2,6 +2,7 @@
 /secrets/
 /bin/
 /data/
+/data-dev/
 /tickd
 *.db
 *.db-wal
