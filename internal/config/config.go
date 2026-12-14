@@ -25,10 +25,11 @@ const (
 
 // Config holds runtime configuration loaded from TICKD_* environment variables.
 type Config struct {
-	HTTPAddr string
-	DBPath   string
-	LogDir   string
-	WorkDir  string
+	HTTPAddr   string
+	DBPath     string
+	LogDir     string
+	WorkDir    string
+	CheckinDir string
 
 	AdminKey    string
 	OperatorKey string
@@ -116,6 +117,7 @@ func Load() (Config, error) {
 		DBPath:                      strings.TrimSpace(getenv("TICKD_DB_PATH", "./data/tickd.db")),
 		LogDir:                      strings.TrimSpace(getenv("TICKD_LOG_DIR", "./data/logs")),
 		WorkDir:                     strings.TrimSpace(getenv("TICKD_WORK_DIR", "./data/work")),
+		CheckinDir:                  strings.TrimSpace(getenv("TICKD_CHECKIN_DIR", "./checkins")),
 		AdminKey:                    adminKey,
 		OperatorKey:                 operatorKey,
 		AdminUsername:               adminUsername,
@@ -133,8 +135,8 @@ func Load() (Config, error) {
 	if cfg.HTTPAddr == "" {
 		return Config{}, fmt.Errorf("TICKD_HTTP_ADDR must not be empty")
 	}
-	if cfg.DBPath == "" || cfg.LogDir == "" || cfg.WorkDir == "" {
-		return Config{}, fmt.Errorf("TICKD_DB_PATH, TICKD_LOG_DIR and TICKD_WORK_DIR must not be empty")
+	if cfg.DBPath == "" || cfg.LogDir == "" || cfg.WorkDir == "" || cfg.CheckinDir == "" {
+		return Config{}, fmt.Errorf("TICKD_DB_PATH, TICKD_LOG_DIR, TICKD_WORK_DIR and TICKD_CHECKIN_DIR must not be empty")
 	}
 	if cfg.LogFormat != "text" && cfg.LogFormat != "json" {
 		return Config{}, fmt.Errorf("TICKD_LOG_FORMAT must be \"text\" or \"json\", got %q", cfg.LogFormat)
@@ -239,6 +241,9 @@ func Load() (Config, error) {
 	}
 	if cfg.WorkDir, err = filepath.Abs(cfg.WorkDir); err != nil {
 		return Config{}, fmt.Errorf("resolve TICKD_WORK_DIR: %w", err)
+	}
+	if cfg.CheckinDir, err = filepath.Abs(cfg.CheckinDir); err != nil {
+		return Config{}, fmt.Errorf("resolve TICKD_CHECKIN_DIR: %w", err)
 	}
 
 	return cfg, nil

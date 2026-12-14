@@ -30,6 +30,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.HTTPAddr != "127.0.0.1:8080" {
 		t.Fatalf("default HTTP addr = %q", cfg.HTTPAddr)
 	}
+	if !filepath.IsAbs(cfg.CheckinDir) {
+		t.Fatalf("checkin dir is not absolute: %q", cfg.CheckinDir)
+	}
 	if cfg.DefaultTimeout.String() != "5m0s" {
 		t.Fatalf("default timeout = %s", cfg.DefaultTimeout)
 	}

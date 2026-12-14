@@ -10,3 +10,9 @@
 *.db.lock
 coverage.out
 scripts/node_modules/
+checkins/*/cookie
+checkins/*/env
+checkins/*/*.cookie
+/checkins/.secrets/
+__pycache__/
+*.pyc

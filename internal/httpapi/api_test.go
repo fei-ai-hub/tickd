@@ -67,6 +67,7 @@ func newTestRouterWithPasswordChange(t *testing.T, mustChange bool, opts ...func
 		MaxTimeout:           60 * time.Second,
 		WorkDir:              t.TempDir(),
 		LogDir:               t.TempDir(),
+		CheckinDir:           t.TempDir(),
 	}
 	for _, opt := range opts {
 		opt(&cfg)

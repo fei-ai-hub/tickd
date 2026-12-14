@@ -133,6 +133,63 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 
 需要 Cookie 认证和 `X-CSRF-Token`。销毁服务端会话并清除 Cookie，返回 `204`。
 
+## 签到插件
+
+签到页面由 `TICKD_CHECKIN_DIR` 下的插件目录驱动。插件是宿主机上的可信文件，不能通过 API 上传；新增插件后无需重启 tickd，下一次请求会重新扫描目录。
+
+每个插件目录包含 `plugin.json` 和入口文件，例如：
+
+```json
+{
+  "id": "v2ex",
+  "name": "V2EX",
+  "description": "每天领取 V2EX 每日登录奖励",
+  "entry": "checkin.py",
+  "interpreter": "python3",
+  "args": ["--json"],
+  "timeout_seconds": 120,
+  "schedule": {"cron": "30 9,10 * * *", "timezone": "Asia/Shanghai"},
+  "fields": [
+    {
+      "key": "V2EX_COOKIE",
+      "label": "V2EX Cookie",
+      "type": "textarea",
+      "required": true,
+      "secret": true,
+      "file": true,
+      "help": "从浏览器请求头复制完整 Cookie"
+    }
+  ]
+}
+```
+
+- `fields[].key` 会作为 Shell 任务的环境变量名传给插件，不能以 `TICKD_` 开头。
+- `type` 支持 `text`、`password`、`textarea`。
+- `secret: true` 的字段在 API 响应中替换为 `***`；保存时发送空字符串或 `***` 会保留已保存的值。
+- `file: true`（必须同时 `secret: true`）表示值写入 `TICKD_CHECKIN_DIR/.secrets/<plugin>/<key>`（目录 `0700`、文件 `0600`），任务环境变量为 `<key>_FILE` 路径，不把明文写入任务配置或运行快照。V2EX 脚本通过 `V2EX_COOKIE_FILE` 读取。
+- 保存插件配置会在 tickd 中创建或更新名为 `checkin-<id>` 的 Shell 任务，并通过 `checkin_sites` 映射表按任务 ID 关联插件；任务重命名不会导致签到页失联。调度来自插件 manifest，任务之后也可在任务页面查看和管理。
+- 某个插件 manifest 或入口文件损坏时会被跳过，`GET /api/v1/checkins` 通过 `warnings` 返回错误信息，其他插件仍可加载。
+
+签到接口仅管理员可用。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/checkins` | 插件列表、配置状态、脱敏后的输入和最近运行；无效插件放入 `warnings` |
+| PUT | `/api/v1/checkins/{plugin}` | 保存插件自定义输入，创建或更新对应任务 |
+| POST | `/api/v1/checkins/{plugin}/run` | 立即触发签到任务 |
+
+保存请求：
+
+```json
+{
+  "values": {
+    "V2EX_COOKIE": "A2=...; PB3_SESSION=..."
+  }
+}
+```
+
+保存成功返回与列表项相同结构。插件不存在返回 `404 not_found`，字段不合法返回 `400 invalid_request`。
+
 ## 任务对象
 
 ```json

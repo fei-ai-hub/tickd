@@ -22,6 +22,10 @@ jobs:
         run: go vet ./...
       - name: test
         run: go test -race ./...
+      - name: check-in scripts
+        run: |
+          python3 -m py_compile checkins/v2ex/checkin.py
+          python3 -m unittest discover -s checkins -p 'test_*.py'
       - name: govulncheck
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.11.0

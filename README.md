@@ -2,12 +2,13 @@
 
 单机自托管的定时任务执行系统。通过 API 管理 Shell / HTTP 任务，支持 cron、固定间隔和一次性调度，记录每次运行的日志和结果，失败时可通过 Webhook 告警。
 
-当前版本：`0.3.0`（内置同源 Web 管理界面；DAG 暂不排期）。
+当前版本：`0.4.0`（内置同源 Web 管理界面；DAG 暂不排期）。
 
 ## 特性
 
 - 任务类型：Shell 命令、HTTP 请求
 - 镜像内置 Python 3 和 git，可直接调度 Python 脚本和需要拉取仓库的任务
+- `checkins/` 目录附带可由 tickd 调度的网站每日签到脚本（首个：V2EX）
 - 内置同源 Web 管理界面：任务创建/编辑/暂停/触发、运行列表、日志查看和取消
 - 调度方式：5 字段 cron、固定间隔、一次性
 - 任务时区、misfire（错过触发）策略
@@ -69,7 +70,7 @@ docker compose up -d
 GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
 
 - 默认分支每次推送：`ghcr.io/fei-ai-hub/tickd:main`
-- 推送 `v*` Git tag：发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.3.0`），同时更新 `latest`
+- 推送 `v*` Git tag：发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.4.0`），同时更新 `latest`
 - `main` 只跟随默认分支，不会被稳定版发布覆盖
 - 生产部署只引用固定 `v*` tag，不使用 `main` 或 `latest`；只允许拉取，不允许在部署节点构建
 - 发布 job 使用组织统一 reusable workflow：`fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`，由它完成多架构构建、GHCR 推送和 package 可见性校验
@@ -77,15 +78,15 @@ GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
 镜像同时支持 `linux/amd64` 和 `linux/arm64`。发布新的稳定版本：
 
 ```bash
-git tag -a v0.3.0 -m "tickd v0.3.0"
-git push origin v0.3.0
+git tag -a v0.4.0 -m "tickd v0.4.0"
+git push origin v0.4.0
 ```
 
 拉取镜像：
 
 ```bash
 docker pull ghcr.io/fei-ai-hub/tickd:main
-docker pull ghcr.io/fei-ai-hub/tickd:v0.3.0
+docker pull ghcr.io/fei-ai-hub/tickd:v0.4.0
 docker pull ghcr.io/fei-ai-hub/tickd:latest
 ```
 
@@ -160,6 +161,9 @@ HTTP 任务示例：
 | POST | `/api/v1/tasks` | 创建任务（管理员） |
 | GET | `/api/v1/tasks` | 任务列表 |
 | GET/PATCH/DELETE | `/api/v1/tasks/{id}` | 详情 / 修改 / 软删除 |
+| GET | `/api/v1/checkins` | 签到插件列表与配置状态（管理员） |
+| PUT | `/api/v1/checkins/{plugin}` | 保存签到自定义输入（管理员） |
+| POST | `/api/v1/checkins/{plugin}/run` | 立即触发签到（管理员） |
 | POST | `/api/v1/tasks/{id}/run` | 手动触发 |
 | POST | `/api/v1/tasks/{id}/pause`、`/resume` | 暂停 / 恢复 |
 | GET | `/api/v1/runs` | 运行列表，支持 `task_id`、`status`、`from`、`to` |
@@ -194,6 +198,7 @@ API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权�
 | `TICKD_DEFAULT_TIMEOUT` | `300s` | 默认单次超时 |
 | `TICKD_MAX_TIMEOUT` | `3600s` | 单次超时硬上限 |
 | `TICKD_HTTP_ADDR` | `127.0.0.1:8080` | HTTP 监听地址；Compose 内为 `:8080` |
+| `TICKD_CHECKIN_DIR` | `./checkins` | 签到插件目录；Compose 内为 `/data/jobs/checkins` |
 | `TICKD_RETENTION_DAYS` | `30` | 运行记录保留天数；`0` 仅按每任务上限清理 |
 | `TICKD_ALERT_WEBHOOK_URL` | 空 | 告警 Webhook |
 | `TICKD_HTTP_ALLOWED_HOSTS` | 空 | HTTP 任务域名白名单 |
@@ -201,6 +206,17 @@ API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权�
 | `TICKD_AUTH_FAILURE_LIMIT` | `10` | 每 IP 每分钟认证失败上限 |
 
 完整列表和语义见设计文档。Web UI 环境密码只作为初始/重置密码；不设置某个角色的密码会禁用该角色的密码登录（API Key 不受影响）。
+
+## 每日签到脚本
+
+[`checkins/`](checkins/) 保存可由 tickd 调度的网站签到脚本，每个站点一个子目录。脚本只依赖 Python 3 标准库，Cookie 等凭据通过环境变量或 `--cookie-file` 读取，不写入仓库。
+
+首个脚本：[`checkins/v2ex/`](checkins/v2ex/)，用于领取 V2EX 每日登录奖励；部署方式和安全说明见该目录 README。
+
+```bash
+V2EX_COOKIE='A2=...; PB3_SESSION=...' \
+  python3 checkins/v2ex/checkin.py --dry-run
+```
 
 ## 本地开发
 
@@ -267,4 +283,5 @@ node ui_test.mjs
 - `v0.2.1`：升级 `golang.org/x/net` 和 `quic-go`，修复 govulncheck 报告的 HTTP/2、HTTP/3 漏洞
 - `v0.2.2`：Web UI 改为用户名/密码登录；数据目录改为 bind mount；API Key 继续用于 API 客户端
 - `v0.3.0`：首次登录强制修改密码，忘记密码可通过环境变量重置；镜像内置 Python 3 和 git，便于迁移脚本类定时任务
+- `v0.4.0`：新增插件化签到页面，内置 V2EX 签到脚本；签到任务使用独立映射表和 0600 secret 文件保存敏感输入
 - DAG / 任务依赖：暂不排期，若后续确认将使用独立的工作流模型

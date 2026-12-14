@@ -3,7 +3,7 @@ name: tickd
 
 services:
   tickd:
-    image: ghcr.io/fei-ai-hub/tickd:v0.3.0
+    image: ghcr.io/fei-ai-hub/tickd:v0.4.0
     container_name: tickd
     restart: unless-stopped
     init: true
@@ -28,6 +28,7 @@ services:
       TICKD_DB_PATH: "/data/tickd.db"
       TICKD_LOG_DIR: "/data/logs"
       TICKD_WORK_DIR: "/data/work"
+      TICKD_CHECKIN_DIR: "/data/jobs/checkins"
       TICKD_ADMIN_KEY: "${TICKD_ADMIN_KEY:?TICKD_ADMIN_KEY must be set in .env}"
       TICKD_OPERATOR_KEY: "${TICKD_OPERATOR_KEY:-}"
       TICKD_ADMIN_USERNAME: "${TICKD_ADMIN_USERNAME:-admin}"

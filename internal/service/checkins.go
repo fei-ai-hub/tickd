@@ -1,0 +1,434 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"tickd/internal/checkin"
+	"tickd/internal/executor"
+	"tickd/internal/model"
+	"tickd/internal/store"
+)
+
+// CheckinField is one custom input exposed by a check-in plugin.
+type CheckinField struct {
+	Key         string
+	Label       string
+	Type        string
+	Placeholder string
+	Help        string
+	Required    bool
+	Secret      bool
+	File        bool
+}
+
+// CheckinSchedule is the effective schedule of a check-in task.
+type CheckinSchedule struct {
+	Kind            string
+	Cron            string
+	IntervalSeconds int
+	Timezone        string
+}
+
+// CheckinLastRun is a compact view of the latest run for a check-in site.
+type CheckinLastRun struct {
+	ID           string
+	Status       string
+	Trigger      string
+	CreatedAt    time.Time
+	FinishedAt   *time.Time
+	DurationMS   int64
+	Error        string
+	Reason       string
+	LogAvailable bool
+}
+
+// CheckinView is one configured or configurable check-in site.
+type CheckinView struct {
+	PluginID    string
+	Name        string
+	Description string
+	Fields      []CheckinField
+	Configured  bool
+	TaskID      string
+	Enabled     bool
+	Paused      bool
+	NextRunAt   *time.Time
+	Schedule    CheckinSchedule
+	Values      map[string]string
+	LastRun     *CheckinLastRun
+}
+
+// CheckinSaveInput is the user-supplied custom input for a check-in site.
+type CheckinSaveInput struct {
+	Values map[string]string
+}
+
+// CheckinCatalog returns all discovered check-in plugins and their current
+// task configuration. Plugin files are read from TICKD_CHECKIN_DIR on every
+// call so adding a plugin does not require an API restart. Invalid plugin
+// directories are skipped and returned as warnings so one broken plugin does
+// not hide the rest of the page.
+func (s *Service) CheckinCatalog(ctx context.Context) ([]CheckinView, []string, error) {
+	plugins, warnings, err := checkin.LoadLenient(s.cfg.CheckinDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.logCheckinWarnings(warnings)
+	views := make([]CheckinView, 0, len(plugins))
+	for _, plugin := range plugins {
+		task, err := s.checkinTask(ctx, plugin.ID)
+		if err != nil {
+			return nil, warnings, err
+		}
+		view, err := s.checkinView(ctx, plugin, task)
+		if err != nil {
+			return nil, warnings, err
+		}
+		views = append(views, view)
+	}
+	return views, warnings, nil
+}
+
+func (s *Service) logCheckinWarnings(warnings []string) {
+	for _, warning := range warnings {
+		s.logger.Warn("checkin plugin skipped", "error", warning)
+	}
+}
+
+// checkinTask resolves the generated task through the stable plugin-to-task
+// mapping. A mapping whose task was deleted is removed automatically.
+func (s *Service) checkinTask(ctx context.Context, pluginID string) (*model.Task, error) {
+	site, err := s.store.GetCheckinSite(ctx, pluginID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load checkin mapping %s: %w", pluginID, err)
+	}
+	task, err := s.store.GetTask(ctx, site.TaskID)
+	if errors.Is(err, store.ErrNotFound) {
+		if err := s.store.DeleteCheckinSite(ctx, pluginID); err != nil {
+			return nil, fmt.Errorf("remove stale checkin mapping %s: %w", pluginID, err)
+		}
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load checkin task %s: %w", pluginID, err)
+	}
+	return task, nil
+}
+
+// SaveCheckin creates or updates the task behind a check-in plugin. Secret
+// fields are preserved when the caller sends an empty value or "***".
+func (s *Service) SaveCheckin(ctx context.Context, pluginID string, input CheckinSaveInput) (*CheckinView, error) {
+	plugins, warnings, err := checkin.LoadLenient(s.cfg.CheckinDir)
+	if err != nil {
+		return nil, err
+	}
+	s.logCheckinWarnings(warnings)
+	plugin, ok := checkin.Find(plugins, pluginID)
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+
+	allowed := make(map[string]struct{}, len(plugin.Fields))
+	for _, field := range plugin.Fields {
+		allowed[field.Key] = struct{}{}
+	}
+	for key := range input.Values {
+		if _, ok := allowed[key]; !ok {
+			return nil, invalid("values."+key, "unknown check-in field")
+		}
+	}
+
+	task, err := s.checkinTask(ctx, plugin.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	existingEnv := map[string]string{}
+	if task != nil {
+		parsed, err := executor.ParseConfig(model.TaskTypeShell, task.Config)
+		if err != nil {
+			return nil, fmt.Errorf("parse checkin task config: %w", err)
+		}
+		shell, ok := parsed.(executor.ShellConfig)
+		if !ok {
+			return nil, errors.New("checkin task config is not a shell config")
+		}
+		for key, value := range shell.Env {
+			existingEnv[key] = value
+		}
+	}
+
+	env := make(map[string]string, len(plugin.Fields))
+	for _, field := range plugin.Fields {
+		value := strings.TrimSpace(input.Values[field.Key])
+		if field.File {
+			path := s.checkinSecretPath(plugin.ID, field.Key)
+			if value == "" || value == "***" {
+				exists, err := checkinSecretExists(path)
+				if err != nil {
+					return nil, err
+				}
+				if !exists {
+					if field.Required {
+						return nil, invalid("values."+field.Key, field.Label+" is required")
+					}
+					continue
+				}
+			} else if err := writeCheckinSecret(path, value); err != nil {
+				return nil, fmt.Errorf("write checkin secret %s: %w", field.Key, err)
+			}
+			env[field.Key+"_FILE"] = path
+			continue
+		}
+		if field.Secret && (value == "" || value == "***") {
+			value = existingEnv[field.Key]
+		}
+		if field.Required && value == "" {
+			return nil, invalid("values."+field.Key, field.Label+" is required")
+		}
+		if value != "" {
+			env[field.Key] = value
+		}
+	}
+
+	configJSON, err := json.Marshal(executor.ShellConfig{
+		Command: plugin.Command(),
+		Workdir: s.cfg.WorkDir,
+		Shell:   "/bin/sh",
+		Env:     env,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal checkin config: %w", err)
+	}
+	rawConfig := json.RawMessage(configJSON)
+	description := plugin.Name + " 每日签到"
+	timeout := plugin.TimeoutSeconds
+
+	if task == nil {
+		idempotent := true
+		concurrency := model.ConcurrencyForbid
+		misfire := model.MisfireRunOnce
+		task, err = s.CreateTask(ctx, CreateTaskInput{
+			Name:        checkinTaskName(plugin.ID),
+			Description: description,
+			Type:        model.TaskTypeShell,
+			Schedule: ScheduleInput{
+				Kind:     model.ScheduleCron,
+				Cron:     plugin.Schedule.Cron,
+				Timezone: plugin.Schedule.Timezone,
+			},
+			Config:            rawConfig,
+			TimeoutSeconds:    &timeout,
+			ConcurrencyPolicy: &concurrency,
+			MisfirePolicy:     &misfire,
+			Idempotent:        &idempotent,
+		})
+		if err != nil {
+			return nil, err
+		}
+		now := s.clock.Now().UTC()
+		if err := s.store.SaveCheckinSite(ctx, &model.CheckinSite{
+			PluginID:  plugin.ID,
+			TaskID:    task.ID,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}); err != nil {
+			if delErr := s.DeleteTask(ctx, task.ID); delErr != nil {
+				s.logger.Error("cleanup checkin task after mapping failure", "task_id", task.ID, "error", delErr)
+			}
+			return nil, fmt.Errorf("save checkin mapping: %w", err)
+		}
+	} else {
+		task, err = s.UpdateTask(ctx, task.ID, UpdateTaskInput{
+			Description:    &description,
+			Config:         &rawConfig,
+			TimeoutSeconds: &timeout,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	s.logger.Info("checkin saved", "plugin", plugin.ID, "task_id", task.ID)
+	view, err := s.checkinView(ctx, plugin, task)
+	if err != nil {
+		return nil, err
+	}
+	return &view, nil
+}
+
+// RunCheckin triggers the configured task for a check-in plugin.
+func (s *Service) RunCheckin(ctx context.Context, pluginID string) (*model.TaskRun, error) {
+	plugins, warnings, err := checkin.LoadLenient(s.cfg.CheckinDir)
+	if err != nil {
+		return nil, err
+	}
+	s.logCheckinWarnings(warnings)
+	if _, ok := checkin.Find(plugins, pluginID); !ok {
+		return nil, store.ErrNotFound
+	}
+	task, err := s.checkinTask(ctx, pluginID)
+	if err != nil {
+		return nil, err
+	}
+	if task == nil {
+		return nil, store.ErrNotFound
+	}
+	return s.TriggerTask(ctx, task.ID)
+}
+
+func (s *Service) checkinView(ctx context.Context, plugin checkin.Plugin, task *model.Task) (CheckinView, error) {
+	view := CheckinView{
+		PluginID:    plugin.ID,
+		Name:        plugin.Name,
+		Description: plugin.Description,
+		Fields:      make([]CheckinField, 0, len(plugin.Fields)),
+		Values:      make(map[string]string, len(plugin.Fields)),
+		Schedule: CheckinSchedule{
+			Kind:     string(model.ScheduleCron),
+			Cron:     plugin.Schedule.Cron,
+			Timezone: plugin.Schedule.Timezone,
+		},
+	}
+	for _, field := range plugin.Fields {
+		view.Fields = append(view.Fields, CheckinField{
+			Key:         field.Key,
+			Label:       field.Label,
+			Type:        field.Type,
+			Placeholder: field.Placeholder,
+			Help:        field.Help,
+			Required:    field.Required,
+			Secret:      field.Secret,
+			File:        field.File,
+		})
+	}
+	if task == nil {
+		return view, nil
+	}
+
+	view.Configured = true
+	view.TaskID = task.ID
+	view.Enabled = task.Enabled
+	view.Paused = task.Paused
+	view.NextRunAt = task.NextRunAt
+	view.Schedule = CheckinSchedule{
+		Kind:            string(task.ScheduleKind),
+		Cron:            task.CronExpr,
+		IntervalSeconds: task.IntervalSeconds,
+		Timezone:        task.Timezone,
+	}
+
+	parsed, err := executor.ParseConfig(model.TaskTypeShell, task.Config)
+	if err != nil {
+		return CheckinView{}, fmt.Errorf("parse checkin task config: %w", err)
+	}
+	shell, ok := parsed.(executor.ShellConfig)
+	if !ok {
+		return CheckinView{}, errors.New("checkin task config is not a shell config")
+	}
+	for _, field := range plugin.Fields {
+		if field.File {
+			path := s.checkinSecretPath(plugin.ID, field.Key)
+			if shell.Env[field.Key+"_FILE"] != path {
+				continue
+			}
+			exists, err := checkinSecretExists(path)
+			if err != nil {
+				return CheckinView{}, err
+			}
+			if exists {
+				view.Values[field.Key] = "***"
+			}
+			continue
+		}
+		value := shell.Env[field.Key]
+		if field.Secret && value != "" {
+			value = "***"
+		}
+		view.Values[field.Key] = value
+	}
+
+	runs, err := s.store.ListRuns(ctx, store.RunFilter{
+		TaskID:   task.ID,
+		Page:     1,
+		PageSize: 1,
+	})
+	if err != nil {
+		return CheckinView{}, fmt.Errorf("load checkin runs: %w", err)
+	}
+	if len(runs.Items) > 0 {
+		run := runs.Items[0]
+		view.LastRun = &CheckinLastRun{
+			ID:           run.ID,
+			Status:       string(run.Status),
+			Trigger:      string(run.Trigger),
+			CreatedAt:    run.CreatedAt,
+			FinishedAt:   run.FinishedAt,
+			DurationMS:   run.DurationMS,
+			Error:        run.Error,
+			Reason:       run.Reason,
+			LogAvailable: run.LogPath != "",
+		}
+	}
+	return view, nil
+}
+
+func checkinTaskName(pluginID string) string {
+	return "checkin-" + pluginID
+}
+
+func (s *Service) checkinSecretPath(pluginID, key string) string {
+	return filepath.Join(s.cfg.CheckinDir, ".secrets", pluginID, key)
+}
+
+func checkinSecretExists(path string) (bool, error) {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat secret file: %w", err)
+	}
+	return info.Mode().IsRegular() && info.Size() > 0, nil
+}
+
+func writeCheckinSecret(path, value string) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create secret directory: %w", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("restrict secret directory: %w", err)
+	}
+	file, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temporary secret file: %w", err)
+	}
+	tempPath := file.Name()
+	defer os.Remove(tempPath)
+	if err := file.Chmod(0o600); err != nil {
+		file.Close()
+		return fmt.Errorf("restrict temporary secret file: %w", err)
+	}
+	if _, err := file.WriteString(value); err != nil {
+		file.Close()
+		return fmt.Errorf("write secret file: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close secret file: %w", err)
+	}
+	if err := os.Rename(tempPath, path); err != nil {
+		return fmt.Errorf("install secret file: %w", err)
+	}
+	return nil
+}

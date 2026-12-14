@@ -93,6 +93,9 @@ func NewRouter(cfg config.Config, svc *service.Service, credentials *auth.Manage
 	adminAPI.DELETE("/tasks/:id", h.deleteTask)
 	adminAPI.POST("/tasks/:id/pause", h.pauseTask)
 	adminAPI.POST("/tasks/:id/resume", h.resumeTask)
+	adminAPI.GET("/checkins", h.listCheckins)
+	adminAPI.PUT("/checkins/:plugin", h.saveCheckin)
+	adminAPI.POST("/checkins/:plugin/run", h.runCheckin)
 
 	operatorAPI := api.Group("", rateLimit, adminOrOperator)
 	operatorAPI.GET("/tasks", h.listTasks)

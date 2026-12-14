@@ -202,6 +202,9 @@ func (s *Service) DeleteTask(ctx context.Context, id string) error {
 	if err := s.store.SoftDeleteTask(ctx, id, now); err != nil {
 		return err
 	}
+	if err := s.store.DeleteCheckinSiteByTaskID(ctx, id); err != nil {
+		s.logger.Warn("remove checkin mapping after task delete", "task_id", id, "error", err)
+	}
 	s.logger.Info("task deleted", "task_id", id)
 	s.wakeDispatcher()
 	return nil

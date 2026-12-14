@@ -1,0 +1,25 @@
+{
+  "id": "v2ex",
+  "name": "V2EX",
+  "description": "每天领取 V2EX 每日登录奖励，支持自定义 Cookie",
+  "entry": "checkin.py",
+  "interpreter": "python3",
+  "args": ["--json"],
+  "timeout_seconds": 120,
+  "schedule": {
+    "cron": "30 9,10 * * *",
+    "timezone": "Asia/Shanghai"
+  },
+  "fields": [
+    {
+      "key": "V2EX_COOKIE",
+      "label": "V2EX Cookie",
+      "type": "textarea",
+      "placeholder": "A2=...; PB3_SESSION=...",
+      "help": "浏览器登录 V2EX 后，从开发者工具 Network → Request Headers → Cookie 复制完整值。Cookie 等同登录凭证，会保存到 0600 的本地 secret 文件，不进入任务配置。",
+      "required": true,
+      "secret": true,
+      "file": true
+    }
+  ]
+}

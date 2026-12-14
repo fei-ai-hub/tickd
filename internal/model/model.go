@@ -87,6 +87,15 @@ type User struct {
 	UpdatedAt         time.Time
 }
 
+// CheckinSite maps a discovered check-in plugin to its tickd task. The mapping
+// is by task ID so renaming a generated task does not break the check-in page.
+type CheckinSite struct {
+	PluginID  string
+	TaskID    string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
 // Task is a persisted task definition.
 type Task struct {
 	ID                  string

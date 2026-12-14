@@ -54,6 +54,7 @@
         <nav class="tabs" aria-label="主导航">
           <button id="tab-tasks" class="tab active" type="button">任务</button>
           <button id="tab-runs" class="tab" type="button">运行记录</button>
+          <button id="tab-checkins" class="tab" type="button" hidden>签到</button>
         </nav>
       </div>
       <div class="topbar-right">
@@ -200,6 +201,22 @@
             <button id="tasks-next" class="ghost" type="button">下一页</button>
           </div>
         </div>
+      </section>
+
+      <section id="view-checkins" hidden>
+        <div class="section-head">
+          <div>
+            <h1>每日签到</h1>
+            <p class="muted">按插件配置签到站点；Cookie 等敏感输入只保存到 tickd 数据库。</p>
+          </div>
+          <div class="actions">
+            <button id="refresh-checkins-btn" class="ghost" type="button">刷新</button>
+          </div>
+        </div>
+
+        <p id="checkins-error" class="error" hidden></p>
+        <div id="checkins-list" class="checkin-list"></div>
+        <p id="checkins-empty" class="empty" hidden>没有发现签到插件。请将插件目录放入 TICKD_CHECKIN_DIR。</p>
       </section>
 
       <section id="view-runs" hidden>

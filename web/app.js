@@ -19,6 +19,9 @@
     runsTotal: 0,
     runsTask: '',
     runsStatus: '',
+    checkins: [],
+    checkinsLoaded: false,
+    checkinsLoading: false,
     currentView: 'tasks',
     editingTaskId: null,
     detailTask: null,
@@ -104,6 +107,7 @@
     stopPolling();
     state.pollHandle = window.setInterval(() => {
       if (document.hidden || state.loading) return;
+      if (state.currentView === 'checkins') return;
       const job = state.currentView === 'runs' ? loadRuns() : loadTasks();
       job.catch((err) => {
         if (err.message !== 'unauthorized') console.error(err);
@@ -129,8 +133,15 @@
     state.runsTotal = 0;
     state.runsTask = '';
     state.runsStatus = '';
+    state.checkins = [];
+    state.checkinsLoaded = false;
+    state.checkinsLoading = false;
     clear($('tasks-body'));
     clear($('runs-body'));
+    clear($('checkins-list'));
+    $('checkins-error').hidden = true;
+    $('checkins-error').textContent = '';
+    $('checkins-empty').hidden = true;
     $('tasks-empty').hidden = true;
     $('runs-empty').hidden = true;
     $('tasks-page-label').textContent = '';
@@ -363,17 +374,21 @@
 
   function applyRole() {
     $('new-task-btn').hidden = !isAdmin();
+    $('tab-checkins').hidden = !isAdmin();
     if (!isAdmin()) {
       $('task-form-panel').hidden = true;
     }
   }
 
   function showView(view) {
+    if (view === 'checkins' && !isAdmin()) view = 'tasks';
     state.currentView = view;
     $('tab-tasks').classList.toggle('active', view === 'tasks');
     $('tab-runs').classList.toggle('active', view === 'runs');
+    $('tab-checkins').classList.toggle('active', view === 'checkins');
     $('view-tasks').hidden = view !== 'tasks';
     $('view-runs').hidden = view !== 'runs';
+    $('view-checkins').hidden = view !== 'checkins';
     if (view === 'tasks') {
       loadTasks().catch((err) => {
         if (err.message !== 'unauthorized') toast(err.message, true);
@@ -381,6 +396,11 @@
     }
     if (view === 'runs') {
       loadRuns().catch((err) => {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+      });
+    }
+    if (view === 'checkins') {
+      loadCheckins().catch((err) => {
         if (err.message !== 'unauthorized') toast(err.message, true);
       });
     }
@@ -845,6 +865,205 @@
     }
   }
 
+  function setCheckinsError(message) {
+    const node = $('checkins-error');
+    node.textContent = message || '';
+    node.hidden = !message;
+  }
+
+  function checkinScheduleText(schedule) {
+    if (!schedule) return '—';
+    const tz = schedule.timezone ? `（${schedule.timezone}）` : '';
+    if (schedule.kind === 'cron') return `cron ${schedule.cron}${tz}`;
+    if (schedule.kind === 'interval') return `每 ${schedule.interval_seconds}s${tz}`;
+    if (schedule.kind === 'once') return `一次性${tz}`;
+    return schedule.kind || '—';
+  }
+
+  async function loadCheckins() {
+    if (state.checkinsLoading) return;
+    state.checkinsLoading = true;
+    setCheckinsError('');
+    try {
+      const data = await api('/checkins');
+      state.checkins = data.items || [];
+      state.checkinsLoaded = true;
+      renderCheckins();
+      if (data.warnings && data.warnings.length) {
+        setCheckinsError(`部分插件加载失败：${data.warnings.join('；')}`);
+      } else {
+        setCheckinsError('');
+      }
+    } catch (err) {
+      if (err.message !== 'unauthorized') {
+        state.checkins = [];
+        state.checkinsLoaded = true;
+        renderCheckins();
+        setCheckinsError(err.message);
+      }
+    } finally {
+      state.checkinsLoading = false;
+    }
+  }
+
+  function renderCheckins() {
+    const list = $('checkins-list');
+    clear(list);
+    $('checkins-empty').hidden = state.checkins.length !== 0;
+    for (const plugin of state.checkins) {
+      list.appendChild(renderCheckinCard(plugin));
+    }
+  }
+
+  function renderCheckinCard(plugin) {
+    const panel = el('div', 'panel checkin-card');
+    const head = el('div', 'panel-head');
+    const info = el('div');
+    info.appendChild(el('h2', '', plugin.name));
+    if (plugin.description) info.appendChild(el('p', 'muted', plugin.description));
+
+    const meta = el('div', 'meta');
+    const configured = el('span');
+    configured.appendChild(el('strong', '', '状态: '));
+    configured.appendChild(el('span', `badge ${plugin.configured ? 'active' : 'disabled'}`,
+      plugin.configured ? '已配置' : '未配置'));
+    meta.appendChild(configured);
+    if (plugin.paused) {
+      const paused = el('span');
+      paused.appendChild(el('strong', '', '调度: '));
+      paused.appendChild(el('span', 'badge paused', '已暂停'));
+      meta.appendChild(paused);
+    }
+    const schedule = el('span');
+    schedule.appendChild(el('strong', '', '调度: '));
+    schedule.appendChild(document.createTextNode(checkinScheduleText(plugin.schedule)));
+    meta.appendChild(schedule);
+    const next = el('span');
+    next.appendChild(el('strong', '', '下次运行: '));
+    next.appendChild(document.createTextNode(
+      plugin.configured && plugin.enabled && !plugin.paused ? fmtDate(plugin.next_run_at) : '—',
+    ));
+    meta.appendChild(next);
+    if (plugin.last_run) {
+      const last = el('span', 'checkin-status');
+      last.appendChild(el('strong', '', '最近运行: '));
+      last.appendChild(statusBadge(plugin.last_run.status));
+      last.appendChild(document.createTextNode(` ${fmtDate(plugin.last_run.created_at)}`));
+      if (plugin.last_run.error) last.title = plugin.last_run.error;
+      meta.appendChild(last);
+    }
+    info.appendChild(meta);
+    head.appendChild(info);
+    panel.appendChild(head);
+
+    const form = document.createElement('form');
+    form.className = 'checkin-form';
+    const fields = el('div', 'checkin-fields');
+    for (const field of plugin.fields || []) {
+      const wrap = el('div', 'field');
+      const id = `checkin-${plugin.id}-${field.key}`;
+      const label = el('label', '', field.label || field.key);
+      label.htmlFor = id;
+      if (field.required) label.appendChild(el('span', 'muted', ' *'));
+      wrap.appendChild(label);
+
+      const savedSecret = !!field.secret && plugin.values && plugin.values[field.key] === '***';
+      let input;
+      if (field.type === 'textarea') {
+        input = document.createElement('textarea');
+        input.rows = 3;
+        input.spellcheck = false;
+        input.value = savedSecret ? '' : (plugin.values && plugin.values[field.key] || '');
+        input.placeholder = savedSecret ? '已保存，留空保持不变' : (field.placeholder || '');
+      } else {
+        input = document.createElement('input');
+        input.type = field.secret || field.type === 'password' ? 'password' : 'text';
+        input.value = savedSecret ? '' : (plugin.values && plugin.values[field.key] || '');
+        input.placeholder = savedSecret ? '已保存，留空保持不变' : (field.placeholder || '');
+        input.autocomplete = field.secret ? 'new-password' : 'off';
+      }
+      input.id = id;
+      input.name = field.key;
+      input.required = !!field.required && !savedSecret;
+      wrap.appendChild(input);
+      if (field.help) wrap.appendChild(el('div', 'checkin-help', field.help));
+      if (savedSecret) wrap.appendChild(el('div', 'checkin-help', '已保存；留空保持不变。'));
+      fields.appendChild(wrap);
+    }
+    form.appendChild(fields);
+
+    const actions = el('div', 'checkin-actions');
+    const save = el('button', 'primary', plugin.configured ? '保存修改' : '保存并启用');
+    save.type = 'submit';
+    actions.appendChild(save);
+    if (plugin.configured) {
+      const run = el('button', 'ghost', '立即签到');
+      run.type = 'button';
+      run.addEventListener('click', () => runCheckin(plugin).catch((err) => {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+      }));
+      const history = el('button', 'ghost', '运行记录');
+      history.type = 'button';
+      history.addEventListener('click', () => showCheckinRuns(plugin).catch((err) => {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+      }));
+      actions.append(run, history);
+    }
+    form.appendChild(actions);
+
+    const formError = el('p', 'error');
+    formError.hidden = true;
+    form.appendChild(formError);
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      formError.hidden = true;
+      formError.textContent = '';
+      const values = {};
+      for (const field of plugin.fields || []) {
+        const node = form.elements.namedItem(field.key);
+        values[field.key] = node ? node.value : '';
+      }
+      save.disabled = true;
+      try {
+        await api(`/checkins/${encodeURIComponent(plugin.id)}`, {
+          method: 'PUT',
+          body: { values },
+        });
+        toast('签到配置已保存');
+        await refreshTaskOptions();
+        await loadCheckins();
+      } catch (err) {
+        if (err.message !== 'unauthorized') {
+          formError.textContent = err.message;
+          formError.hidden = false;
+        }
+      } finally {
+        save.disabled = false;
+      }
+    });
+    panel.appendChild(form);
+    return panel;
+  }
+
+  async function runCheckin(plugin) {
+    const result = await api(`/checkins/${encodeURIComponent(plugin.id)}/run`, { method: 'POST' });
+    toast(`已触发 ${plugin.name}（${result.run_id.slice(0, 8)}）`);
+    await refreshTaskOptions();
+    state.runsTask = plugin.task_id || '';
+    $('runs-task-filter').value = state.runsTask;
+    state.runsPage = 1;
+    showView('runs');
+  }
+
+  async function showCheckinRuns(plugin) {
+    if (!plugin.task_id) return;
+    await refreshTaskOptions();
+    state.runsTask = plugin.task_id;
+    $('runs-task-filter').value = plugin.task_id;
+    state.runsPage = 1;
+    showView('runs');
+  }
+
   function bindEvents() {
     $('login-form').addEventListener('submit', login);
     $('password-form').addEventListener('submit', submitPasswordChange);
@@ -854,6 +1073,10 @@
     $('logout-btn').addEventListener('click', logout);
     $('tab-tasks').addEventListener('click', () => showView('tasks'));
     $('tab-runs').addEventListener('click', () => showView('runs'));
+    $('tab-checkins').addEventListener('click', () => showView('checkins'));
+    $('refresh-checkins-btn').addEventListener('click', () => loadCheckins().catch((err) => {
+      if (err.message !== 'unauthorized') toast(err.message, true);
+    }));
     $('refresh-tasks-btn').addEventListener('click', () => loadTasks().catch((err) => {
       if (err.message !== 'unauthorized') toast(err.message, true);
     }));

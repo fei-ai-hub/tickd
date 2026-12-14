@@ -197,6 +197,17 @@ tbody tr:hover { background: #fafcff; }
 .checkbox input { width: auto; }
 .form-grid .actions { padding-top: 4px; }
 
+/* Check-ins */
+.checkin-list { display: grid; gap: 16px; }
+.checkin-card .panel-head { align-items: flex-start; }
+.checkin-card .meta { margin-top: 8px; }
+.checkin-form { display: flex; flex-direction: column; gap: 14px; padding: 16px 18px; }
+.checkin-fields { display: grid; gap: 12px; }
+.checkin-form textarea { min-height: 88px; }
+.checkin-help { color: var(--muted); font-size: 12px; margin-top: 4px; }
+.checkin-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.checkin-status { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
 /* Status + meta */
 .badge {
   display: inline-flex;
