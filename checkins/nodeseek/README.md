@@ -88,11 +88,12 @@ TICKD_CHECKIN_DIR=/data/jobs/checkins
 
 1. 在 `NodeSeek Cookie` 输入框粘贴完整 Cookie。
 2. `随机奖励` 留空即可使用随机奖励；填 `false` 使用固定 5 鸡腿。
-3. 点击“保存并启用”。
-4. 页面会创建/更新 `checkin-nodeseek` 任务，调度来自 `plugin.json`：
+3. `User-Agent` 留空使用内置 Chrome UA；如果遇到 `high risk action`，可填入复制 Cookie 的浏览器 User-Agent。
+4. 点击“保存并启用”。
+5. 页面会创建/更新 `checkin-nodeseek` 任务，调度来自 `plugin.json`：
    - 每天 08:20 主检查
    - 每天 09:20 补触发
-5. 点击“立即签到”可以手动验证；点击“运行记录”查看结果。
+6. 点击“立即签到”可以手动验证；点击“运行记录”查看结果。
 
 保存后 Cookie 写入 `TICKD_CHECKIN_DIR/.secrets/nodeseek/NODESEEK_COOKIE`（目录 `0700`、文件 `0600`），任务环境变量是 `NODESEEK_COOKIE_FILE` 路径，脚本通过文件读取 Cookie。明文不会进入任务配置或运行快照。Web UI 和 API 都会把已保存的 Cookie 显示为 `***`；再次保存时留空会保留原值。
 

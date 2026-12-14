@@ -28,6 +28,14 @@
       "placeholder": "true（默认） / false（固定 5 鸡腿）",
       "help": "留空或填 true 使用随机奖励；填 false 使用固定 5 鸡腿。",
       "required": false
+    },
+    {
+      "key": "NODESEEK_USER_AGENT",
+      "label": "User-Agent（可选）",
+      "type": "text",
+      "placeholder": "留空使用内置 Chrome UA",
+      "help": "如果签到被判定为 high risk action，可填入复制 Cookie 的浏览器 User-Agent，与浏览器保持一致。",
+      "required": false
     }
   ]
 }
