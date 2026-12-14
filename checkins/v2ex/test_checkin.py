@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import sys
 import unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import checkin  # noqa: E402
+MODULE_PATH = Path(__file__).resolve().parent / "checkin.py"
+SPEC = importlib.util.spec_from_file_location("v2ex_checkin", MODULE_PATH)
+assert SPEC is not None and SPEC.loader is not None
+checkin = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = checkin
+SPEC.loader.exec_module(checkin)
 
 
 class CookieParsingTests(unittest.TestCase):

@@ -8,7 +8,7 @@
 
 - 任务类型：Shell 命令、HTTP 请求
 - 镜像内置 Python 3 和 git，可直接调度 Python 脚本和需要拉取仓库的任务
-- `checkins/` 目录附带可由 tickd 调度的网站每日签到脚本（首个：V2EX）
+- `checkins/` 目录附带可由 tickd 调度的网站每日签到脚本（V2EX、NodeSeek）
 - 内置同源 Web 管理界面：任务创建/编辑/暂停/触发、运行列表、日志查看和取消
 - 调度方式：5 字段 cron、固定间隔、一次性
 - 任务时区、misfire（错过触发）策略
@@ -211,11 +211,19 @@ API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权�
 
 [`checkins/`](checkins/) 保存可由 tickd 调度的网站签到脚本，每个站点一个子目录。脚本只依赖 Python 3 标准库，Cookie 等凭据通过环境变量或 `--cookie-file` 读取，不写入仓库。
 
-首个脚本：[`checkins/v2ex/`](checkins/v2ex/)，用于领取 V2EX 每日登录奖励；部署方式和安全说明见该目录 README。
+当前脚本：
+
+- [`checkins/v2ex/`](checkins/v2ex/)：领取 V2EX 每日登录奖励。
+- [`checkins/nodeseek/`](checkins/nodeseek/)：领取 NodeSeek 每日签到鸡腿。
+
+部署方式和安全说明见各目录 README。
 
 ```bash
 V2EX_COOKIE='A2=...; PB3_SESSION=...' \
   python3 checkins/v2ex/checkin.py --dry-run
+
+NODESEEK_COOKIE='session=...; pjwt=...; smac=...' \
+  python3 checkins/nodeseek/checkin.py --dry-run
 ```
 
 ## 本地开发

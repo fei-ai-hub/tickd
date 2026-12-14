@@ -769,7 +769,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - Web UI 仅管理员显示“签到”页签；插件 manifest 的 `fields` 定义自定义输入，`secret` 字段在 API 和页面中脱敏。
 - 保存配置会创建/更新名为 `checkin-<id>` 的 Shell 任务，并通过 `checkin_sites(plugin_id, task_id)` 映射表按任务 ID 关联，任务重命名不会导致签到页失联。
 - 字段值作为任务环境变量传入插件；保存时发送空字符串或 `***` 表示保留已有密钥。
-- `file: true` 的敏感字段写入 `TICKD_CHECKIN_DIR/.secrets/<plugin>/<key>`（目录 `0700`、文件 `0600`），任务只拿到 `<KEY>_FILE` 路径；这样 Cookie 等明文不会进入任务配置或运行快照。V2EX 插件使用该模式。
+- `file: true` 的敏感字段写入 `TICKD_CHECKIN_DIR/.secrets/<plugin>/<key>`（目录 `0700`、文件 `0600`），任务只拿到 `<KEY>_FILE` 路径；这样 Cookie 等明文不会进入任务配置或运行快照。V2EX、NodeSeek 插件使用该模式。
 - 无法解析或校验失败的插件会被跳过，API 返回 `warnings`，不会让整个签到页 500。
 - 删除插件目录不会删除已创建的 `checkin-<id>` 任务，需要在任务页面手动暂停或删除；删除任务时会同时删除映射。
 

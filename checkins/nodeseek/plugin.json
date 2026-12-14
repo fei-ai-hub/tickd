@@ -1,0 +1,33 @@
+{
+  "id": "nodeseek",
+  "name": "NodeSeek",
+  "description": "每天领取 NodeSeek 签到鸡腿，支持随机奖励",
+  "entry": "checkin.py",
+  "interpreter": "python3",
+  "args": ["--json"],
+  "timeout_seconds": 120,
+  "schedule": {
+    "cron": "20 8,9 * * *",
+    "timezone": "Asia/Shanghai"
+  },
+  "fields": [
+    {
+      "key": "NODESEEK_COOKIE",
+      "label": "NodeSeek Cookie",
+      "type": "textarea",
+      "placeholder": "session=...; pjwt=...; smac=...",
+      "help": "浏览器登录 NodeSeek 后，从开发者工具 Network → 任意请求 → Request Headers 复制完整 Cookie（必须包含 HttpOnly 的 session）。Cookie 等同登录凭证，会保存到 0600 的本地 secret 文件，不进入任务配置。",
+      "required": true,
+      "secret": true,
+      "file": true
+    },
+    {
+      "key": "NODESEEK_RANDOM",
+      "label": "随机奖励",
+      "type": "text",
+      "placeholder": "true（默认） / false（固定 5 鸡腿）",
+      "help": "留空或填 true 使用随机奖励；填 false 使用固定 5 鸡腿。",
+      "required": false
+    }
+  ]
+}

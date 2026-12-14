@@ -24,7 +24,7 @@ jobs:
         run: go test -race ./...
       - name: check-in scripts
         run: |
-          python3 -m py_compile checkins/v2ex/checkin.py
+          python3 -m py_compile checkins/*/checkin.py
           python3 -m unittest discover -s checkins -p 'test_*.py'
       - name: govulncheck
         run: |

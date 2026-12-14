@@ -7,6 +7,11 @@
 ```text
 checkins/
 ├── README.md
+├── nodeseek/
+│   ├── checkin.py
+│   ├── plugin.json
+│   ├── test_checkin.py
+│   └── README.md
 └── v2ex/
     ├── checkin.py
     ├── plugin.json
@@ -86,5 +91,6 @@ TICKD_CHECKIN_DIR=/data/jobs/checkins
 | `0` | 签到成功或今天已经签到 |
 | `1` | 网络、页面解析或服务端错误，可重试 |
 | `2` | 配置错误或 Cookie 失效，需要人工处理 |
+| `3` | 站点要求人工验证、尚未到刷新时间或被风控拦截 |
 
 脚本不要打印 Cookie，也不要把凭据写进日志。
