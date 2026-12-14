@@ -2,6 +2,8 @@
 
 这个目录保存可由 tickd 调度的网站每日签到脚本。每个站点独立子目录，脚本默认只依赖 Python 3 标准库，不把 Cookie、Token 等凭据写入仓库。
 
+完整的 manifest 校验、脚本、测试和部署规范见 [PLUGIN_GUIDE.md](PLUGIN_GUIDE.md)。
+
 ## 目录约定
 
 ```text

@@ -216,7 +216,7 @@ API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权�
 - [`checkins/v2ex/`](checkins/v2ex/)：领取 V2EX 每日登录奖励。
 - [`checkins/nodeseek/`](checkins/nodeseek/)：领取 NodeSeek 每日签到鸡腿。
 
-部署方式和安全说明见各目录 README。
+部署方式和安全说明见各目录 README；插件开发规范见 [`checkins/PLUGIN_GUIDE.md`](checkins/PLUGIN_GUIDE.md)。
 
 ```bash
 V2EX_COOKIE='A2=...; PB3_SESSION=...' \

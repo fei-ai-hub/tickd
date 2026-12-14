@@ -135,7 +135,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 
 ## 签到插件
 
-签到页面由 `TICKD_CHECKIN_DIR` 下的插件目录驱动。插件是宿主机上的可信文件，不能通过 API 上传；新增插件后无需重启 tickd，下一次请求会重新扫描目录。
+签到页面由 `TICKD_CHECKIN_DIR` 下的插件目录驱动。插件是宿主机上的可信文件，不能通过 API 上传；新增插件后无需重启 tickd，下一次请求会重新扫描目录。完整的插件开发规范见 [`../checkins/PLUGIN_GUIDE.md`](../checkins/PLUGIN_GUIDE.md)。
 
 每个插件目录包含 `plugin.json` 和入口文件，例如：
 
