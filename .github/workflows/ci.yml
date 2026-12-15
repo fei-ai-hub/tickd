@@ -58,8 +58,58 @@ jobs:
       - name: docker build
         run: docker build -t tickd:ci .
 
+  ui-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache: true
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: scripts/package-lock.json
+      - name: Install Playwright
+        working-directory: scripts
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: UI e2e
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/tickd-ui-e2e
+          mkdir -p /tmp/tickd-ui-e2e/logs /tmp/tickd-ui-e2e/work /tmp/tickd-ui-e2e/checkins
+          go build -o /tmp/tickd-ui-e2e/tickd ./cmd/tickd
+          TICKD_HTTP_ADDR=127.0.0.1:18080 \
+          TICKD_DB_PATH=/tmp/tickd-ui-e2e/tickd.db \
+          TICKD_LOG_DIR=/tmp/tickd-ui-e2e/logs \
+          TICKD_WORK_DIR=/tmp/tickd-ui-e2e/work \
+          TICKD_CHECKIN_DIR=/tmp/tickd-ui-e2e/checkins \
+          TICKD_ADMIN_KEY=01234567890123456789012345678901 \
+          TICKD_ADMIN_USERNAME=admin \
+          TICKD_ADMIN_PASSWORD=test-admin-password-123 \
+          TICKD_OPERATOR_USERNAME=operator \
+          TICKD_OPERATOR_PASSWORD=test-operator-password-123 \
+          /tmp/tickd-ui-e2e/tickd >/tmp/tickd-ui-e2e/server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/readyz >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18080/readyz >/dev/null
+          TICKD_UI_URL=http://127.0.0.1:18080 \
+          TICKD_ADMIN_KEY=01234567890123456789012345678901 \
+          TICKD_ADMIN_USERNAME=admin \
+          TICKD_ADMIN_PASSWORD=test-admin-password-123 \
+          TICKD_OPERATOR_USERNAME=operator \
+          TICKD_OPERATOR_PASSWORD=test-operator-password-123 \
+          node scripts/ui_test.mjs
+
   publish:
-    needs: test
+    needs: [test, ui-e2e]
     if: >-
       (
         github.event_name == 'push' &&

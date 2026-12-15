@@ -263,7 +263,7 @@ go vet ./...
 go test -race ./...
 ```
 
-Web UI 源码在 `web/`，不需要单独构建；Go 编译时通过 `go:embed` 打包。浏览器端 E2E 测试：
+Web UI 源码在 `web/`，不需要单独构建；Go 编译时通过 `go:embed` 打包。浏览器端 E2E 测试（CI 的 `ui-e2e` job 也会自动执行）：
 
 ```bash
 cd scripts
