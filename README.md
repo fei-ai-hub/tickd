@@ -70,7 +70,8 @@ docker compose up -d
 GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
 
 - 默认分支每次推送：`ghcr.io/fei-ai-hub/tickd:main`
-- 推送 `v*` Git tag：发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.4.1`），同时更新 `latest`
+- 发布与 `v*` tag 关联的非预发布 GitHub Release：按该 Release 的 tag 构建并发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.4.1`），同时更新 `latest`
+- 单纯推送 `v*` Git tag 只运行 CI 测试（含本地 docker build 验证），不会构建或推送 GHCR 镜像；预发布（prerelease）和草稿（draft）Release 不会发布稳定镜像
 - `main` 只跟随默认分支，不会被稳定版发布覆盖
 - 生产部署只引用固定 `v*` tag，不使用 `main` 或 `latest`；只允许拉取，不允许在部署节点构建
 - 发布 job 使用组织统一 reusable workflow：`fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`，由它完成多架构构建、GHCR 推送和 package 可见性校验
@@ -80,7 +81,12 @@ GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
 ```bash
 git tag -a v0.4.1 -m "tickd v0.4.1"
 git push origin v0.4.1
+gh release create v0.4.1 --verify-tag --title "tickd v0.4.1" --generate-notes
 ```
+
+也可以先在 GitHub Releases 页面选择已有 tag 创建 Release，再点击 Publish release。只有发布 Release 才会触发镜像构建和推送。
+
+注意：如果在 GitHub Actions 中用默认的 `GITHUB_TOKEN` 创建 Release，GitHub 不会再用该 `release` 事件触发本 workflow。Release 应由人工在页面或本地 `gh release create` 发布；如果以后要自动创建 Release，需要使用 PAT 或 GitHub App token。
 
 拉取镜像：
 
