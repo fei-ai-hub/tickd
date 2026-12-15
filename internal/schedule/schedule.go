@@ -79,7 +79,11 @@ func (s *Schedule) Next(after time.Time) (time.Time, bool) {
 		if next.IsZero() {
 			return next, false
 		}
-		return s.skipFallbackDuplicate(after, next), true
+		next = s.skipFallbackDuplicate(after, next)
+		if next.IsZero() {
+			return time.Time{}, false
+		}
+		return next, true
 	case model.ScheduleInterval:
 		return after.Add(s.interval), true
 	case model.ScheduleOnce:

@@ -82,13 +82,13 @@ func newManager(st *store.SQLiteStore, clk clock.Clock, cost int) *Manager {
 func (m *Manager) Sync(ctx context.Context, cfg config.Config) (SyncResult, error) {
 	var result SyncResult
 	seeds := []struct {
-		role        string
-		username    string
-		hash        []byte
-		fingerprint [sha256.Size]byte
+		role     string
+		username string
+		hash     []byte
+		password string
 	}{
-		{RoleAdmin, cfg.AdminUsername, cfg.AdminPasswordHash, cfg.AdminPasswordFingerprint},
-		{RoleOperator, cfg.OperatorUsername, cfg.OperatorPasswordHash, cfg.OperatorPasswordFingerprint},
+		{RoleAdmin, cfg.AdminUsername, cfg.AdminPasswordHash, cfg.AdminBootstrapPassword},
+		{RoleOperator, cfg.OperatorUsername, cfg.OperatorPasswordHash, cfg.OperatorBootstrapPassword},
 	}
 	for _, seed := range seeds {
 		if len(seed.hash) == 0 {
@@ -104,7 +104,7 @@ func (m *Manager) Sync(ctx context.Context, cfg config.Config) (SyncResult, erro
 			}
 			continue
 		}
-		fingerprint := hex.EncodeToString(seed.fingerprint[:])
+		bootstrapHash := string(seed.hash)
 		existing, err := m.store.GetUserByRole(ctx, seed.role)
 		if errors.Is(err, store.ErrNotFound) {
 			now := m.clock.Now().UTC()
@@ -113,7 +113,7 @@ func (m *Manager) Sync(ctx context.Context, cfg config.Config) (SyncResult, erro
 				Username:           seed.username,
 				PasswordHash:       seed.hash,
 				MustChangePassword: true,
-				BootstrapHash:      fingerprint,
+				BootstrapHash:      bootstrapHash,
 				PasswordUpdatedAt:  now,
 				CreatedAt:          now,
 				UpdatedAt:          now,
@@ -128,16 +128,27 @@ func (m *Manager) Sync(ctx context.Context, cfg config.Config) (SyncResult, erro
 		}
 
 		now := m.clock.Now().UTC()
-		if existing.BootstrapHash == fingerprint {
-			if existing.Username == seed.username {
+		matches, legacy := bootstrapMatches(existing.BootstrapHash, seed.password)
+		if matches {
+			changed := false
+			if legacy {
+				// Upgrade a legacy SHA-256 fingerprint to a slow bcrypt hash
+				// without resetting the user's password.
+				existing.BootstrapHash = bootstrapHash
+				changed = true
+			}
+			if existing.Username != seed.username {
+				existing.Username = seed.username
+				changed = true
+				result.UsernameUpdated = append(result.UsernameUpdated, seed.role)
+			}
+			if !changed {
 				continue
 			}
-			existing.Username = seed.username
 			existing.UpdatedAt = now
 			if err := m.store.SaveUser(ctx, existing); err != nil {
-				return result, fmt.Errorf("rename %s credentials: %w", seed.role, err)
+				return result, fmt.Errorf("update %s credentials: %w", seed.role, err)
 			}
-			result.UsernameUpdated = append(result.UsernameUpdated, seed.role)
 			continue
 		}
 
@@ -147,7 +158,7 @@ func (m *Manager) Sync(ctx context.Context, cfg config.Config) (SyncResult, erro
 		existing.Username = seed.username
 		existing.PasswordHash = seed.hash
 		existing.MustChangePassword = true
-		existing.BootstrapHash = fingerprint
+		existing.BootstrapHash = bootstrapHash
 		existing.PasswordUpdatedAt = now
 		existing.UpdatedAt = now
 		if err := m.store.SaveUser(ctx, existing); err != nil {
@@ -156,6 +167,28 @@ func (m *Manager) Sync(ctx context.Context, cfg config.Config) (SyncResult, erro
 		result.Reset = append(result.Reset, seed.role)
 	}
 	return result, nil
+}
+
+// bootstrapMatches compares the environment password with the stored
+// bootstrap verifier. The legacy form was an unsalted SHA-256 fingerprint;
+// accept it once so existing installations upgrade without a password reset.
+func bootstrapMatches(stored, password string) (matches bool, legacy bool) {
+	if stored == "" || password == "" {
+		return false, false
+	}
+	if bcrypt.CompareHashAndPassword([]byte(stored), []byte(password)) == nil {
+		return true, false
+	}
+	if len(stored) == 64 {
+		decoded, err := hex.DecodeString(stored)
+		if err == nil {
+			sum := sha256.Sum256([]byte(password))
+			if subtle.ConstantTimeCompare(decoded, sum[:]) == 1 {
+				return true, true
+			}
+		}
+	}
+	return false, false
 }
 
 // HasUsers reports whether password login is configured at all.

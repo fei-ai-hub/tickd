@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -101,6 +102,12 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read migrations: %w", err)
 	}
+	type migrationFile struct {
+		name    string
+		version int
+	}
+	seen := make(map[int]string, len(entries))
+	migrations := make([]migrationFile, 0, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
 			continue
@@ -109,34 +116,45 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		var applied int
-		if err := s.db.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version).Scan(&applied); err != nil {
-			return fmt.Errorf("check migration %s: %w", entry.Name(), err)
+		if previous, exists := seen[version]; exists {
+			return fmt.Errorf("duplicate migration version %d: %s and %s", version, previous, entry.Name())
 		}
-		if applied > 0 {
-			continue
-		}
-		script, err := migrationFS.ReadFile("migrations/" + entry.Name())
+		seen[version] = entry.Name()
+		migrations = append(migrations, migrationFile{name: entry.Name(), version: version})
+	}
+	sort.Slice(migrations, func(i, j int) bool { return migrations[i].version < migrations[j].version })
+
+	for _, migration := range migrations {
+		script, err := migrationFS.ReadFile("migrations/" + migration.name)
 		if err != nil {
-			return fmt.Errorf("read migration %s: %w", entry.Name(), err)
+			return fmt.Errorf("read migration %s: %w", migration.name, err)
 		}
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
-			return fmt.Errorf("begin migration %s: %w", entry.Name(), err)
+			return fmt.Errorf("begin migration %s: %w", migration.name, err)
+		}
+		var applied int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, migration.version).Scan(&applied); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("check migration %s: %w", migration.name, err)
+		}
+		if applied > 0 {
+			tx.Rollback()
+			continue
 		}
 		if _, err := tx.ExecContext(ctx, string(script)); err != nil {
 			tx.Rollback()
-			return fmt.Errorf("apply migration %s: %w", entry.Name(), err)
+			return fmt.Errorf("apply migration %s: %w", migration.name, err)
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
-			version, time.Now().UTC().UnixMilli()); err != nil {
+			migration.version, time.Now().UTC().UnixMilli()); err != nil {
 			tx.Rollback()
-			return fmt.Errorf("record migration %s: %w", entry.Name(), err)
+			return fmt.Errorf("record migration %s: %w", migration.name, err)
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration %s: %w", entry.Name(), err)
+			return fmt.Errorf("commit migration %s: %w", migration.name, err)
 		}
 	}
 	return nil
@@ -163,11 +181,15 @@ func (s *SQLiteStore) Ping(ctx context.Context) error {
 	return s.db.QueryRowContext(ctx, `SELECT 1`).Scan(&one)
 }
 
-func (s *SQLiteStore) CreateTask(ctx context.Context, task *model.Task) error {
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func insertTaskTx(ctx context.Context, ex execer, task *model.Task) error {
 	if task.Revision < 1 {
 		task.Revision = 1
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := ex.ExecContext(ctx, `
 		INSERT INTO tasks (
 			id, name, description, type, config_json, schedule_kind, cron_expr,
 			interval_seconds, run_at, timezone, enabled, next_run_at,
@@ -184,6 +206,33 @@ func (s *SQLiteStore) CreateTask(ctx context.Context, task *model.Task) error {
 		timeToMillis(task.CreatedAt), timeToMillis(task.UpdatedAt),
 	)
 	return mapConstraintError(err)
+}
+
+func (s *SQLiteStore) CreateTask(ctx context.Context, task *model.Task) error {
+	return insertTaskTx(ctx, s.db, task)
+}
+
+// CreateTaskWithCheckinSite inserts a task and its check-in mapping atomically.
+func (s *SQLiteStore) CreateTaskWithCheckinSite(ctx context.Context, task *model.Task, site *model.CheckinSite) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin create checkin task: %w", err)
+	}
+	defer tx.Rollback()
+	if err := insertTaskTx(ctx, tx, task); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO checkin_sites (plugin_id, task_id, created_at, updated_at)
+		VALUES (?, ?, ?, ?)`,
+		site.PluginID, site.TaskID, timeToMillis(site.CreatedAt), timeToMillis(site.UpdatedAt),
+	); err != nil {
+		return mapConstraintError(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit create checkin task: %w", err)
+	}
+	return nil
 }
 
 func (s *SQLiteStore) GetTask(ctx context.Context, id string) (*model.Task, error) {
@@ -325,6 +374,10 @@ func (s *SQLiteStore) SoftDeleteTask(ctx context.Context, id string, now time.Ti
 		timeToMillis(now), id); err != nil {
 		tx.Rollback()
 		return fmt.Errorf("cancel queued runs: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM checkin_sites WHERE task_id = ?`, id); err != nil {
+		tx.Rollback()
+		return fmt.Errorf("delete checkin mapping: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit delete task: %w", err)

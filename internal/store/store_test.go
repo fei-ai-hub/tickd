@@ -122,6 +122,49 @@ func TestRecoverCanceledRun(t *testing.T) {
 	}
 }
 
+func TestRecoverRunningWithRetriesAtomic(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	task := newTestTask(t, now.Add(time.Minute))
+	task.MaxAttempts = 2
+	task.Idempotent = true
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	run := newRun(t, task, now)
+	if err := st.CreateManualRun(ctx, run, 0, 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNextRun(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	var retryID string
+	runs, queued, err := st.RecoverRunningWithRetries(ctx, now.Add(time.Second), 100,
+		func(run *model.TaskRun, now time.Time) *model.TaskRun {
+			if !task.Idempotent || run.Attempt >= task.MaxAttempts {
+				return nil
+			}
+			retryID = uuid.NewString()
+			return &model.TaskRun{
+				ID: retryID, TaskID: run.TaskID, TaskName: run.TaskName, TaskType: run.TaskType,
+				Trigger: model.TriggerRetry, Attempt: run.Attempt + 1, RetryOfRunID: &run.ID,
+				ScheduledAt: now, DispatchWhenDisabled: run.DispatchWhenDisabled,
+				ConfigSnapshot: run.ConfigSnapshot, CreatedAt: now,
+			}
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 || runs[0].Status != model.RunInterrupted || queued != 1 {
+		t.Fatalf("runs=%+v queued=%d", runs, queued)
+	}
+	gotRetry, err := st.GetRun(ctx, retryID)
+	if err != nil || gotRetry.Status != model.RunQueued || gotRetry.Attempt != 2 {
+		t.Fatalf("retry=%+v err=%v", gotRetry, err)
+	}
+}
+
 func TestRetryAllowedForExhaustedOnce(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
@@ -306,6 +349,83 @@ func TestTaskCRUDAndOptimisticUpdate(t *testing.T) {
 	page, err := st.ListTasks(ctx, TaskFilter{Page: 1, PageSize: 10})
 	if err != nil || page.Total != 1 {
 		t.Fatalf("list: %+v err=%v", page, err)
+	}
+}
+
+func TestFinishRunWithRetryAtomic(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	task := newTestTask(t, now.Add(time.Minute))
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	run := newRun(t, task, now)
+	if err := st.CreateManualRun(ctx, run, 0, 100); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := st.ClaimNextRun(ctx, now)
+	if err != nil || claimed == nil {
+		t.Fatalf("claim: run=%+v err=%v", claimed, err)
+	}
+	retry := newRun(t, task, now)
+	retry.Trigger = model.TriggerRetry
+	retry.Attempt = 2
+	retry.RetryOfRunID = &run.ID
+	finish := RunFinish{
+		Status: model.RunFailed, FinishedAt: now, DurationMS: 1, Error: "boom",
+		LogPath: "2026/12/13/x.log", LogSize: 10,
+	}
+	status, queued, err := st.FinishRunWithRetry(ctx, run.ID, finish, retry, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != model.RunFailed || !queued {
+		t.Fatalf("status=%s queued=%v", status, queued)
+	}
+	gotRun, err := st.GetRun(ctx, run.ID)
+	if err != nil || gotRun.Status != model.RunFailed {
+		t.Fatalf("run = %+v err=%v", gotRun, err)
+	}
+	gotRetry, err := st.GetRun(ctx, retry.ID)
+	if err != nil || gotRetry.Status != model.RunQueued || gotRetry.Attempt != 2 {
+		t.Fatalf("retry = %+v err=%v", gotRetry, err)
+	}
+}
+
+func TestFinishRunWithRetryRespectsCancel(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	task := newTestTask(t, now.Add(time.Minute))
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	run := newRun(t, task, now)
+	if err := st.CreateManualRun(ctx, run, 0, 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNextRun(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RequestCancel(ctx, run.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	retry := newRun(t, task, now)
+	retry.Trigger = model.TriggerRetry
+	retry.Attempt = 2
+	retry.RetryOfRunID = &run.ID
+	status, queued, err := st.FinishRunWithRetry(ctx, run.ID, RunFinish{
+		Status: model.RunFailed, FinishedAt: now, DurationMS: 1,
+	}, retry, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != model.RunCanceled || queued {
+		t.Fatalf("status=%s queued=%v, want canceled without retry", status, queued)
+	}
+	if _, err := st.GetRun(ctx, retry.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("retry run should not exist, err=%v", err)
 	}
 }
 

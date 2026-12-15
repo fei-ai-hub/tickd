@@ -22,7 +22,7 @@
         <summary>忘记密码？</summary>
         <p class="muted">在部署主机上把对应账号的 <code>TICKD_ADMIN_PASSWORD</code> / <code>TICKD_OPERATOR_PASSWORD</code>（或对应的 <code>_FILE</code>）改成新的临时密码，然后重启 tickd。用临时密码登录后会被要求立即设置自己的新密码。</p>
       </details>
-      <p id="login-error" class="error" hidden></p>
+      <p id="login-error" class="error" role="alert" hidden></p>
     </form>
   </div>
 
@@ -43,7 +43,7 @@
         <button id="password-cancel" class="ghost" type="button" hidden>返回</button>
         <button id="password-logout" class="ghost" type="button" hidden>退出登录</button>
       </div>
-      <p id="password-error" class="error" hidden></p>
+      <p id="password-error" class="error" role="alert" hidden></p>
     </form>
   </div>
 
@@ -51,10 +51,10 @@
     <header class="topbar">
       <div class="topbar-left">
         <div class="brand">tickd</div>
-        <nav class="tabs" aria-label="主导航">
-          <button id="tab-tasks" class="tab active" type="button">任务</button>
-          <button id="tab-runs" class="tab" type="button">运行记录</button>
-          <button id="tab-checkins" class="tab" type="button" hidden>签到</button>
+        <nav class="tabs" role="tablist" aria-label="主导航">
+          <button id="tab-tasks" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="view-tasks">任务</button>
+          <button id="tab-runs" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-runs">运行记录</button>
+          <button id="tab-checkins" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-checkins" hidden>签到</button>
         </nav>
       </div>
       <div class="topbar-right">
@@ -65,7 +65,7 @@
     </header>
 
     <main class="page">
-      <section id="view-tasks">
+      <section id="view-tasks" role="tabpanel" aria-labelledby="tab-tasks">
         <div class="section-head">
           <div>
             <h1>任务</h1>
@@ -159,7 +159,7 @@
               <label for="task-config">执行配置（JSON）</label>
               <textarea id="task-config" rows="7" spellcheck="false"></textarea>
             </div>
-            <p id="task-form-error" class="error span-2" hidden></p>
+            <p id="task-form-error" class="error span-2" role="alert" hidden></p>
             <div class="actions span-2">
               <button type="submit" class="primary">保存</button>
               <button id="task-form-cancel-2" class="ghost" type="button">取消</button>
@@ -203,7 +203,7 @@
         </div>
       </section>
 
-      <section id="view-checkins" hidden>
+      <section id="view-checkins" role="tabpanel" aria-labelledby="tab-checkins" hidden>
         <div class="section-head">
           <div>
             <h1>每日签到</h1>
@@ -214,12 +214,12 @@
           </div>
         </div>
 
-        <p id="checkins-error" class="error" hidden></p>
+        <p id="checkins-error" class="error" role="alert" hidden></p>
         <div id="checkins-list" class="checkin-list"></div>
         <p id="checkins-empty" class="empty" hidden>没有发现签到插件。请将插件目录放入 TICKD_CHECKIN_DIR。</p>
       </section>
 
-      <section id="view-runs" hidden>
+      <section id="view-runs" role="tabpanel" aria-labelledby="tab-runs" hidden>
         <div class="section-head">
           <div>
             <h1>运行记录</h1>
@@ -283,7 +283,7 @@
         </div>
       </section>
     </main>
-    <div id="toast" class="toast" hidden></div>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   </div>
 
   <script src="/ui/app.js" defer></script>

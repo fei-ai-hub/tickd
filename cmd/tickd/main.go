@@ -79,6 +79,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("sync web credentials: %w", err)
 	}
+	// The raw bootstrap passwords are only needed during Sync.
+	cfg.AdminBootstrapPassword = ""
+	cfg.OperatorBootstrapPassword = ""
 	for _, role := range syncResult.Seeded {
 		logger.Info("web credential initialized; password change required on first login", "role", role)
 	}

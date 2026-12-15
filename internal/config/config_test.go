@@ -1,7 +1,6 @@
 package config
 
 import (
-	"crypto/sha256"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,8 +80,11 @@ func TestLoadPasswordCredentials(t *testing.T) {
 	if err := bcrypt.CompareHashAndPassword(cfg.AdminPasswordHash, []byte("strong-password-123")); err != nil {
 		t.Fatalf("admin password hash does not match: %v", err)
 	}
-	if got, want := cfg.AdminPasswordFingerprint, sha256.Sum256([]byte("strong-password-123")); got != want {
-		t.Fatalf("admin password fingerprint = %x, want %x", got, want)
+	if cfg.AdminBootstrapPassword != "strong-password-123" {
+		t.Fatalf("admin bootstrap password mismatch")
+	}
+	if cfg.OperatorBootstrapPassword != "strong-password-456" {
+		t.Fatalf("operator bootstrap password mismatch")
 	}
 	if err := bcrypt.CompareHashAndPassword(cfg.OperatorPasswordHash, []byte("strong-password-456")); err != nil {
 		t.Fatalf("operator password hash does not match: %v", err)
@@ -103,6 +105,26 @@ func TestLoadReadsPasswordFile(t *testing.T) {
 	}
 	if err := bcrypt.CompareHashAndPassword(cfg.AdminPasswordHash, []byte("strong-password-123")); err != nil {
 		t.Fatalf("password hash does not match file content: %v", err)
+	}
+}
+
+func TestLoadAlertWebhookRequiresHTTPSForNonLoopback(t *testing.T) {
+	setBaseEnv(t)
+	t.Setenv("TICKD_ALERT_WEBHOOK_URL", "http://alerts.example.com/hook")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected non-loopback http alert URL to be rejected")
+	}
+	t.Setenv("TICKD_ALERT_ALLOW_INSECURE_HTTP", "true")
+	if _, err := Load(); err != nil {
+		t.Fatalf("explicit insecure opt-in should allow http: %v", err)
+	}
+}
+
+func TestLoadAlertWebhookAllowsLoopbackHTTP(t *testing.T) {
+	setBaseEnv(t)
+	t.Setenv("TICKD_ALERT_WEBHOOK_URL", "http://127.0.0.1:9000/hook")
+	if _, err := Load(); err != nil {
+		t.Fatalf("loopback http alert URL should be allowed: %v", err)
 	}
 }
 

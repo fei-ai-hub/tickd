@@ -194,7 +194,7 @@ API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权�
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `TICKD_ADMIN_KEY` | 必填（Compose） | API 客户端管理员密钥，至少 32 字符 |
+| `TICKD_ADMIN_KEY` | 与 `TICKD_ADMIN_KEY_FILE` 二选一 | API 客户端管理员密钥，至少 32 字符 |
 | `TICKD_ADMIN_KEY_FILE` | 与 key 二选一 | 管理员 API 密钥文件，文件必须可被容器 UID 10001 读取 |
 | `TICKD_OPERATOR_KEY` | 空 | API 客户端运维密钥，可选 |
 | `TICKD_ADMIN_USERNAME` | `admin` | Web UI 管理员用户名 |
@@ -212,7 +212,8 @@ API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权�
 | `TICKD_HTTP_ADDR` | `127.0.0.1:8080` | HTTP 监听地址；Compose 内为 `:8080` |
 | `TICKD_CHECKIN_DIR` | `./checkins` | 签到插件目录；Compose 内为 `/data/jobs/checkins` |
 | `TICKD_RETENTION_DAYS` | `30` | 运行记录保留天数；`0` 仅按每任务上限清理 |
-| `TICKD_ALERT_WEBHOOK_URL` | 空 | 告警 Webhook |
+| `TICKD_ALERT_WEBHOOK_URL` | 空 | 告警 Webhook；非 loopback 地址默认必须使用 HTTPS |
+| `TICKD_ALERT_ALLOW_INSECURE_HTTP` | `false` | 允许非 loopback 的 HTTP 告警 Webhook；默认只允许 HTTPS 或 loopback HTTP |
 | `TICKD_HTTP_ALLOWED_HOSTS` | 空 | HTTP 任务域名白名单 |
 | `TICKD_TRUSTED_PROXIES` | 空 | 可信反向代理 CIDR；反代部署时必须配置 |
 | `TICKD_AUTH_FAILURE_LIMIT` | `10` | 每 IP 每分钟认证失败上限 |

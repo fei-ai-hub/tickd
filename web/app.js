@@ -337,8 +337,10 @@
     try {
       await api('/session', { method: 'DELETE' });
     } catch (err) {
-      // The session may already be gone; the UI still returns to login.
-      if (err.message !== 'unauthorized') console.error(err);
+      if (err.message !== 'unauthorized') {
+        toast('退出登录失败：' + err.message, true);
+        return;
+      }
     }
     showLogin('');
   }
@@ -395,6 +397,9 @@
     $('tab-tasks').classList.toggle('active', view === 'tasks');
     $('tab-runs').classList.toggle('active', view === 'runs');
     $('tab-checkins').classList.toggle('active', view === 'checkins');
+    $('tab-tasks').setAttribute('aria-selected', view === 'tasks' ? 'true' : 'false');
+    $('tab-runs').setAttribute('aria-selected', view === 'runs' ? 'true' : 'false');
+    $('tab-checkins').setAttribute('aria-selected', view === 'checkins' ? 'true' : 'false');
     $('view-tasks').hidden = view !== 'tasks';
     $('view-runs').hidden = view !== 'runs';
     $('view-checkins').hidden = view !== 'checkins';

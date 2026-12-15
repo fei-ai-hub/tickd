@@ -81,11 +81,11 @@ func bindJSON(c *gin.Context, dst any) error {
 		if errors.As(err, &maxBytes) {
 			return maxBytes
 		}
-		return &service.ValidationError{Field: "body", Message: "invalid JSON body: " + err.Error(), Code: "invalid_request"}
+		return &service.ValidationError{Field: "body", Message: "invalid JSON body", Code: "invalid_request"}
 	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return &service.ValidationError{Field: "body", Message: "invalid JSON body: unexpected trailing data", Code: "invalid_request"}
+		return &service.ValidationError{Field: "body", Message: "invalid JSON body", Code: "invalid_request"}
 	}
 	return nil
 }

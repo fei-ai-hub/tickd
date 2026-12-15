@@ -9,7 +9,9 @@
 //   cd scripts && npm install && npx playwright install chromium
 
 import assert from 'node:assert/strict';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { chromium } from 'playwright';
 
 const base = (process.env.TICKD_UI_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
@@ -18,7 +20,7 @@ const adminUsername = process.env.TICKD_ADMIN_USERNAME || 'admin';
 const adminPassword = process.env.TICKD_ADMIN_PASSWORD || '';
 const operatorUsername = process.env.TICKD_OPERATOR_USERNAME || 'operator';
 const operatorPassword = process.env.TICKD_OPERATOR_PASSWORD || '';
-const screenshotDir = process.env.UI_TEST_SCREENSHOT_DIR || '/tmp/tickd-ui-test';
+const screenshotDir = process.env.UI_TEST_SCREENSHOT_DIR || await mkdtemp(join(tmpdir(), 'tickd-ui-test-'));
 const headless = process.env.UI_TEST_HEADLESS !== 'false';
 
 if (!adminKey) {
@@ -278,12 +280,14 @@ try {
     assert.equal(await operatorRow.getByRole('button', { name: '删除', exact: true }).count(), 0);
   }
 
-  await mkdir(screenshotDir, { recursive: true });
+  await mkdir(screenshotDir, { recursive: true, mode: 0o700 });
+  await chmod(screenshotDir, 0o700).catch(() => {});
   await page.screenshot({ path: `${screenshotDir}/ui-final.png`, fullPage: true });
   assert.deepEqual(pageErrors, [], `browser errors: ${pageErrors.join('\n')}`);
   console.log(`UI E2E passed: task=${taskName} run=${run.run_id}`);
 } catch (err) {
-  await mkdir(screenshotDir, { recursive: true });
+  await mkdir(screenshotDir, { recursive: true, mode: 0o700 });
+  await chmod(screenshotDir, 0o700).catch(() => {});
   await page.screenshot({ path: `${screenshotDir}/ui-failure.png`, fullPage: true }).catch(() => {});
   await writeFile(`${screenshotDir}/ui-failure.txt`, `${err.stack || err}\n`);
   throw err;

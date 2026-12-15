@@ -165,9 +165,31 @@ func (r *Runner) runWorker(run *model.TaskRun) {
 			err := fmt.Errorf("panic: %v", rec)
 			r.logger.Error("run panicked", "run_id", run.ID, "task_id", run.TaskID,
 				"panic", rec, "stack", string(stack))
+			var logSize int64
+			var truncated bool
+			if run.LogPath != "" {
+				if full, err := logfile.Resolve(r.cfg.LogDir, run.LogPath); err == nil {
+					if file, err := os.OpenFile(full, os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+						fmt.Fprintf(file, "[tickd] run panic: %v\n", rec)
+						_ = file.Close()
+					}
+					if info, err := os.Stat(full); err == nil {
+						logSize = info.Size()
+						truncated = logSize >= r.cfg.LogMaxBytes
+					}
+				}
+			}
+			duration := int64(0)
+			if run.StartedAt != nil {
+				duration = now.Sub(*run.StartedAt).Milliseconds()
+				if duration < 0 {
+					duration = 0
+				}
+			}
 			finish := store.RunFinish{
-				Status: model.RunFailed, FinishedAt: now, DurationMS: 0,
+				Status: model.RunFailed, FinishedAt: now, DurationMS: duration,
 				Error: truncate(err.Error(), 4096), Reason: "panic", LogPath: run.LogPath,
+				LogSize: logSize, LogTruncated: truncated,
 			}
 			actual, finishErr := r.store.FinishRun(context.Background(), run.ID, finish)
 			if finishErr != nil {
@@ -175,7 +197,7 @@ func (r *Runner) runWorker(run *model.TaskRun) {
 				return
 			}
 			if r.metrics != nil {
-				r.metrics.ObserveRun(string(actual), string(run.TaskType), 0)
+				r.metrics.ObserveRun(string(actual), string(run.TaskType), time.Duration(duration)*time.Millisecond)
 			}
 			if actual != model.RunCanceled {
 				r.maybeAlert(run, actual, executor.Result{Err: err}, finish, run.LogPath)
@@ -304,8 +326,11 @@ func (r *Runner) execute(run *model.TaskRun) {
 		LogSize:      writer.Written(),
 		LogTruncated: writer.Truncated(),
 	}
-	if actual, err := r.store.FinishRun(context.Background(), run.ID, finish); err != nil {
-		r.logger.Error("finish run", "run_id", run.ID, "error", err)
+	retry := r.buildRetry(run, &snapshot, result, status)
+	actual, retryQueued, finishErr := r.store.FinishRunWithRetry(
+		context.Background(), run.ID, finish, retry, r.cfg.MaxQueue)
+	if finishErr != nil {
+		r.logger.Error("finish run", "run_id", run.ID, "error", finishErr)
 	} else {
 		status = actual
 	}
@@ -313,14 +338,22 @@ func (r *Runner) execute(run *model.TaskRun) {
 		r.logger.Warn("close run log", "run_id", run.ID, "error", err)
 	}
 	file = nil
+	if finishErr != nil {
+		return
+	}
 	if r.metrics != nil {
 		r.metrics.ObserveRun(string(status), string(run.TaskType), duration)
 	}
 	r.logger.Info("run finished", "run_id", run.ID, "task_id", run.TaskID,
 		"task", run.TaskName, "status", status, "attempt", run.Attempt, "duration_ms", duration.Milliseconds())
 
-	retried := r.maybeRetry(run, &snapshot, result, status)
-	if !retried {
+	if retryQueued {
+		r.Wake()
+		r.logger.Info("retry queued", "run_id", retry.ID, "retry_of", run.ID, "attempt", retry.Attempt)
+	} else {
+		if retry != nil {
+			r.logger.Info("retry not queued", "run_id", retry.ID, "retry_of", run.ID, "attempt", retry.Attempt)
+		}
 		r.maybeAlert(run, status, result, finish, relPath)
 	}
 }
@@ -376,20 +409,20 @@ func (r *Runner) finish(run *model.TaskRun, status model.RunStatus, start, end t
 	r.maybeAlert(run, status, executor.Result{ExitCode: exitCode, HTTPStatus: httpStatus, Err: err}, finish, relPath)
 }
 
-func (r *Runner) maybeRetry(run *model.TaskRun, snapshot *model.RunSnapshot, result executor.Result,
-	status model.RunStatus) bool {
+func (r *Runner) buildRetry(run *model.TaskRun, snapshot *model.RunSnapshot, result executor.Result,
+	status model.RunStatus) *model.TaskRun {
 	if status != model.RunFailed && status != model.RunTimedOut {
-		return false
+		return nil
 	}
 	if status == model.RunFailed && !result.Retryable {
-		return false
+		return nil
 	}
 	if run.Attempt >= snapshot.MaxAttempts {
-		return false
+		return nil
 	}
 	backoff := retryBackoff(snapshot.RetryBackoffSeconds, run.Attempt)
 	now := r.clock.Now().UTC()
-	retry := &model.TaskRun{
+	return &model.TaskRun{
 		ID:                   newID(),
 		TaskID:               run.TaskID,
 		TaskName:             run.TaskName,
@@ -402,17 +435,6 @@ func (r *Runner) maybeRetry(run *model.TaskRun, snapshot *model.RunSnapshot, res
 		ConfigSnapshot:       run.ConfigSnapshot,
 		CreatedAt:            now,
 	}
-	created, retryStatus, err := r.store.CreateRetryRun(context.Background(), retry, r.cfg.MaxQueue)
-	if err != nil {
-		r.logger.Error("schedule retry", "run_id", run.ID, "error", err)
-		return false
-	}
-	if created && retryStatus == model.RunQueued {
-		r.Wake()
-		r.logger.Info("retry queued", "run_id", retry.ID, "retry_of", run.ID, "attempt", retry.Attempt, "delay", backoff)
-		return true
-	}
-	return false
 }
 
 func (r *Runner) maybeAlert(run *model.TaskRun, status model.RunStatus, result executor.Result,

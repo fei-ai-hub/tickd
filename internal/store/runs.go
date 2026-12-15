@@ -37,6 +37,20 @@ func (s *SQLiteStore) GetRun(ctx context.Context, id string) (*model.TaskRun, er
 	return run, err
 }
 
+// LatestRunForTask returns the newest run for a task, or nil when none exists.
+func (s *SQLiteStore) LatestRunForTask(ctx context.Context, taskID string) (*model.TaskRun, error) {
+	row := s.db.QueryRowContext(ctx, runSummarySelect+`
+		WHERE task_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`, taskID)
+	run, err := scanRunSummary(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("latest run for task: %w", err)
+	}
+	return run, nil
+}
+
 // ListRuns returns a paginated run listing.
 func (s *SQLiteStore) ListRuns(ctx context.Context, filter RunFilter) (Page[model.TaskRun], error) {
 	filter.Page, filter.PageSize = normalizePage(filter.Page, filter.PageSize)
@@ -239,29 +253,42 @@ func (s *SQLiteStore) CreateRetryRun(ctx context.Context, run *model.TaskRun, ma
 	if err != nil {
 		return false, "", fmt.Errorf("begin retry run: %w", err)
 	}
+	created, status, err := queueRetryTx(ctx, tx, run, maxQueue)
+	if err != nil {
+		tx.Rollback()
+		return false, "", err
+	}
+	if !created {
+		tx.Rollback()
+		return false, "", nil
+	}
+	if err := tx.Commit(); err != nil {
+		return false, "", fmt.Errorf("commit retry run: %w", err)
+	}
+	return true, status, nil
+}
+
+// queueRetryTx inserts a retry run into an existing transaction. It returns
+// created=false when the task is deleted, paused or disabled.
+func queueRetryTx(ctx context.Context, tx *sql.Tx, run *model.TaskRun, maxQueue int) (bool, model.RunStatus, error) {
 	var enabled, paused int
 	var deletedAt sql.NullInt64
-	err = tx.QueryRowContext(ctx,
+	err := tx.QueryRowContext(ctx,
 		`SELECT enabled, paused, deleted_at FROM tasks WHERE id = ?`, run.TaskID).Scan(&enabled, &paused, &deletedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		tx.Rollback()
 		return false, "", nil
 	}
 	if err != nil {
-		tx.Rollback()
 		return false, "", fmt.Errorf("load task for retry: %w", err)
 	}
 	if deletedAt.Valid || paused == 1 {
-		tx.Rollback()
 		return false, "", nil
 	}
 	if enabled == 0 && !run.DispatchWhenDisabled {
-		tx.Rollback()
 		return false, "", nil
 	}
 	queued, err := countQueuedTx(ctx, tx)
 	if err != nil {
-		tx.Rollback()
 		return false, "", err
 	}
 	if queued >= maxQueue {
@@ -273,11 +300,7 @@ func (s *SQLiteStore) CreateRetryRun(ctx context.Context, run *model.TaskRun, ma
 		run.Status = model.RunQueued
 	}
 	if err := insertRunTx(ctx, tx, run); err != nil {
-		tx.Rollback()
 		return false, "", err
-	}
-	if err := tx.Commit(); err != nil {
-		return false, "", fmt.Errorf("commit retry run: %w", err)
 	}
 	return true, run.Status, nil
 }
@@ -397,10 +420,12 @@ func (s *SQLiteStore) SetRunLogPath(ctx context.Context, runID, path string) err
 	return nil
 }
 
-// FinishRun writes the terminal state of a running attempt. A pending cancel
-// request wins over the executor result.
-func (s *SQLiteStore) FinishRun(ctx context.Context, runID string, finish RunFinish) (model.RunStatus, error) {
-	row := s.db.QueryRowContext(ctx, `
+type rowQueryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func finishRunTx(ctx context.Context, q rowQueryer, runID string, finish RunFinish) (model.RunStatus, error) {
+	row := q.QueryRowContext(ctx, `
 		UPDATE task_runs SET
 			status = CASE WHEN cancel_requested = 1 THEN 'canceled' ELSE ? END,
 			reason = CASE WHEN cancel_requested = 1 THEN 'manual_cancel' ELSE ? END,
@@ -421,6 +446,41 @@ func (s *SQLiteStore) FinishRun(ctx context.Context, runID string, finish RunFin
 		return "", fmt.Errorf("finish run: %w", err)
 	}
 	return model.RunStatus(actual), nil
+}
+
+// FinishRun writes the terminal state of a running attempt. A pending cancel
+// request wins over the executor result.
+func (s *SQLiteStore) FinishRun(ctx context.Context, runID string, finish RunFinish) (model.RunStatus, error) {
+	return finishRunTx(ctx, s.db, runID, finish)
+}
+
+// FinishRunWithRetry writes the terminal state and optionally inserts the
+// retry run in the same transaction. retryQueued reports whether the retry was
+// actually queued (a skipped retry still gets a run row when the queue is full).
+func (s *SQLiteStore) FinishRunWithRetry(ctx context.Context, runID string, finish RunFinish,
+	retry *model.TaskRun, maxQueue int) (model.RunStatus, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", false, fmt.Errorf("begin finish run: %w", err)
+	}
+	status, err := finishRunTx(ctx, tx, runID, finish)
+	if err != nil {
+		tx.Rollback()
+		return "", false, err
+	}
+	retryQueued := false
+	if retry != nil && (status == model.RunFailed || status == model.RunTimedOut) {
+		created, retryStatus, err := queueRetryTx(ctx, tx, retry, maxQueue)
+		if err != nil {
+			tx.Rollback()
+			return "", false, err
+		}
+		retryQueued = created && retryStatus == model.RunQueued
+	}
+	if err := tx.Commit(); err != nil {
+		return "", false, fmt.Errorf("commit finish run: %w", err)
+	}
+	return status, retryQueued, nil
 }
 
 // RequestCancel cancels a queued run or requests cancellation of a running one.
@@ -462,33 +522,40 @@ func (s *SQLiteStore) RequestCancel(ctx context.Context, runID string, now time.
 	}
 }
 
-// RecoverRunning marks runs left running by a previous process as interrupted
-// and returns them for optional idempotent retry scheduling.
+// RecoverRunning marks runs left running by a previous process as interrupted.
 func (s *SQLiteStore) RecoverRunning(ctx context.Context, now time.Time) ([]model.TaskRun, error) {
+	runs, _, err := s.RecoverRunningWithRetries(ctx, now, 0, nil)
+	return runs, err
+}
+
+// RecoverRunningWithRetries marks interrupted runs and, when retryFor is
+// provided, creates eligible retry runs in the same transaction.
+func (s *SQLiteStore) RecoverRunningWithRetries(ctx context.Context, now time.Time, maxQueue int,
+	retryFor func(*model.TaskRun, time.Time) *model.TaskRun) ([]model.TaskRun, int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, fmt.Errorf("begin recovery: %w", err)
+		return nil, 0, fmt.Errorf("begin recovery: %w", err)
 	}
 	defer tx.Rollback()
 
 	rows, err := tx.QueryContext(ctx, runSelect+` WHERE status = 'running'`)
 	if err != nil {
-		return nil, fmt.Errorf("list running runs: %w", err)
+		return nil, 0, fmt.Errorf("list running runs: %w", err)
 	}
 	var runs []model.TaskRun
 	for rows.Next() {
 		run, err := scanRun(rows)
 		if err != nil {
 			rows.Close()
-			return nil, fmt.Errorf("scan running run: %w", err)
+			return nil, 0, fmt.Errorf("scan running run: %w", err)
 		}
 		runs = append(runs, *run)
 	}
 	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf("close running runs: %w", err)
+		return nil, 0, fmt.Errorf("close running runs: %w", err)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list running runs: %w", err)
+		return nil, 0, fmt.Errorf("list running runs: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE task_runs
@@ -498,21 +565,51 @@ func (s *SQLiteStore) RecoverRunning(ctx context.Context, now time.Time) ([]mode
 		    finished_at = ?,
 		    duration_ms = CASE WHEN started_at IS NULL THEN 0 ELSE ? - started_at END
 		WHERE status = 'running'`, timeToMillis(now), timeToMillis(now)); err != nil {
-		return nil, fmt.Errorf("mark interrupted runs: %w", err)
+		return nil, 0, fmt.Errorf("mark interrupted runs: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit recovery: %w", err)
-	}
+	finishedAt := now
 	for i := range runs {
+		runs[i].FinishedAt = &finishedAt
+		if runs[i].StartedAt != nil {
+			runs[i].DurationMS = now.Sub(*runs[i].StartedAt).Milliseconds()
+			if runs[i].DurationMS < 0 {
+				runs[i].DurationMS = 0
+			}
+		} else {
+			runs[i].DurationMS = 0
+		}
 		if runs[i].CancelRequested {
 			runs[i].Status = model.RunCanceled
 			runs[i].Reason = "manual_cancel"
+			runs[i].Error = "canceled by user"
 		} else {
 			runs[i].Status = model.RunInterrupted
 			runs[i].Reason = "process_restart"
 		}
 	}
-	return runs, nil
+	queuedRetries := 0
+	if retryFor != nil {
+		for i := range runs {
+			if runs[i].CancelRequested {
+				continue
+			}
+			retry := retryFor(&runs[i], now)
+			if retry == nil {
+				continue
+			}
+			created, status, err := queueRetryTx(ctx, tx, retry, maxQueue)
+			if err != nil {
+				return nil, 0, fmt.Errorf("schedule recovery retry: %w", err)
+			}
+			if created && status == model.RunQueued {
+				queuedRetries++
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, fmt.Errorf("commit recovery: %w", err)
+	}
+	return runs, queuedRetries, nil
 }
 
 // MarkRunningInterrupted records runs still running at shutdown as interrupted.

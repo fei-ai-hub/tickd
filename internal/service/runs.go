@@ -72,9 +72,36 @@ func (s *Service) Ready(ctx context.Context) error {
 // schedules retries for tasks explicitly marked idempotent.
 func (s *Service) RecoverInterrupted(ctx context.Context) (int, error) {
 	now := s.clock.Now().UTC()
-	runs, err := s.store.RecoverRunning(ctx, now)
+	retryFor := func(run *model.TaskRun, now time.Time) *model.TaskRun {
+		var snapshot model.RunSnapshot
+		if err := json.Unmarshal(run.ConfigSnapshot, &snapshot); err != nil {
+			s.logger.Error("decode interrupted run snapshot", "run_id", run.ID, "error", err)
+			return nil
+		}
+		if !snapshot.Idempotent || run.Attempt >= snapshot.MaxAttempts {
+			return nil
+		}
+		return &model.TaskRun{
+			ID:                   newID(),
+			TaskID:               run.TaskID,
+			TaskName:             run.TaskName,
+			TaskType:             run.TaskType,
+			Trigger:              model.TriggerRetry,
+			Attempt:              run.Attempt + 1,
+			RetryOfRunID:         &run.ID,
+			ScheduledAt:          now,
+			DispatchWhenDisabled: run.DispatchWhenDisabled,
+			ConfigSnapshot:       run.ConfigSnapshot,
+			CreatedAt:            now,
+		}
+	}
+	runs, queuedRetries, err := s.store.RecoverRunningWithRetries(ctx, now, s.cfg.MaxQueue, retryFor)
 	if err != nil {
 		return 0, err
+	}
+	if queuedRetries > 0 {
+		s.logger.Info("scheduled recovery retries", "count", queuedRetries)
+		s.wakeDispatcher()
 	}
 	for i := range runs {
 		run := runs[i]
@@ -88,35 +115,6 @@ func (s *Service) RecoverInterrupted(ctx context.Context) (int, error) {
 			s.alerts.Enqueue(alert.NewPayload("run_interrupted", run.TaskID, run.TaskName,
 				string(run.TaskType), run.ID, string(model.RunInterrupted), run.Attempt,
 				run.ExitCode, run.HTTPStatus, run.DurationMS, run.Misfire, s.cfg.LogDir, run.LogPath))
-		}
-		var snapshot model.RunSnapshot
-		if err := json.Unmarshal(run.ConfigSnapshot, &snapshot); err != nil {
-			s.logger.Error("decode interrupted run snapshot", "run_id", run.ID, "error", err)
-			continue
-		}
-		if !snapshot.Idempotent || run.Attempt >= snapshot.MaxAttempts {
-			continue
-		}
-		retryRun := &model.TaskRun{
-			ID:                   newID(),
-			TaskID:               run.TaskID,
-			TaskName:             run.TaskName,
-			TaskType:             run.TaskType,
-			Trigger:              model.TriggerRetry,
-			Attempt:              run.Attempt + 1,
-			RetryOfRunID:         &run.ID,
-			ScheduledAt:          now,
-			DispatchWhenDisabled: run.DispatchWhenDisabled,
-			ConfigSnapshot:       run.ConfigSnapshot,
-			CreatedAt:            now,
-		}
-		created, status, err := s.store.CreateRetryRun(ctx, retryRun, s.cfg.MaxQueue)
-		if err != nil {
-			s.logger.Error("schedule recovery retry", "run_id", run.ID, "error", err)
-			continue
-		}
-		if created && status == model.RunQueued {
-			s.wakeDispatcher()
 		}
 	}
 	return len(runs), nil

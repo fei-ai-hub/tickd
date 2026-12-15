@@ -254,10 +254,11 @@ func (s *Service) SaveCheckin(ctx context.Context, pluginID string, input Checki
 	timeout := plugin.TimeoutSeconds
 
 	if task == nil {
+		now := s.clock.Now().UTC()
 		idempotent := true
 		concurrency := model.ConcurrencyForbid
 		misfire := model.MisfireRunOnce
-		task, err = s.CreateTask(ctx, CreateTaskInput{
+		created, err := s.buildTask(CreateTaskInput{
 			Name:        checkinTaskName(plugin.ID),
 			Description: description,
 			Type:        model.TaskTypeShell,
@@ -271,24 +272,23 @@ func (s *Service) SaveCheckin(ctx context.Context, pluginID string, input Checki
 			ConcurrencyPolicy: &concurrency,
 			MisfirePolicy:     &misfire,
 			Idempotent:        &idempotent,
-		})
+		}, now)
 		if err != nil {
 			cleanupSecrets()
 			return nil, err
 		}
-		now := s.clock.Now().UTC()
-		if err := s.store.SaveCheckinSite(ctx, &model.CheckinSite{
+		if err := s.store.CreateTaskWithCheckinSite(ctx, created, &model.CheckinSite{
 			PluginID:  plugin.ID,
-			TaskID:    task.ID,
+			TaskID:    created.ID,
 			CreatedAt: now,
 			UpdatedAt: now,
 		}); err != nil {
-			if delErr := s.DeleteTask(ctx, task.ID); delErr != nil {
-				s.logger.Error("cleanup checkin task after mapping failure", "task_id", task.ID, "error", delErr)
-			}
 			cleanupSecrets()
-			return nil, fmt.Errorf("save checkin mapping: %w", err)
+			return nil, fmt.Errorf("create checkin task: %w", err)
 		}
+		task = created
+		s.logger.Info("task created", "task_id", task.ID, "name", task.Name, "type", task.Type)
+		s.wakeDispatcher()
 	} else {
 		task, err = s.UpdateTask(ctx, task.ID, UpdateTaskInput{
 			Description:    &description,
@@ -410,16 +410,11 @@ func (s *Service) checkinView(ctx context.Context, plugin checkin.Plugin, task *
 		view.Values[field.Key] = value
 	}
 
-	runs, err := s.store.ListRuns(ctx, store.RunFilter{
-		TaskID:   task.ID,
-		Page:     1,
-		PageSize: 1,
-	})
+	run, err := s.store.LatestRunForTask(ctx, task.ID)
 	if err != nil {
-		return CheckinView{}, fmt.Errorf("load checkin runs: %w", err)
+		return CheckinView{}, fmt.Errorf("load checkin run: %w", err)
 	}
-	if len(runs.Items) > 0 {
-		run := runs.Items[0]
+	if run != nil {
 		view.LastRun = &CheckinLastRun{
 			ID:           run.ID,
 			Status:       string(run.Status),

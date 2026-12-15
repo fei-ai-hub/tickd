@@ -21,7 +21,20 @@ var taskNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$`)
 
 // CreateTask creates and validates a new task.
 func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (*model.Task, error) {
-	now := s.clock.Now().UTC()
+	task, err := s.buildTask(input, s.clock.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	if err := s.store.CreateTask(ctx, task); err != nil {
+		return nil, err
+	}
+	s.logger.Info("task created", "task_id", task.ID, "name", task.Name, "type", task.Type)
+	s.wakeDispatcher()
+	return task, nil
+}
+
+// buildTask constructs and validates a task without persisting it.
+func (s *Service) buildTask(input CreateTaskInput, now time.Time) (*model.Task, error) {
 	task := &model.Task{
 		ID:                  newID(),
 		Name:                strings.TrimSpace(input.Name),
@@ -82,11 +95,6 @@ func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (*model
 		return nil, err
 	}
 	task.NextRunAt = &next
-	if err := s.store.CreateTask(ctx, task); err != nil {
-		return nil, err
-	}
-	s.logger.Info("task created", "task_id", task.ID, "name", task.Name, "type", task.Type)
-	s.wakeDispatcher()
 	return task, nil
 }
 
@@ -201,9 +209,6 @@ func (s *Service) DeleteTask(ctx context.Context, id string) error {
 	now := s.clock.Now().UTC()
 	if err := s.store.SoftDeleteTask(ctx, id, now); err != nil {
 		return err
-	}
-	if err := s.store.DeleteCheckinSiteByTaskID(ctx, id); err != nil {
-		s.logger.Warn("remove checkin mapping after task delete", "task_id", id, "error", err)
 	}
 	s.logger.Info("task deleted", "task_id", id)
 	s.wakeDispatcher()

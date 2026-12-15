@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 
 	"tickd/internal/clock"
 	"tickd/internal/config"
+	"tickd/internal/model"
 	"tickd/internal/store"
 )
 
@@ -28,12 +30,12 @@ func testManager(t *testing.T) (*Manager, config.Config, context.Context) {
 	t.Cleanup(func() { _ = st.Close() })
 	clk := &clock.Fake{T: time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)}
 	cfg := config.Config{
-		AdminUsername:               "admin",
-		AdminPasswordHash:           hashPassword(t, bootstrapAdmin),
-		AdminPasswordFingerprint:    sha256.Sum256([]byte(bootstrapAdmin)),
-		OperatorUsername:            "operator",
-		OperatorPasswordHash:        hashPassword(t, bootstrapOperator),
-		OperatorPasswordFingerprint: sha256.Sum256([]byte(bootstrapOperator)),
+		AdminUsername:             "admin",
+		AdminPasswordHash:         hashPassword(t, bootstrapAdmin),
+		AdminBootstrapPassword:    bootstrapAdmin,
+		OperatorUsername:          "operator",
+		OperatorPasswordHash:      hashPassword(t, bootstrapOperator),
+		OperatorBootstrapPassword: bootstrapOperator,
 	}
 	return newManager(st, clk, bcrypt.MinCost), cfg, context.Background()
 }
@@ -129,7 +131,7 @@ func TestChangePasswordAndEnvironmentReset(t *testing.T) {
 	resetPassword := "environment-reset-password"
 	resetCfg := cfg
 	resetCfg.AdminPasswordHash = hashPassword(t, resetPassword)
-	resetCfg.AdminPasswordFingerprint = sha256.Sum256([]byte(resetPassword))
+	resetCfg.AdminBootstrapPassword = resetPassword
 	result, err = manager.Sync(ctx, resetCfg)
 	if err != nil {
 		t.Fatal(err)
@@ -165,6 +167,47 @@ func TestChangePasswordAndEnvironmentReset(t *testing.T) {
 	}
 }
 
+func TestSyncUpgradesLegacySHA256BootstrapFingerprint(t *testing.T) {
+	manager, cfg, ctx := testManager(t)
+	now := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	userPassword := "user-chosen-password"
+	legacyFingerprint := sha256.Sum256([]byte(bootstrapAdmin))
+	if err := manager.store.SaveUser(ctx, &model.User{
+		Role:              RoleAdmin,
+		Username:          "admin",
+		PasswordHash:      hashPassword(t, userPassword),
+		BootstrapHash:     fmt.Sprintf("%x", legacyFingerprint),
+		PasswordUpdatedAt: now,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := manager.Sync(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Reset) != 0 {
+		t.Fatalf("legacy fingerprint must not trigger reset: %+v", result)
+	}
+	if len(result.Seeded) != 1 || result.Seeded[0] != RoleOperator {
+		t.Fatalf("only the missing operator account should be seeded: %+v", result)
+	}
+	if _, err := manager.Authenticate(ctx, "admin", userPassword); err != nil {
+		t.Fatalf("user password must survive legacy upgrade: %v", err)
+	}
+	stored, err := manager.store.GetUserByRole(ctx, RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.BootstrapHash == fmt.Sprintf("%x", legacyFingerprint) {
+		t.Fatal("legacy bootstrap fingerprint should be upgraded")
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(stored.BootstrapHash), []byte(bootstrapAdmin)); err != nil {
+		t.Fatalf("upgraded bootstrap hash does not verify: %v", err)
+	}
+}
+
 func TestSyncDisablesAccountWhenPasswordUnset(t *testing.T) {
 	manager, cfg, ctx := testManager(t)
 	if _, err := manager.Sync(ctx, cfg); err != nil {
@@ -173,7 +216,7 @@ func TestSyncDisablesAccountWhenPasswordUnset(t *testing.T) {
 
 	adminOnly := cfg
 	adminOnly.OperatorPasswordHash = nil
-	adminOnly.OperatorPasswordFingerprint = [sha256.Size]byte{}
+	adminOnly.OperatorBootstrapPassword = ""
 	result, err := manager.Sync(ctx, adminOnly)
 	if err != nil {
 		t.Fatal(err)

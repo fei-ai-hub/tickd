@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"syscall"
 	"time"
@@ -20,6 +21,8 @@ const (
 	httpDialTimeout      = 10 * time.Second
 	maxRedirects         = 5
 )
+
+var errHTTPPolicy = errors.New("http policy violation")
 
 // HTTPExecutor performs an HTTP request and records a compact transcript.
 type HTTPExecutor struct {
@@ -34,15 +37,15 @@ func (e *HTTPExecutor) Execute(ctx context.Context, snapshot model.RunSnapshot, 
 	}
 	cfg := parsed.(HTTPConfig)
 
-	rawURL, err := ExpandEnvRefs(cfg.URL, LookupEnv)
+	rawURL, err := ExpandEnvRefs(cfg.URL, lookupHTTPEnv)
 	if err != nil {
 		return Result{Err: err}
 	}
-	headers, err := ExpandEnvMap(cfg.Headers, LookupEnv)
+	headers, err := ExpandEnvMap(cfg.Headers, lookupHTTPEnv)
 	if err != nil {
 		return Result{Err: err}
 	}
-	body, err := ExpandEnvRefs(cfg.Body, LookupEnv)
+	body, err := ExpandEnvRefs(cfg.Body, lookupHTTPEnv)
 	if err != nil {
 		return Result{Err: err}
 	}
@@ -76,10 +79,10 @@ func (e *HTTPExecutor) Execute(ctx context.Context, snapshot model.RunSnapshot, 
 			}
 			ip := net.ParseIP(host)
 			if ip == nil {
-				return fmt.Errorf("refusing to dial unresolved address %q", host)
+				return fmt.Errorf("%w: refusing to dial unresolved address %q", errHTTPPolicy, host)
 			}
 			if isDeniedIP(ip) {
-				return fmt.Errorf("refusing to connect to private or reserved address %s", ip)
+				return fmt.Errorf("%w: refusing to connect to private or reserved address %s", errHTTPPolicy, ip)
 			}
 			return nil
 		}
@@ -104,6 +107,9 @@ func (e *HTTPExecutor) Execute(ctx context.Context, snapshot model.RunSnapshot, 
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, errHTTPPolicy) {
+			return Result{Err: sanitizeHTTPError(err, u), Retryable: false}
+		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return Result{Err: err, Retryable: true}
 		}
@@ -149,19 +155,29 @@ func checkHTTPRedirect(req *http.Request, via []*http.Request, follow bool, allo
 		return http.ErrUseLastResponse
 	}
 	if len(via) > maxRedirects {
-		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+		return fmt.Errorf("%w: stopped after %d redirects", errHTTPPolicy, maxRedirects)
 	}
 	if len(via) == 0 {
-		return fmt.Errorf("redirect without previous request")
+		return fmt.Errorf("%w: redirect without previous request", errHTTPPolicy)
 	}
 	previous := via[len(via)-1].URL
 	if previous.Scheme == "https" && req.URL.Scheme == "http" {
-		return fmt.Errorf("refusing https to http redirect")
+		return fmt.Errorf("%w: refusing https to http redirect", errHTTPPolicy)
 	}
 	if !strings.EqualFold(previous.Host, req.URL.Host) {
-		return fmt.Errorf("refusing cross-host redirect")
+		return fmt.Errorf("%w: refusing cross-host redirect", errHTTPPolicy)
 	}
-	return validateURL(req.URL.String(), allowedHosts)
+	if err := validateURL(req.URL.String(), allowedHosts); err != nil {
+		return fmt.Errorf("%w: %v", errHTTPPolicy, err)
+	}
+	return nil
+}
+
+func lookupHTTPEnv(name string) (string, bool) {
+	if strings.HasPrefix(name, "TICKD_") {
+		return "", false
+	}
+	return os.LookupEnv(name)
 }
 
 func expectedStatus(status int, expected []int) bool {

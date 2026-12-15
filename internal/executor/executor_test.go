@@ -246,8 +246,28 @@ func TestHTTPExecutorRejectsCrossHostRedirect(t *testing.T) {
 	if result.Err == nil {
 		t.Fatal("expected cross-host redirect to be rejected")
 	}
+	if result.Retryable {
+		t.Fatal("cross-host redirect policy error must not be retryable")
+	}
 	if targetHit {
 		t.Fatal("cross-host redirect target was contacted")
+	}
+}
+
+func TestHTTPExecutorHidesReservedTICKDEnv(t *testing.T) {
+	t.Setenv("TICKD_TEST_SECRET", "super-secret")
+	exec := &HTTPExecutor{}
+	snap := snapshotFor(t, model.TaskTypeHTTP, HTTPConfig{
+		Method: "GET", URL: "http://127.0.0.1:1/${ENV:TICKD_TEST_SECRET}",
+		AllowPrivateNetworks: true,
+	})
+	var log bytes.Buffer
+	result := exec.Execute(context.Background(), snap, &log)
+	if result.Err == nil {
+		t.Fatal("expected reserved TICKD_ env expansion to fail")
+	}
+	if strings.Contains(result.Err.Error(), "super-secret") || strings.Contains(log.String(), "super-secret") {
+		t.Fatalf("reserved env leaked: err=%v log=%q", result.Err, log.String())
 	}
 }
 

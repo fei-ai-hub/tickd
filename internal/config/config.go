@@ -1,7 +1,6 @@
 package config
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"log/slog"
 	"math"
@@ -39,12 +38,12 @@ type Config struct {
 	// are bootstrap/reset passwords: after the first login the user must choose
 	// a new password, which is persisted in SQLite. Changing an environment
 	// password later resets the stored credential and forces another change.
-	AdminUsername               string
-	AdminPasswordHash           []byte
-	AdminPasswordFingerprint    [sha256.Size]byte
-	OperatorUsername            string
-	OperatorPasswordHash        []byte
-	OperatorPasswordFingerprint [sha256.Size]byte
+	AdminUsername             string
+	AdminPasswordHash         []byte
+	AdminBootstrapPassword    string
+	OperatorUsername          string
+	OperatorPasswordHash      []byte
+	OperatorBootstrapPassword string
 
 	LogLevel  slog.Level
 	LogFormat string
@@ -60,10 +59,11 @@ type Config struct {
 	MaxRunsPerTask  int
 	LogMaxBytes     int64
 
-	AlertWebhookURL    string
-	AlertWebhookSecret string
-	AlertTimeout       time.Duration
-	AlertOnInterrupted bool
+	AlertWebhookURL        string
+	AlertWebhookSecret     string
+	AlertAllowInsecureHTTP bool
+	AlertTimeout           time.Duration
+	AlertOnInterrupted     bool
 
 	RateLimitRPS     float64
 	RateLimitBurst   int
@@ -94,14 +94,14 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("TICKD_OPERATOR_KEY must differ from TICKD_ADMIN_KEY")
 	}
 
-	adminUsername, adminPasswordHash, adminPasswordFingerprint, err := loadPassword(
+	adminUsername, adminPasswordHash, adminBootstrapPassword, err := loadPassword(
 		"TICKD_ADMIN_USERNAME", "admin",
 		"TICKD_ADMIN_PASSWORD", "TICKD_ADMIN_PASSWORD_FILE",
 	)
 	if err != nil {
 		return Config{}, err
 	}
-	operatorUsername, operatorPasswordHash, operatorPasswordFingerprint, err := loadPassword(
+	operatorUsername, operatorPasswordHash, operatorBootstrapPassword, err := loadPassword(
 		"TICKD_OPERATOR_USERNAME", "operator",
 		"TICKD_OPERATOR_PASSWORD", "TICKD_OPERATOR_PASSWORD_FILE",
 	)
@@ -113,24 +113,24 @@ func Load() (Config, error) {
 	}
 
 	cfg := Config{
-		HTTPAddr:                    strings.TrimSpace(getenv("TICKD_HTTP_ADDR", "127.0.0.1:8080")),
-		DBPath:                      strings.TrimSpace(getenv("TICKD_DB_PATH", "./data/tickd.db")),
-		LogDir:                      strings.TrimSpace(getenv("TICKD_LOG_DIR", "./data/logs")),
-		WorkDir:                     strings.TrimSpace(getenv("TICKD_WORK_DIR", "./data/work")),
-		CheckinDir:                  strings.TrimSpace(getenv("TICKD_CHECKIN_DIR", "./checkins")),
-		AdminKey:                    adminKey,
-		OperatorKey:                 operatorKey,
-		AdminUsername:               adminUsername,
-		AdminPasswordHash:           adminPasswordHash,
-		AdminPasswordFingerprint:    adminPasswordFingerprint,
-		OperatorUsername:            operatorUsername,
-		OperatorPasswordHash:        operatorPasswordHash,
-		OperatorPasswordFingerprint: operatorPasswordFingerprint,
-		LogFormat:                   strings.ToLower(strings.TrimSpace(getenv("TICKD_LOG_FORMAT", "text"))),
-		RetentionDays:               0,
-		RateLimitRPS:                0,
-		RateLimitBurst:              0,
-		AlertOnInterrupted:          true,
+		HTTPAddr:                  strings.TrimSpace(getenv("TICKD_HTTP_ADDR", "127.0.0.1:8080")),
+		DBPath:                    strings.TrimSpace(getenv("TICKD_DB_PATH", "./data/tickd.db")),
+		LogDir:                    strings.TrimSpace(getenv("TICKD_LOG_DIR", "./data/logs")),
+		WorkDir:                   strings.TrimSpace(getenv("TICKD_WORK_DIR", "./data/work")),
+		CheckinDir:                strings.TrimSpace(getenv("TICKD_CHECKIN_DIR", "./checkins")),
+		AdminKey:                  adminKey,
+		OperatorKey:               operatorKey,
+		AdminUsername:             adminUsername,
+		AdminPasswordHash:         adminPasswordHash,
+		AdminBootstrapPassword:    adminBootstrapPassword,
+		OperatorUsername:          operatorUsername,
+		OperatorPasswordHash:      operatorPasswordHash,
+		OperatorBootstrapPassword: operatorBootstrapPassword,
+		LogFormat:                 strings.ToLower(strings.TrimSpace(getenv("TICKD_LOG_FORMAT", "text"))),
+		RetentionDays:             0,
+		RateLimitRPS:              0,
+		RateLimitBurst:            0,
+		AlertOnInterrupted:        true,
 	}
 	if cfg.HTTPAddr == "" {
 		return Config{}, fmt.Errorf("TICKD_HTTP_ADDR must not be empty")
@@ -191,10 +191,16 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.AlertWebhookSecret = alertSecret
+	if cfg.AlertAllowInsecureHTTP, err = parseBool("TICKD_ALERT_ALLOW_INSECURE_HTTP", false); err != nil {
+		return Config{}, err
+	}
 	if cfg.AlertWebhookURL != "" {
 		u, err := url.Parse(cfg.AlertWebhookURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 			return Config{}, fmt.Errorf("TICKD_ALERT_WEBHOOK_URL must be an absolute http or https URL without userinfo")
+		}
+		if u.Scheme == "http" && !cfg.AlertAllowInsecureHTTP && !isLoopbackHost(u.Hostname()) {
+			return Config{}, fmt.Errorf("TICKD_ALERT_WEBHOOK_URL must use https unless TICKD_ALERT_ALLOW_INSECURE_HTTP=true (loopback is allowed)")
 		}
 	}
 	if cfg.AlertWebhookSecret != "" && len(cfg.AlertWebhookSecret) < 16 {
@@ -271,34 +277,40 @@ func loadSecret(keyEnv, fileEnv string) (string, error) {
 // environment-provided password so a later environment change can reset the
 // password stored in the database without overwriting user-chosen passwords on
 // every restart.
-func loadPassword(usernameEnv, defaultUsername, passwordEnv, passwordFileEnv string) (string, []byte, [sha256.Size]byte, error) {
-	var fingerprint [sha256.Size]byte
+func loadPassword(usernameEnv, defaultUsername, passwordEnv, passwordFileEnv string) (string, []byte, string, error) {
 	password, err := loadSecret(passwordEnv, passwordFileEnv)
 	if err != nil {
-		return "", nil, fingerprint, err
+		return "", nil, "", err
 	}
 	if password == "" {
-		return "", nil, fingerprint, nil
+		return "", nil, "", nil
 	}
 	username := strings.TrimSpace(getenv(usernameEnv, defaultUsername))
 	if username == "" {
 		username = defaultUsername
 	}
 	if err := validateUsername(usernameEnv, username); err != nil {
-		return "", nil, fingerprint, err
+		return "", nil, "", err
 	}
 	if len(password) < MinPasswordLength {
-		return "", nil, fingerprint, fmt.Errorf("%s must be at least %d characters", passwordEnv, MinPasswordLength)
+		return "", nil, "", fmt.Errorf("%s must be at least %d characters", passwordEnv, MinPasswordLength)
 	}
 	if len(password) > MaxPasswordLength {
-		return "", nil, fingerprint, fmt.Errorf("%s must not exceed %d bytes", passwordEnv, MaxPasswordLength)
+		return "", nil, "", fmt.Errorf("%s must not exceed %d bytes", passwordEnv, MaxPasswordLength)
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
-		return "", nil, fingerprint, fmt.Errorf("hash %s: %w", passwordEnv, err)
+		return "", nil, "", fmt.Errorf("hash %s: %w", passwordEnv, err)
 	}
-	fingerprint = sha256.Sum256([]byte(password))
-	return username, hash, fingerprint, nil
+	return username, hash, password, nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func validateUsername(env, username string) error {

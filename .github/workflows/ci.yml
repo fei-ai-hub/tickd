@@ -28,6 +28,29 @@ jobs:
         run: |
           python3 -m py_compile checkins/*/checkin.py
           python3 -m unittest discover -s checkins -p 'test_*.py'
+      - name: API e2e smoke
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/tickd-e2e
+          mkdir -p /tmp/tickd-e2e/logs /tmp/tickd-e2e/work /tmp/tickd-e2e/checkins
+          go build -o /tmp/tickd-e2e/tickd ./cmd/tickd
+          TICKD_HTTP_ADDR=127.0.0.1:18080 \
+          TICKD_DB_PATH=/tmp/tickd-e2e/tickd.db \
+          TICKD_LOG_DIR=/tmp/tickd-e2e/logs \
+          TICKD_WORK_DIR=/tmp/tickd-e2e/work \
+          TICKD_CHECKIN_DIR=/tmp/tickd-e2e/checkins \
+          TICKD_ADMIN_KEY=01234567890123456789012345678901 \
+          /tmp/tickd-e2e/tickd >/tmp/tickd-e2e/server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/readyz >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18080/readyz >/dev/null
+          TICKD_BASE_URL=http://127.0.0.1:18080 \
+          TICKD_ADMIN_KEY=01234567890123456789012345678901 \
+          python3 scripts/e2e_test.py
       - name: govulncheck
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.11.0

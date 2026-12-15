@@ -66,6 +66,10 @@ func (h *Handlers) login(c *gin.Context) {
 		respondError(c, http.StatusBadRequest, "invalid_request", "username and password are required")
 		return
 	}
+	if len(username) > 64 {
+		respondError(c, http.StatusBadRequest, "invalid_request", "username is too long")
+		return
+	}
 
 	clientIP := c.ClientIP()
 	now := time.Now()

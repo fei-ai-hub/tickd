@@ -76,8 +76,8 @@ func NewRouter(cfg config.Config, svc *service.Service, credentials *auth.Manage
 		})
 	}
 
-	router.GET("/healthz", h.healthz)
-	router.GET("/readyz", h.readyz)
+	router.GET("/healthz", rateLimit, h.healthz)
+	router.GET("/readyz", rateLimit, h.readyz)
 	router.GET("/metrics", rateLimit, adminOrOperator, h.metricsHandler)
 
 	api := router.Group("/api/v1")
