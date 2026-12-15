@@ -153,6 +153,15 @@
     $('task-form-error').textContent = '';
     $('task-detail').hidden = true;
     $('run-detail').hidden = true;
+    $('task-detail-title').textContent = '任务详情';
+    clear($('task-detail-meta'));
+    $('task-detail-config').textContent = '';
+    $('run-detail-title').textContent = '运行详情';
+    clear($('run-detail-meta'));
+    $('run-log').textContent = '';
+    $('task-form').reset();
+    $('task-config').value = '';
+    $('task-form-title').textContent = '新建任务';
     $('toast').hidden = true;
     window.clearTimeout(toast.timer);
     $('app').hidden = true;

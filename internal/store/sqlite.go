@@ -61,6 +61,10 @@ func Open(ctx context.Context, path string) (*SQLiteStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("ping database: %w", err)
 	}
+	if err := chmodDatabaseFiles(absPath); err != nil {
+		db.Close()
+		return nil, err
+	}
 
 	s := &SQLiteStore{db: db}
 	if err := s.migrate(ctx); err != nil {
@@ -214,7 +218,7 @@ func (s *SQLiteStore) ListTasks(ctx context.Context, filter TaskFilter) (Page[mo
 		return Page[model.Task]{}, fmt.Errorf("count tasks: %w", err)
 	}
 
-	query := taskSelect + ` WHERE ` + clause + ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+	query := taskSummarySelect + ` WHERE ` + clause + ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
 	rows, err := s.db.QueryContext(ctx, query, append(args, filter.PageSize, (filter.Page-1)*filter.PageSize)...)
 	if err != nil {
 		return Page[model.Task]{}, fmt.Errorf("list tasks: %w", err)
@@ -223,7 +227,7 @@ func (s *SQLiteStore) ListTasks(ctx context.Context, filter TaskFilter) (Page[mo
 
 	items := make([]model.Task, 0, filter.PageSize)
 	for rows.Next() {
-		task, err := scanTask(rows)
+		task, err := scanTaskSummary(rows)
 		if err != nil {
 			return Page[model.Task]{}, fmt.Errorf("scan task: %w", err)
 		}
@@ -355,11 +359,11 @@ func (s *SQLiteStore) ListDueTasks(ctx context.Context, now time.Time, limit int
 }
 
 // AdvanceTaskSchedule advances next_run_at with a compare-and-swap.
-func (s *SQLiteStore) AdvanceTaskSchedule(ctx context.Context, taskID string, expectedNext time.Time, next *time.Time, enabled bool) (bool, error) {
+func (s *SQLiteStore) AdvanceTaskSchedule(ctx context.Context, taskID string, expectedNext time.Time, expectedRevision int64, next *time.Time, enabled bool) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE tasks SET next_run_at = ?, enabled = ?, revision = revision + 1
-		WHERE id = ? AND enabled = 1 AND deleted_at IS NULL AND next_run_at = ?`,
-		nullTimeMillis(next), boolToInt(enabled), taskID, timeToMillis(expectedNext))
+		WHERE id = ? AND enabled = 1 AND deleted_at IS NULL AND next_run_at = ? AND revision = ?`,
+		nullTimeMillis(next), boolToInt(enabled), taskID, timeToMillis(expectedNext), expectedRevision)
 	if err != nil {
 		return false, fmt.Errorf("advance task schedule: %w", err)
 	}
@@ -372,6 +376,14 @@ func (s *SQLiteStore) AdvanceTaskSchedule(ctx context.Context, taskID string, ex
 
 const taskSelect = `SELECT
 		id, name, description, type, config_json, schedule_kind, cron_expr,
+		interval_seconds, run_at, timezone, enabled, next_run_at,
+		misfire_policy, concurrency_policy, timeout_seconds, max_attempts,
+		retry_backoff_seconds, jitter_seconds, idempotent, revision, paused,
+		created_at, updated_at, deleted_at
+		FROM tasks`
+
+const taskSummarySelect = `SELECT
+		id, name, description, type, schedule_kind, cron_expr,
 		interval_seconds, run_at, timezone, enabled, next_run_at,
 		misfire_policy, concurrency_policy, timeout_seconds, max_attempts,
 		retry_backoff_seconds, jitter_seconds, idempotent, revision, paused,
@@ -414,6 +426,53 @@ func scanTask(scanner rowScanner) (*model.Task, error) {
 	}
 	task.Type = model.TaskType(taskType)
 	task.Config = json.RawMessage(config)
+	task.ScheduleKind = model.ScheduleKind(scheduleKind)
+	task.CronExpr = cronExpr.String
+	task.IntervalSeconds = int(interval.Int64)
+	task.RunAt = timePtrFromNull(runAt)
+	task.Enabled = enabled != 0
+	task.NextRunAt = timePtrFromNull(nextRunAt)
+	task.MisfirePolicy = model.MisfirePolicy(misfire)
+	task.ConcurrencyPolicy = model.ConcurrencyPolicy(concurrency)
+	task.Idempotent = idempotent != 0
+	task.Revision = revision
+	task.Paused = paused != 0
+	task.CreatedAt = timeFromMillis(createdAt)
+	task.UpdatedAt = timeFromMillis(updatedAt)
+	task.DeletedAt = timePtrFromNull(deletedAt)
+	return &task, nil
+}
+
+func scanTaskSummary(scanner rowScanner) (*model.Task, error) {
+	var (
+		task         model.Task
+		taskType     string
+		scheduleKind string
+		cronExpr     sql.NullString
+		interval     sql.NullInt64
+		runAt        sql.NullInt64
+		enabled      int
+		nextRunAt    sql.NullInt64
+		misfire      string
+		concurrency  string
+		idempotent   int
+		revision     int64
+		paused       int
+		createdAt    int64
+		updatedAt    int64
+		deletedAt    sql.NullInt64
+	)
+	err := scanner.Scan(
+		&task.ID, &task.Name, &task.Description, &taskType, &scheduleKind, &cronExpr,
+		&interval, &runAt, &task.Timezone, &enabled, &nextRunAt,
+		&misfire, &concurrency, &task.TimeoutSeconds, &task.MaxAttempts,
+		&task.RetryBackoffSeconds, &task.JitterSeconds, &idempotent, &revision, &paused,
+		&createdAt, &updatedAt, &deletedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	task.Type = model.TaskType(taskType)
 	task.ScheduleKind = model.ScheduleKind(scheduleKind)
 	task.CronExpr = cronExpr.String
 	task.IntervalSeconds = int(interval.Int64)

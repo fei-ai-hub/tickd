@@ -83,7 +83,7 @@ func claimNewRun(t *testing.T, st *store.SQLiteStore, task *model.Task, now time
 		ConfigSnapshot: snap,
 		CreatedAt:      now,
 	}
-	if err := st.CreateManualRun(context.Background(), run, 100); err != nil {
+	if err := st.CreateManualRun(context.Background(), run, 0, 100); err != nil {
 		t.Fatal(err)
 	}
 	claimed, err := st.ClaimNextRun(context.Background(), now)

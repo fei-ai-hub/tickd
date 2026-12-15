@@ -51,6 +51,17 @@ func (s *SQLiteStore) DeleteCheckinSite(ctx context.Context, pluginID string) er
 	return nil
 }
 
+// DeleteCheckinSiteIfTask removes a plugin mapping only when it still points
+// at the task that was observed. This avoids deleting a mapping that a
+// concurrent SaveCheckin has just replaced.
+func (s *SQLiteStore) DeleteCheckinSiteIfTask(ctx context.Context, pluginID, taskID string) error {
+	if _, err := s.db.ExecContext(ctx,
+		`DELETE FROM checkin_sites WHERE plugin_id = ? AND task_id = ?`, pluginID, taskID); err != nil {
+		return fmt.Errorf("delete checkin site if task: %w", err)
+	}
+	return nil
+}
+
 // DeleteCheckinSiteByTaskID removes a mapping when its generated task is
 // deleted through the generic task API.
 func (s *SQLiteStore) DeleteCheckinSiteByTaskID(ctx context.Context, taskID string) error {

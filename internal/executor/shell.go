@@ -69,12 +69,16 @@ func (e *ShellExecutor) Execute(ctx context.Context, snapshot model.RunSnapshot,
 	if shell == "" {
 		shell = "/bin/sh"
 	}
+	waitDelay := e.WaitDelay
+	if waitDelay <= 0 {
+		waitDelay = killGrace
+	}
 	cmd := exec.Command(shell, "-lc", command)
 	cmd.Dir = workdir
 	cmd.Env = mergeEnv(filterProcessEnv(os.Environ()), env)
 	cmd.Stdout = log
 	cmd.Stderr = log
-	cmd.WaitDelay = e.WaitDelay
+	cmd.WaitDelay = waitDelay
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	fmt.Fprintf(log, "[tickd] shell start workdir=%s shell=%s\n", workdir, shell)
@@ -95,11 +99,18 @@ func (e *ShellExecutor) Execute(ctx context.Context, snapshot model.RunSnapshot,
 		terminateGroup(cmd, syscall.SIGTERM)
 		select {
 		case err := <-waitCh:
+			// The shell exited, but children in its process group may
+			// still be running after ignoring SIGTERM.
+			terminateGroup(cmd, syscall.SIGKILL)
 			return shellResult(cmd, err)
 		case <-time.After(killGrace):
 			terminateGroup(cmd, syscall.SIGKILL)
-			err := <-waitCh
-			return shellResult(cmd, err)
+			select {
+			case err := <-waitCh:
+				return shellResult(cmd, err)
+			case <-time.After(waitDelay):
+				return Result{Err: fmt.Errorf("shell process group did not exit after SIGKILL"), Retryable: true}
+			}
 		}
 	}
 }

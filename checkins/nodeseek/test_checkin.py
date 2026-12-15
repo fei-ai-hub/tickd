@@ -9,6 +9,8 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -211,6 +213,34 @@ class ClassifyResponseTests(unittest.TestCase):
         self.assertEqual(result.status, "error")
 
 
+class RedirectAndConfigTests(unittest.TestCase):
+    def test_refuses_redirects(self) -> None:
+        handler = checkin.NoRedirectHandler()
+        request = urllib.request.Request(checkin.BASE_URL + checkin.ATTENDANCE_PATH)
+        with self.assertRaises(urllib.error.HTTPError):
+            handler.redirect_request(
+                request, None, 302, "Found", {}, "https://evil.example/"
+            )
+
+    def test_rejects_non_finite_timeout(self) -> None:
+        args = argparse.Namespace(
+            timeout=float("nan"), fixed=False, dry_run=False, cookie_file=None
+        )
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(checkin.ConfigError):
+                checkin.validate_config(args)
+
+    def test_rejects_newline_user_agent(self) -> None:
+        args = argparse.Namespace(
+            timeout=1.0, fixed=False, dry_run=False, cookie_file=None
+        )
+        with mock.patch.dict(
+            os.environ, {"NODESEEK_USER_AGENT": "browser\nInjected: 1"}, clear=True
+        ):
+            with self.assertRaises(checkin.ConfigError):
+                checkin.validate_config(args)
+
+
 class CheckinFlowTests(unittest.TestCase):
     def _args(
         self,
@@ -366,6 +396,17 @@ class MainTests(unittest.TestCase):
             contextlib.redirect_stdout(stdout),
         ):
             code = checkin.main(["--timeout", "0", "--json"])
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(stdout.getvalue())["status"], "config_error")
+        run.assert_not_called()
+
+    def test_nan_timeout(self) -> None:
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(checkin, "checkin") as run,
+            contextlib.redirect_stdout(stdout),
+        ):
+            code = checkin.main(["--timeout", "nan", "--json"])
         self.assertEqual(code, 2)
         self.assertEqual(json.loads(stdout.getvalue())["status"], "config_error")
         run.assert_not_called()

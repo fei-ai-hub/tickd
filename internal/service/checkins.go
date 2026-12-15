@@ -89,7 +89,9 @@ func (s *Service) CheckinCatalog(ctx context.Context) ([]CheckinView, []string, 
 		}
 		view, err := s.checkinView(ctx, plugin, task)
 		if err != nil {
-			return nil, warnings, err
+			s.logger.Warn("checkin view skipped", "plugin", plugin.ID, "error", err)
+			warnings = append(warnings, fmt.Sprintf("%s: %v", plugin.ID, err))
+			continue
 		}
 		views = append(views, view)
 	}
@@ -114,7 +116,7 @@ func (s *Service) checkinTask(ctx context.Context, pluginID string) (*model.Task
 	}
 	task, err := s.store.GetTask(ctx, site.TaskID)
 	if errors.Is(err, store.ErrNotFound) {
-		if err := s.store.DeleteCheckinSite(ctx, pluginID); err != nil {
+		if err := s.store.DeleteCheckinSiteIfTask(ctx, pluginID, site.TaskID); err != nil {
 			return nil, fmt.Errorf("remove stale checkin mapping %s: %w", pluginID, err)
 		}
 		return nil, nil
@@ -155,13 +157,13 @@ func (s *Service) SaveCheckin(ctx context.Context, pluginID string, input Checki
 
 	existingEnv := map[string]string{}
 	if task != nil {
-		parsed, err := executor.ParseConfig(model.TaskTypeShell, task.Config)
+		parsed, err := executor.ParseConfig(task.Type, task.Config)
 		if err != nil {
 			return nil, fmt.Errorf("parse checkin task config: %w", err)
 		}
 		shell, ok := parsed.(executor.ShellConfig)
 		if !ok {
-			return nil, errors.New("checkin task config is not a shell config")
+			return nil, invalid("task", "check-in task must be a shell task")
 		}
 		for key, value := range shell.Env {
 			existingEnv[key] = value
@@ -169,25 +171,40 @@ func (s *Service) SaveCheckin(ctx context.Context, pluginID string, input Checki
 	}
 
 	env := make(map[string]string, len(plugin.Fields))
+	type pendingSecret struct {
+		fieldKey string
+		value    string
+	}
+	pending := make([]pendingSecret, 0, len(plugin.Fields))
+	fileEnv := make(map[string]string, len(plugin.Fields))
+	oldFilePaths := make(map[string]string, len(plugin.Fields))
+
 	for _, field := range plugin.Fields {
 		value := strings.TrimSpace(input.Values[field.Key])
 		if field.File {
-			path := s.checkinSecretPath(plugin.ID, field.Key)
+			existingPath := existingEnv[field.Key+"_FILE"]
 			if value == "" || value == "***" {
-				exists, err := checkinSecretExists(path)
-				if err != nil {
-					return nil, err
+				exists := false
+				if existingPath != "" {
+					var statErr error
+					exists, statErr = checkinSecretExists(existingPath)
+					if statErr != nil {
+						return nil, statErr
+					}
 				}
-				if !exists {
+				if !exists || !s.checkinSecretPathValid(plugin.ID, existingPath) {
 					if field.Required {
 						return nil, invalid("values."+field.Key, field.Label+" is required")
 					}
 					continue
 				}
-			} else if err := writeCheckinSecret(path, value); err != nil {
-				return nil, fmt.Errorf("write checkin secret %s: %w", field.Key, err)
+				fileEnv[field.Key] = existingPath
+				continue
 			}
-			env[field.Key+"_FILE"] = path
+			pending = append(pending, pendingSecret{fieldKey: field.Key, value: value})
+			if existingPath != "" {
+				oldFilePaths[field.Key] = existingPath
+			}
 			continue
 		}
 		if field.Secret && (value == "" || value == "***") {
@@ -201,6 +218,27 @@ func (s *Service) SaveCheckin(ctx context.Context, pluginID string, input Checki
 		}
 	}
 
+	writtenSecrets := make([]string, 0, len(pending))
+	cleanupSecrets := func() {
+		for _, path := range writtenSecrets {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				s.logger.Warn("remove staged checkin secret", "plugin", plugin.ID, "path", path, "error", err)
+			}
+		}
+	}
+	for _, item := range pending {
+		path, err := s.writeCheckinSecret(plugin.ID, item.fieldKey, item.value)
+		if err != nil {
+			cleanupSecrets()
+			return nil, fmt.Errorf("write checkin secret %s: %w", item.fieldKey, err)
+		}
+		writtenSecrets = append(writtenSecrets, path)
+		fileEnv[item.fieldKey] = path
+	}
+	for fieldKey, path := range fileEnv {
+		env[fieldKey+"_FILE"] = path
+	}
+
 	configJSON, err := json.Marshal(executor.ShellConfig{
 		Command: plugin.Command(),
 		Workdir: s.cfg.WorkDir,
@@ -208,6 +246,7 @@ func (s *Service) SaveCheckin(ctx context.Context, pluginID string, input Checki
 		Env:     env,
 	})
 	if err != nil {
+		cleanupSecrets()
 		return nil, fmt.Errorf("marshal checkin config: %w", err)
 	}
 	rawConfig := json.RawMessage(configJSON)
@@ -234,6 +273,7 @@ func (s *Service) SaveCheckin(ctx context.Context, pluginID string, input Checki
 			Idempotent:        &idempotent,
 		})
 		if err != nil {
+			cleanupSecrets()
 			return nil, err
 		}
 		now := s.clock.Now().UTC()
@@ -246,6 +286,7 @@ func (s *Service) SaveCheckin(ctx context.Context, pluginID string, input Checki
 			if delErr := s.DeleteTask(ctx, task.ID); delErr != nil {
 				s.logger.Error("cleanup checkin task after mapping failure", "task_id", task.ID, "error", delErr)
 			}
+			cleanupSecrets()
 			return nil, fmt.Errorf("save checkin mapping: %w", err)
 		}
 	} else {
@@ -255,7 +296,18 @@ func (s *Service) SaveCheckin(ctx context.Context, pluginID string, input Checki
 			TimeoutSeconds: &timeout,
 		})
 		if err != nil {
+			cleanupSecrets()
 			return nil, err
+		}
+	}
+
+	for fieldKey, oldPath := range oldFilePaths {
+		newPath := fileEnv[fieldKey]
+		if oldPath == "" || oldPath == newPath || !s.checkinSecretPathValid(plugin.ID, oldPath) {
+			continue
+		}
+		if err := os.Remove(oldPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.logger.Warn("remove replaced checkin secret", "plugin", plugin.ID, "key", fieldKey, "error", err)
 		}
 	}
 
@@ -328,7 +380,7 @@ func (s *Service) checkinView(ctx context.Context, plugin checkin.Plugin, task *
 		Timezone:        task.Timezone,
 	}
 
-	parsed, err := executor.ParseConfig(model.TaskTypeShell, task.Config)
+	parsed, err := executor.ParseConfig(task.Type, task.Config)
 	if err != nil {
 		return CheckinView{}, fmt.Errorf("parse checkin task config: %w", err)
 	}
@@ -338,8 +390,8 @@ func (s *Service) checkinView(ctx context.Context, plugin checkin.Plugin, task *
 	}
 	for _, field := range plugin.Fields {
 		if field.File {
-			path := s.checkinSecretPath(plugin.ID, field.Key)
-			if shell.Env[field.Key+"_FILE"] != path {
+			path := shell.Env[field.Key+"_FILE"]
+			if !s.checkinSecretPathValid(plugin.ID, path) {
 				continue
 			}
 			exists, err := checkinSecretExists(path)
@@ -387,8 +439,27 @@ func checkinTaskName(pluginID string) string {
 	return "checkin-" + pluginID
 }
 
-func (s *Service) checkinSecretPath(pluginID, key string) string {
-	return filepath.Join(s.cfg.CheckinDir, ".secrets", pluginID, key)
+func (s *Service) checkinSecretDir(pluginID string) string {
+	return filepath.Join(s.cfg.CheckinDir, ".secrets", pluginID)
+}
+
+func (s *Service) checkinSecretPathValid(pluginID, path string) bool {
+	if path == "" {
+		return false
+	}
+	dir, err := filepath.Abs(s.checkinSecretDir(pluginID))
+	if err != nil {
+		return false
+	}
+	full, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(dir, full)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func checkinSecretExists(path string) (bool, error) {
@@ -402,33 +473,40 @@ func checkinSecretExists(path string) (bool, error) {
 	return info.Mode().IsRegular() && info.Size() > 0, nil
 }
 
-func writeCheckinSecret(path, value string) error {
-	dir := filepath.Dir(path)
+// writeCheckinSecret creates a new uniquely named secret file and returns its
+// path. The caller must remove it if the surrounding task update fails.
+func (s *Service) writeCheckinSecret(pluginID, key, value string) (string, error) {
+	dir := s.checkinSecretDir(pluginID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create secret directory: %w", err)
+		return "", fmt.Errorf("create secret directory: %w", err)
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
-		return fmt.Errorf("restrict secret directory: %w", err)
+		return "", fmt.Errorf("restrict secret directory: %w", err)
 	}
-	file, err := os.CreateTemp(dir, ".tmp-*")
+	file, err := os.CreateTemp(dir, key+".")
 	if err != nil {
-		return fmt.Errorf("create temporary secret file: %w", err)
+		return "", fmt.Errorf("create secret file: %w", err)
 	}
-	tempPath := file.Name()
-	defer os.Remove(tempPath)
+	path := file.Name()
+	cleanup := func() {
+		_ = file.Close()
+		_ = os.Remove(path)
+	}
 	if err := file.Chmod(0o600); err != nil {
-		file.Close()
-		return fmt.Errorf("restrict temporary secret file: %w", err)
+		cleanup()
+		return "", fmt.Errorf("restrict secret file: %w", err)
 	}
 	if _, err := file.WriteString(value); err != nil {
-		file.Close()
-		return fmt.Errorf("write secret file: %w", err)
+		cleanup()
+		return "", fmt.Errorf("write secret file: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		cleanup()
+		return "", fmt.Errorf("sync secret file: %w", err)
 	}
 	if err := file.Close(); err != nil {
-		return fmt.Errorf("close secret file: %w", err)
+		_ = os.Remove(path)
+		return "", fmt.Errorf("close secret file: %w", err)
 	}
-	if err := os.Rename(tempPath, path); err != nil {
-		return fmt.Errorf("install secret file: %w", err)
-	}
-	return nil
+	return path, nil
 }

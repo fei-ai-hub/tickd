@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -65,6 +66,11 @@ func (h *Handlers) fail(c *gin.Context, err error) {
 		h.logger.Error("http handler failed", "request_id", requestIDFrom(c), "path", c.Request.URL.Path, "error", err)
 		respondError(c, http.StatusInternalServerError, "internal", "internal server error")
 	}
+}
+
+func isJSONContentType(value string) bool {
+	mediaType, _, err := mime.ParseMediaType(value)
+	return err == nil && mediaType == "application/json"
 }
 
 func bindJSON(c *gin.Context, dst any) error {

@@ -68,7 +68,11 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
-	defer st.Close()
+	defer func() {
+		if st != nil {
+			_ = st.Close()
+		}
+	}()
 
 	credentials := auth.NewManager(st, clock.System{})
 	syncResult, err := credentials.Sync(ctx, cfg)
@@ -167,8 +171,16 @@ func run() error {
 	select {
 	case err := <-serverErr:
 		stop()
-		shutdown(server, run, sched, state, st, cfg, logger)
+		allStopped := shutdown(server, run, sched, state, st, cfg, logger)
 		waitMaintenance(maintenanceDone, logger)
+		if allStopped {
+			if closeErr := st.Close(); closeErr != nil {
+				logger.Error("close store", "error", closeErr)
+			}
+		} else {
+			logger.Error("workers still running; leaving database open until process exit")
+		}
+		st = nil
 		return fmt.Errorf("http server: %w", err)
 	case <-ctx.Done():
 		// Restore default signal handling so a second SIGTERM can force abort
@@ -177,13 +189,21 @@ func run() error {
 		logger.Info("shutting down", "timeout", cfg.ShutdownTimeout)
 	}
 
-	shutdown(server, run, sched, state, st, cfg, logger)
+	allStopped := shutdown(server, run, sched, state, st, cfg, logger)
 	waitMaintenance(maintenanceDone, logger)
+	if allStopped {
+		if closeErr := st.Close(); closeErr != nil {
+			logger.Error("close store", "error", closeErr)
+		}
+	} else {
+		logger.Error("workers still running; leaving database open until process exit")
+	}
+	st = nil
 	return nil
 }
 
 func shutdown(server *http.Server, run *runner.Runner, sched *scheduler.Scheduler, state *runstate.Manager,
-	st *store.SQLiteStore, cfg config.Config, logger *slog.Logger) {
+	st *store.SQLiteStore, cfg config.Config, logger *slog.Logger) bool {
 	// Stop accepting new API calls first. The scheduler and dispatcher already
 	// stop when the signal context is canceled.
 	state.SetShuttingDown(true)
@@ -200,11 +220,17 @@ func shutdown(server *http.Server, run *runner.Runner, sched *scheduler.Schedule
 	cancelWait()
 	if !completed {
 		logger.Warn("workers still running; canceling", "count", state.CancelAll())
-		killCtx, cancelKill := context.WithTimeout(context.Background(), 5*time.Second)
-		run.Wait(killCtx)
+		// Shell cancellation may need SIGTERM grace plus WaitDelay before it
+		// returns; give workers enough time to finish their terminal DB write.
+		killCtx, cancelKill := context.WithTimeout(context.Background(), 15*time.Second)
+		completed = run.Wait(killCtx)
 		cancelKill()
-		if _, err := st.MarkRunningInterrupted(context.Background(), "shutdown", time.Now().UTC()); err != nil {
-			logger.Error("mark running runs interrupted", "error", err)
+		if completed {
+			if _, err := st.MarkRunningInterrupted(context.Background(), "shutdown", time.Now().UTC()); err != nil {
+				logger.Error("mark running runs interrupted", "error", err)
+			}
+		} else {
+			logger.Error("workers did not stop after cancellation; leaving runs for startup recovery")
 		}
 	}
 	schedCtx, cancelSched := context.WithTimeout(context.Background(), 2*time.Second)
@@ -212,7 +238,8 @@ func shutdown(server *http.Server, run *runner.Runner, sched *scheduler.Schedule
 		logger.Warn("scheduler did not stop within 2s")
 	}
 	cancelSched()
-	logger.Info("shutdown complete")
+	logger.Info("shutdown complete", "workers_stopped", completed)
+	return completed
 }
 
 func waitMaintenance(done <-chan struct{}, logger *slog.Logger) {

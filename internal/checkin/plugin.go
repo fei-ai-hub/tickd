@@ -16,6 +16,9 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
+
+	"tickd/internal/schedule"
 )
 
 // ManifestName is the per-plugin manifest filename.
@@ -217,6 +220,13 @@ func validate(pluginDir, dirName string, plugin *Plugin) error {
 	if plugin.Schedule.Timezone == "" {
 		plugin.Schedule.Timezone = "UTC"
 	}
+	location, err := time.LoadLocation(plugin.Schedule.Timezone)
+	if err != nil {
+		return fmt.Errorf("schedule.timezone: %w", err)
+	}
+	if _, err := schedule.ParseCron(plugin.Schedule.Cron, location); err != nil {
+		return fmt.Errorf("schedule.cron: %w", err)
+	}
 
 	seen := make(map[string]struct{}, len(plugin.Fields))
 	for i := range plugin.Fields {
@@ -253,6 +263,15 @@ func validate(pluginDir, dirName string, plugin *Plugin) error {
 		}
 		if len(field.Placeholder) > 512 {
 			return fmt.Errorf("fields[%d].placeholder must not exceed 512 bytes", i)
+		}
+	}
+	for _, field := range plugin.Fields {
+		if !field.File {
+			continue
+		}
+		generated := field.Key + "_FILE"
+		if _, exists := seen[generated]; exists {
+			return fmt.Errorf("field %q conflicts with generated environment variable %q", field.Key, generated)
 		}
 	}
 	return nil

@@ -137,7 +137,7 @@ func (s *Scheduler) tickTask(ctx context.Context, task *model.Task, now time.Tim
 		} else {
 			enabled = false
 		}
-		if _, advanceErr := s.store.AdvanceTaskSchedule(ctx, task.ID, *task.NextRunAt, nextPtr, enabled); advanceErr != nil {
+		if _, advanceErr := s.store.AdvanceTaskSchedule(ctx, task.ID, *task.NextRunAt, task.Revision, nextPtr, enabled); advanceErr != nil {
 			return 0, advanceErr
 		}
 		return 0, fmt.Errorf("%w; advanced without catch-up", err)
@@ -200,7 +200,7 @@ func (s *Scheduler) tickTask(ctx context.Context, task *model.Task, now time.Tim
 				ConfigSnapshot:       snapshotData,
 				CreatedAt:            now,
 			}
-			created, err := s.store.SkipScheduledRun(ctx, task.ID, *task.NextRunAt, nextPtr, enabled, skipped, "misfire")
+			created, err := s.store.SkipScheduledRun(ctx, task.ID, *task.NextRunAt, task.Revision, nextPtr, enabled, skipped, "misfire")
 			if err != nil {
 				return 0, err
 			}
@@ -210,7 +210,7 @@ func (s *Scheduler) tickTask(ctx context.Context, task *model.Task, now time.Tim
 			}
 			return lag, nil
 		}
-		created, err := s.store.AdvanceTaskSchedule(ctx, task.ID, *task.NextRunAt, nextPtr, enabled)
+		created, err := s.store.AdvanceTaskSchedule(ctx, task.ID, *task.NextRunAt, task.Revision, nextPtr, enabled)
 		if err != nil {
 			return 0, err
 		}
@@ -241,7 +241,7 @@ func (s *Scheduler) tickTask(ctx context.Context, task *model.Task, now time.Tim
 		ConfigSnapshot:       snapshotData,
 		CreatedAt:            now,
 	}
-	created, status, err := s.store.EnqueueScheduledRun(ctx, task.ID, *task.NextRunAt, nextPtr, enabled, run, s.cfg.MaxQueue)
+	created, status, err := s.store.EnqueueScheduledRun(ctx, task.ID, *task.NextRunAt, task.Revision, nextPtr, enabled, run, s.cfg.MaxQueue)
 	if err != nil {
 		return 0, err
 	}

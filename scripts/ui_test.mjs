@@ -263,6 +263,10 @@ try {
   assert.equal((await logoutPromise).status(), 204);
   await page.locator('#login-view').waitFor({ state: 'visible' });
   assert.equal((await context.cookies(base)).some((cookie) => cookie.name === 'tickd_session'), false);
+  assert.equal((await page.locator('#task-detail-config').textContent()).trim(), '', 'logout must clear task config DOM');
+  assert.equal((await page.locator('#task-detail-meta').textContent()).trim(), '', 'logout must clear task detail meta');
+  assert.equal((await page.locator('#run-log').textContent()).trim(), '', 'logout must clear run log DOM');
+  assert.equal((await page.locator('#run-detail-meta').textContent()).trim(), '', 'logout must clear run detail meta');
 
   // Operator sessions can view and trigger, but not create/edit/delete.
   if (operatorPassword) {

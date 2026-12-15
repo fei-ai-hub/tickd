@@ -95,7 +95,7 @@ TICKD_CHECKIN_DIR=/data/jobs/checkins
    - 每天 09:20 补触发
 6. 点击“立即签到”可以手动验证；点击“运行记录”查看结果。
 
-保存后 Cookie 写入 `TICKD_CHECKIN_DIR/.secrets/nodeseek/NODESEEK_COOKIE`（目录 `0700`、文件 `0600`），任务环境变量是 `NODESEEK_COOKIE_FILE` 路径，脚本通过文件读取 Cookie。明文不会进入任务配置或运行快照。Web UI 和 API 都会把已保存的 Cookie 显示为 `***`；再次保存时留空会保留原值。
+保存后 Cookie 写入 `TICKD_CHECKIN_DIR/.secrets/nodeseek/` 下以 `NODESEEK_COOKIE.` 为前缀的唯一文件（目录 `0700`、文件 `0600`），任务环境变量 `NODESEEK_COOKIE_FILE` 指向实际文件，脚本通过文件读取 Cookie。明文不会进入任务配置或运行快照。Web UI 和 API 都会把已保存的 Cookie 显示为 `***`；再次保存时留空会保留原值。
 
 如果不用签到页面，也可以手动创建任务：
 
@@ -107,7 +107,7 @@ TICKD_CHECKIN_DIR=/data/jobs/checkins
 }
 ```
 
-环境变量设置 `NODESEEK_COOKIE_FILE=/data/jobs/checkins/.secrets/nodeseek/NODESEEK_COOKIE`（脚本也兼容 `NODESEEK_COOKIE` 或 `--cookie-file`），其余参数与页面创建的任务相同。
+环境变量设置 `NODESEEK_COOKIE_FILE` 为任务详情中的实际 secret 路径（形如 `/data/jobs/checkins/.secrets/nodeseek/NODESEEK_COOKIE.<suffix>`；脚本也兼容 `NODESEEK_COOKIE` 或 `--cookie-file`），其余参数与页面创建的任务相同。
 
 手动验证（使用 secret 文件时）：
 
@@ -115,7 +115,7 @@ TICKD_CHECKIN_DIR=/data/jobs/checkins
 cd /home/xpf/services/tickd
 docker compose exec -u 10001 tickd \
   python3 /data/jobs/checkins/nodeseek/checkin.py \
-  --cookie-file /data/jobs/checkins/.secrets/nodeseek/NODESEEK_COOKIE \
+  --cookie-file /data/jobs/checkins/.secrets/nodeseek/NODESEEK_COOKIE.<suffix> \
   --dry-run --json
 ```
 

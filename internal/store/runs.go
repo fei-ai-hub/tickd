@@ -89,15 +89,15 @@ func (s *SQLiteStore) ListRuns(ctx context.Context, filter RunFilter) (Page[mode
 }
 
 // EnqueueScheduledRun atomically advances a task schedule and records its run.
-func (s *SQLiteStore) EnqueueScheduledRun(ctx context.Context, taskID string, expectedNext time.Time, next *time.Time, enabled bool, run *model.TaskRun, maxQueue int) (bool, model.RunStatus, error) {
+func (s *SQLiteStore) EnqueueScheduledRun(ctx context.Context, taskID string, expectedNext time.Time, expectedRevision int64, next *time.Time, enabled bool, run *model.TaskRun, maxQueue int) (bool, model.RunStatus, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, "", fmt.Errorf("begin schedule run: %w", err)
 	}
 	res, err := tx.ExecContext(ctx, `
 		UPDATE tasks SET next_run_at = ?, enabled = ?, revision = revision + 1
-		WHERE id = ? AND enabled = 1 AND deleted_at IS NULL AND next_run_at = ?`,
-		nullTimeMillis(next), boolToInt(enabled), taskID, timeToMillis(expectedNext))
+		WHERE id = ? AND enabled = 1 AND deleted_at IS NULL AND next_run_at = ? AND revision = ?`,
+		nullTimeMillis(next), boolToInt(enabled), taskID, timeToMillis(expectedNext), expectedRevision)
 	if err != nil {
 		tx.Rollback()
 		return false, "", fmt.Errorf("advance task schedule: %w", err)
@@ -140,7 +140,7 @@ func (s *SQLiteStore) EnqueueScheduledRun(ctx context.Context, taskID string, ex
 // was missed), so the skipped occurrence stays visible instead of disappearing
 // without a trace.
 func (s *SQLiteStore) SkipScheduledRun(ctx context.Context, taskID string, expectedNext time.Time,
-	next *time.Time, enabled bool, run *model.TaskRun, reason string) (bool, error) {
+	expectedRevision int64, next *time.Time, enabled bool, run *model.TaskRun, reason string) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, fmt.Errorf("begin skipped run: %w", err)
@@ -149,8 +149,8 @@ func (s *SQLiteStore) SkipScheduledRun(ctx context.Context, taskID string, expec
 
 	res, err := tx.ExecContext(ctx, `
 		UPDATE tasks SET next_run_at = ?, enabled = ?, revision = revision + 1
-		WHERE id = ? AND enabled = 1 AND deleted_at IS NULL AND next_run_at = ?`,
-		nullTimeMillis(next), boolToInt(enabled), taskID, timeToMillis(expectedNext))
+		WHERE id = ? AND enabled = 1 AND deleted_at IS NULL AND next_run_at = ? AND revision = ?`,
+		nullTimeMillis(next), boolToInt(enabled), taskID, timeToMillis(expectedNext), expectedRevision)
 	if err != nil {
 		return false, fmt.Errorf("advance task schedule: %w", err)
 	}
@@ -176,7 +176,7 @@ func (s *SQLiteStore) SkipScheduledRun(ctx context.Context, taskID string, expec
 }
 
 // CreateManualRun queues an explicit run, enforcing overlap and queue limits.
-func (s *SQLiteStore) CreateManualRun(ctx context.Context, run *model.TaskRun, maxQueue int) error {
+func (s *SQLiteStore) CreateManualRun(ctx context.Context, run *model.TaskRun, expectedRevision int64, maxQueue int) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin manual run: %w", err)
@@ -184,9 +184,10 @@ func (s *SQLiteStore) CreateManualRun(ctx context.Context, run *model.TaskRun, m
 	var (
 		deletedAt   sql.NullInt64
 		concurrency string
+		revision    int64
 	)
 	err = tx.QueryRowContext(ctx,
-		`SELECT deleted_at, concurrency_policy FROM tasks WHERE id = ?`, run.TaskID).Scan(&deletedAt, &concurrency)
+		`SELECT deleted_at, concurrency_policy, revision FROM tasks WHERE id = ?`, run.TaskID).Scan(&deletedAt, &concurrency, &revision)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && deletedAt.Valid) {
 		tx.Rollback()
 		return ErrNotFound
@@ -194,6 +195,10 @@ func (s *SQLiteStore) CreateManualRun(ctx context.Context, run *model.TaskRun, m
 	if err != nil {
 		tx.Rollback()
 		return fmt.Errorf("load task for manual run: %w", err)
+	}
+	if expectedRevision > 0 && revision != expectedRevision {
+		tx.Rollback()
+		return ErrConflict
 	}
 	if model.ConcurrencyPolicy(concurrency) == model.ConcurrencyForbid {
 		var running int

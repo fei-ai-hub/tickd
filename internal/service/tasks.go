@@ -284,7 +284,7 @@ func (s *Service) TriggerTask(ctx context.Context, id string) (*model.TaskRun, e
 		ConfigSnapshot:       snapshot,
 		CreatedAt:            now,
 	}
-	if err := s.store.CreateManualRun(ctx, run, s.cfg.MaxQueue); err != nil {
+	if err := s.store.CreateManualRun(ctx, run, task.Revision, s.cfg.MaxQueue); err != nil {
 		return nil, err
 	}
 	s.wakeDispatcher()

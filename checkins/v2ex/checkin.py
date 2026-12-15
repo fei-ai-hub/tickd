@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import http.cookiejar
 import json
+import math
 import os
 import re
 import sys
@@ -337,8 +338,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.timeout <= 0:
-        result_value = result("config_error", "--timeout 必须大于 0")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        result_value = result("config_error", "--timeout 必须是大于 0 的有限数字")
     else:
         result_value = checkin(args)
 

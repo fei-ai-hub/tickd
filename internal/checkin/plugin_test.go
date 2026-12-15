@@ -125,6 +125,32 @@ func TestRejectsReservedFieldKey(t *testing.T) {
 	}
 }
 
+func TestRejectsInvalidSchedule(t *testing.T) {
+	root := t.TempDir()
+	writePlugin(t, root, "bad", `{
+		"id": "bad", "name": "Bad", "entry": "checkin.py",
+		"schedule": {"cron": "not a cron", "timezone": "UTC"}
+	}`)
+	if _, err := Load(root); err == nil {
+		t.Fatal("expected invalid cron to fail")
+	}
+}
+
+func TestRejectsGeneratedFileKeyCollision(t *testing.T) {
+	root := t.TempDir()
+	writePlugin(t, root, "bad", `{
+		"id": "bad", "name": "Bad", "entry": "checkin.py",
+		"schedule": {"cron": "0 9 * * *"},
+		"fields": [
+			{"key": "A", "label": "A", "secret": true, "file": true},
+			{"key": "A_FILE", "label": "Collision"}
+		]
+	}`)
+	if _, err := Load(root); err == nil {
+		t.Fatal("expected generated _FILE collision to fail")
+	}
+}
+
 func TestLoadLenientSkipsBrokenPlugin(t *testing.T) {
 	root := t.TempDir()
 	writePlugin(t, root, "v2ex", `{

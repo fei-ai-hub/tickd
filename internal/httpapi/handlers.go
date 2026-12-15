@@ -27,14 +27,15 @@ const (
 
 // Handlers contains the HTTP handler dependencies.
 type Handlers struct {
-	service      *service.Service
-	logger       *slog.Logger
-	ready        func(context.Context) error
-	metrics      http.Handler
-	sessions     *session.Manager
-	credentials  *auth.Manager
-	trustProxy   bool
-	authFailures *authFailureLimiter
+	service        *service.Service
+	logger         *slog.Logger
+	ready          func(context.Context) error
+	metrics        http.Handler
+	sessions       *session.Manager
+	credentials    *auth.Manager
+	trustProxy     bool
+	trustedProxies []string
+	authFailures   *authFailureLimiter
 }
 
 func (h *Handlers) createTask(c *gin.Context) {

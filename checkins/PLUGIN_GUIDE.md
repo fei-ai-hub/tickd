@@ -103,7 +103,7 @@ manifest 必须是单个 JSON 对象，使用严格 JSON 解码，**不允许未
 ### 3.3 字段行为
 
 - `secret: true`：页面和 API 显示 `***`；再次保存时发送空字符串或 `***` 会保留原值。
-- `file: true`（必须同时 `secret: true`）：值写入 `TICKD_CHECKIN_DIR/.secrets/<plugin>/<key>`，目录 `0700`、文件 `0600`；任务环境变量只包含 `<KEY>_FILE` 路径。
+- `file: true`（必须同时 `secret: true`）：值写入 `TICKD_CHECKIN_DIR/.secrets/<plugin>/` 下以 `<key>.` 为前缀的唯一文件（目录 `0700`、文件 `0600`）；任务环境变量 `<KEY>_FILE` 指向实际文件。重新保存会生成新文件，任务更新成功后再删除旧文件。
 - **Cookie、Token 等凭据一律使用 `secret: true` + `file: true`**。只写 `secret: true` 虽然 API 会脱敏，但明文仍会进入任务配置和运行快照。
 - 非敏感字段（例如 `EXAMPLE_RANDOM`）会作为普通环境变量写入任务配置；留空不会写入，重新保存时会被移除。
 - `***` 的保留语义只对 `secret` 字段有效；普通字段填 `***` 会按字面值保存。
@@ -270,7 +270,7 @@ TICKD_CHECKIN_DIR=/data/jobs/checkins
 cd /home/xpf/services/tickd
 docker compose exec -u 10001 tickd \
   python3 /data/jobs/checkins/<id>/checkin.py \
-  --cookie-file /data/jobs/checkins/.secrets/<id>/<KEY> \
+  --cookie-file /data/jobs/checkins/.secrets/<id>/<KEY>.<suffix> \
   --dry-run --json
 ```
 

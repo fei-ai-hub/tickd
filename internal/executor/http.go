@@ -97,23 +97,7 @@ func (e *HTTPExecutor) Execute(ctx context.Context, snapshot model.RunSnapshot, 
 
 	client := &http.Client{Transport: transport}
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if !cfg.FollowRedirects {
-			return http.ErrUseLastResponse
-		}
-		if len(via) > maxRedirects {
-			return fmt.Errorf("stopped after %d redirects", maxRedirects)
-		}
-		original := via[0].URL
-		if original.Scheme == "https" && req.URL.Scheme == "http" {
-			return fmt.Errorf("refusing https to http redirect")
-		}
-		if !strings.EqualFold(original.Host, req.URL.Host) {
-			return fmt.Errorf("refusing cross-host redirect")
-		}
-		if err := validateURL(req.URL.String(), e.AllowedHosts); err != nil {
-			return err
-		}
-		return nil
+		return checkHTTPRedirect(req, via, cfg.FollowRedirects, e.AllowedHosts)
 	}
 
 	fmt.Fprintf(log, "[tickd] http request %s %s\n", method, safeURL(u))
@@ -160,6 +144,26 @@ func (e *HTTPExecutor) Execute(ctx context.Context, snapshot model.RunSnapshot, 
 	return Result{HTTPStatus: &status}
 }
 
+func checkHTTPRedirect(req *http.Request, via []*http.Request, follow bool, allowedHosts []string) error {
+	if !follow {
+		return http.ErrUseLastResponse
+	}
+	if len(via) > maxRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	if len(via) == 0 {
+		return fmt.Errorf("redirect without previous request")
+	}
+	previous := via[len(via)-1].URL
+	if previous.Scheme == "https" && req.URL.Scheme == "http" {
+		return fmt.Errorf("refusing https to http redirect")
+	}
+	if !strings.EqualFold(previous.Host, req.URL.Host) {
+		return fmt.Errorf("refusing cross-host redirect")
+	}
+	return validateURL(req.URL.String(), allowedHosts)
+}
+
 func expectedStatus(status int, expected []int) bool {
 	if len(expected) == 0 {
 		return status >= 200 && status <= 299
@@ -194,14 +198,18 @@ func sanitizeHTTPError(err error, u *url.URL) error {
 }
 
 var deniedCIDRs = mustCIDRs(
+	"0.0.0.0/8",       // "this network"; some stacks route it to localhost
 	"100.64.0.0/10",   // carrier-grade NAT
 	"192.0.0.0/24",    // IETF protocol assignments
 	"192.0.2.0/24",    // TEST-NET-1
+	"192.88.99.0/24",  // 6to4 relay anycast
 	"198.18.0.0/15",   // benchmarking
 	"198.51.100.0/24", // TEST-NET-2
 	"203.0.113.0/24",  // TEST-NET-3
 	"240.0.0.0/4",     // reserved
+	"::/96",           // IPv4-compatible IPv6
 	"64:ff9b::/96",    // NAT64
+	"64:ff9b:1::/48",  // local-use NAT64
 	"100::/64",        // discard-only
 	"2001::/32",       // Teredo
 	"2001:2::/48",     // benchmarking

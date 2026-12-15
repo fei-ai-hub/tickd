@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"net/url"
 	"strings"
 	"time"
 
@@ -176,8 +177,20 @@ func taskToDTOForRole(task *model.Task, role string) taskDTO {
 }
 
 var sensitiveHeaderTokens = []string{
-	"authorization", "cookie", "api-key", "auth-token", "access-key",
+	"authorization", "cookie", "api-key", "apikey", "auth", "key",
+	"auth-token", "access-token", "refresh-token", "access-key",
 	"secret", "password", "token",
+}
+
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "***"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }
 
 func redactTaskConfig(taskType model.TaskType, raw json.RawMessage) json.RawMessage {
@@ -190,12 +203,21 @@ func redactTaskConfig(taskType model.TaskType, raw json.RawMessage) json.RawMess
 	}
 	switch taskType {
 	case model.TaskTypeShell:
+		if _, ok := cfg["command"]; ok {
+			cfg["command"] = "***"
+		}
 		if env, ok := cfg["env"].(map[string]any); ok {
 			for key := range env {
 				env[key] = "***"
 			}
 		}
 	case model.TaskTypeHTTP:
+		if rawURL, ok := cfg["url"].(string); ok {
+			cfg["url"] = redactURL(rawURL)
+		}
+		if _, ok := cfg["body"]; ok {
+			cfg["body"] = "***"
+		}
 		if headers, ok := cfg["headers"].(map[string]any); ok {
 			for key := range headers {
 				if sensitiveHeader(key) {

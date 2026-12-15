@@ -86,7 +86,7 @@ TICKD_CHECKIN_DIR=/data/jobs/checkins
    - 每天 10:30 补触发
 4. 点击“立即签到”可以手动验证；点击“运行记录”查看结果。
 
-保存后 Cookie 写入 `TICKD_CHECKIN_DIR/.secrets/v2ex/V2EX_COOKIE`（目录 `0700`、文件 `0600`），任务环境变量是 `V2EX_COOKIE_FILE` 路径，脚本通过文件读取 Cookie。明文不会进入任务配置或运行快照。Web UI 和 API 都会把已保存的 Cookie 显示为 `***`；再次保存时留空会保留原值。
+保存后 Cookie 写入 `TICKD_CHECKIN_DIR/.secrets/v2ex/` 下以 `V2EX_COOKIE.` 为前缀的唯一文件（目录 `0700`、文件 `0600`），任务环境变量 `V2EX_COOKIE_FILE` 指向实际文件，脚本通过文件读取 Cookie。明文不会进入任务配置或运行快照。Web UI 和 API 都会把已保存的 Cookie 显示为 `***`；再次保存时留空会保留原值。
 
 如果不用签到页面，也可以手动创建任务：
 
@@ -98,7 +98,7 @@ TICKD_CHECKIN_DIR=/data/jobs/checkins
 }
 ```
 
-环境变量设置 `V2EX_COOKIE_FILE=/data/jobs/checkins/.secrets/v2ex/V2EX_COOKIE`（脚本也兼容 `V2EX_COOKIE` 或 `--cookie-file`），其余参数与页面创建的任务相同。
+环境变量设置 `V2EX_COOKIE_FILE` 为任务详情中的实际 secret 路径（形如 `/data/jobs/checkins/.secrets/v2ex/V2EX_COOKIE.<suffix>`；脚本也兼容 `V2EX_COOKIE` 或 `--cookie-file`），其余参数与页面创建的任务相同。
 
 V2EX 的每日登录奖励通常在 **北京时间 08:00 后** 刷新，因此不建议安排在凌晨。脚本如果发现没有领取入口，会返回 `not_available`（退出码 `3`），不会误报成功。
 
@@ -108,7 +108,7 @@ V2EX 的每日登录奖励通常在 **北京时间 08:00 后** 刷新，因此�
 cd /home/xpf/services/tickd
 docker compose exec -u 10001 tickd \
   python3 /data/jobs/checkins/v2ex/checkin.py \
-  --cookie-file /data/jobs/checkins/v2ex/cookie \
+  --cookie-file /data/jobs/checkins/.secrets/v2ex/V2EX_COOKIE.<suffix> \
   --dry-run --json
 ```
 

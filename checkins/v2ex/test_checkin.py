@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
+import io
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -171,6 +174,19 @@ class CheckinFlowTests(unittest.TestCase):
             result = checkin.checkin(self._args())
         self.assertEqual(result.status, "not_available")
         self.assertEqual(result.exit_code(), 3)
+
+
+class MainTests(unittest.TestCase):
+    def test_nan_timeout(self) -> None:
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(checkin, "checkin") as run,
+            contextlib.redirect_stdout(stdout),
+        ):
+            code = checkin.main(["--timeout", "nan", "--json"])
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(stdout.getvalue())["status"], "config_error")
+        run.assert_not_called()
 
 
 class ResultTests(unittest.TestCase):

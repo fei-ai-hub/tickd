@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import urllib.error
@@ -106,6 +107,15 @@ class FetchError(Exception):
         self.headers = headers or {}
 
 
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so a manually supplied Cookie is never forwarded."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, "redirect refused", headers, fp
+        )
+
+
 def clean_cookie_text(raw: str) -> str:
     """去掉 BOM、零宽字符、换行和常见复制包裹。"""
     text = raw
@@ -185,6 +195,14 @@ def user_agent() -> str:
     return os.environ.get("NODESEEK_USER_AGENT", "").strip() or DEFAULT_USER_AGENT
 
 
+def validate_config(args: argparse.Namespace) -> None:
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        raise ConfigError("--timeout 必须是大于 0 的有限数字")
+    agent = user_agent()
+    if "\r" in agent or "\n" in agent:
+        raise ConfigError("NODESEEK_USER_AGENT 不能包含换行")
+
+
 def fetch(
     cookie: str, timeout: float, *, randomize: bool
 ) -> tuple[int, dict[str, str], str]:
@@ -206,8 +224,9 @@ def fetch(
     }
     target = f"{BASE_URL}{ATTENDANCE_PATH}?random={'true' if randomize else 'false'}"
     request = urllib.request.Request(target, data=b"{}", method="POST", headers=headers)
+    opener = urllib.request.build_opener(NoRedirectHandler)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             body = response.read().decode("utf-8", "replace")
             return (
                 response.status,
@@ -224,6 +243,8 @@ def fetch(
             if exc.headers
             else {},
         ) from exc
+    except ValueError as exc:
+        raise FetchError(f"请求配置无效：{exc}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise FetchError(f"网络错误：{exc}") from exc
 
@@ -347,6 +368,7 @@ def classify_response(
 
 def checkin(args: argparse.Namespace) -> CheckinResult:
     try:
+        validate_config(args)
         cookie = load_cookie(args)
     except ConfigError as exc:
         return result("config_error", str(exc))
@@ -379,8 +401,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.timeout <= 0:
-        value = result("config_error", "--timeout 必须大于 0")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        value = result("config_error", "--timeout 必须是大于 0 的有限数字")
     else:
         value = checkin(args)
 

@@ -251,8 +251,19 @@ func TestHTTPExecutorRejectsCrossHostRedirect(t *testing.T) {
 	}
 }
 
+func TestHTTPRedirectRejectsHTTPSDowngrade(t *testing.T) {
+	via := []*http.Request{
+		httptest.NewRequest(http.MethodGet, "http://example.com/", nil),
+		httptest.NewRequest(http.MethodGet, "https://example.com/", nil),
+	}
+	next := httptest.NewRequest(http.MethodGet, "http://example.com/next", nil)
+	if err := checkHTTPRedirect(next, via, true, nil); err == nil {
+		t.Fatal("expected https to http redirect to be rejected")
+	}
+}
+
 func TestIsDeniedIP(t *testing.T) {
-	for _, raw := range []string{"127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1", "::1", "fd00::1", "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1", "2001:db8::1"} {
+	for _, raw := range []string{"0.0.0.1", "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1", "192.88.99.1", "::1", "::127.0.0.1", "fd00::1", "64:ff9b::a9fe:a9fe", "64:ff9b:1::1", "2002:a9fe:a9fe::1", "2001:db8::1"} {
 		if !isDeniedIP(net.ParseIP(raw)) {
 			t.Errorf("%s should be denied", raw)
 		}

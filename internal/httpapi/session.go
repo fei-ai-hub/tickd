@@ -3,6 +3,7 @@ package httpapi
 import (
 	"crypto/subtle"
 	"errors"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -51,9 +52,13 @@ func (h *Handlers) login(c *gin.Context) {
 		return
 	}
 
+	if !isJSONContentType(c.GetHeader("Content-Type")) {
+		respondError(c, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+		return
+	}
 	var req loginRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		respondError(c, http.StatusBadRequest, "invalid_request", "username and password are required")
+	if err := bindJSON(c, &req); err != nil {
+		h.fail(c, err)
 		return
 	}
 	username := strings.TrimSpace(req.Username)
@@ -139,6 +144,10 @@ func (h *Handlers) changePassword(c *gin.Context) {
 		return
 	}
 
+	if !isJSONContentType(c.GetHeader("Content-Type")) {
+		respondError(c, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+		return
+	}
 	var req changePasswordRequest
 	if err := bindJSON(c, &req); err != nil {
 		h.fail(c, err)
@@ -271,8 +280,38 @@ func (h *Handlers) requestIsHTTPS(c *gin.Context) bool {
 	if c.Request.TLS != nil {
 		return true
 	}
-	if !h.trustProxy {
+	if !h.trustProxy || !isTrustedProxy(c.RemoteIP(), h.trustedProxies) {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")), "https")
+	value := c.GetHeader("X-Forwarded-Proto")
+	if comma := strings.IndexByte(value, ','); comma >= 0 {
+		value = value[:comma]
+	}
+	return strings.EqualFold(strings.TrimSpace(value), "https")
+}
+
+// isTrustedProxy reports whether the immediate peer is one of the configured
+// reverse proxies. Proxy headers must only be honored for these peers.
+func isTrustedProxy(remote string, proxies []string) bool {
+	ip := net.ParseIP(strings.TrimSpace(remote))
+	if ip == nil {
+		return false
+	}
+	for _, entry := range proxies {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			_, network, err := net.ParseCIDR(entry)
+			if err == nil && network.Contains(ip) {
+				return true
+			}
+			continue
+		}
+		if proxyIP := net.ParseIP(entry); proxyIP != nil && proxyIP.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }

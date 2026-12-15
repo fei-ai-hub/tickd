@@ -33,8 +33,9 @@ func NewRouter(cfg config.Config, svc *service.Service, credentials *auth.Manage
 		// X-Forwarded-Proto is only meaningful when the deployment explicitly
 		// declares trusted reverse proxies; otherwise a direct client could
 		// force the Secure cookie flag on plain HTTP.
-		trustProxy:   len(cfg.TrustedProxies) > 0,
-		authFailures: authFailures,
+		trustProxy:     false,
+		trustedProxies: nil,
+		authFailures:   authFailures,
 	}
 	if m != nil {
 		h.metrics = m.Handler()
@@ -48,6 +49,9 @@ func NewRouter(cfg config.Config, svc *service.Service, credentials *auth.Manage
 	if err := router.SetTrustedProxies(cfg.TrustedProxies); err != nil {
 		logger.Warn("invalid trusted proxy configuration; proxy headers are ignored", "error", err)
 		_ = router.SetTrustedProxies(nil)
+	} else if len(cfg.TrustedProxies) > 0 {
+		h.trustProxy = true
+		h.trustedProxies = append([]string(nil), cfg.TrustedProxies...)
 	}
 	router.Use(
 		securityHeadersMiddleware(),

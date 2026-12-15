@@ -357,9 +357,55 @@ func TestCheckinFileSecretIsNotInTaskConfig(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	content, _ = os.ReadFile(secretPath)
+	task, err = svc.GetTask(ctx, view.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, _ = executor.ParseConfig(model.TaskTypeShell, task.Config)
+	shell = parsed.(executor.ShellConfig)
+	newSecretPath := shell.Env["SECRET_FILE"]
+	if newSecretPath == "" || newSecretPath == secretPath {
+		t.Fatalf("expected a new versioned secret path, old=%q new=%q", secretPath, newSecretPath)
+	}
+	content, _ = os.ReadFile(newSecretPath)
 	if string(content) != "new-cookie-value" {
 		t.Fatalf("secret content after replace = %q", content)
+	}
+	if _, err := os.Stat(secretPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old secret file should be removed, stat err=%v", err)
+	}
+}
+
+func TestCheckinSecretCleanedWhenTaskCreationFails(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newTestService(t)
+	root := t.TempDir()
+	writeCheckinFilePlugin(t, root)
+	svc.cfg.CheckinDir = root
+
+	if _, err := svc.CreateTask(ctx, CreateTaskInput{
+		Name: "checkin-filecheck",
+		Type: model.TaskTypeShell,
+		Schedule: ScheduleInput{
+			Kind:     model.ScheduleCron,
+			Cron:     "0 9 * * *",
+			Timezone: "UTC",
+		},
+		Config: []byte(`{"command":"true"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SaveCheckin(ctx, "filecheck", CheckinSaveInput{Values: map[string]string{
+		"SECRET": "new-cookie-value",
+	}}); err == nil {
+		t.Fatal("expected task name collision to fail")
+	}
+	entries, err := os.ReadDir(filepath.Join(root, ".secrets", "filecheck"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("staged secret files should be cleaned up, got %d entries", len(entries))
 	}
 }
 

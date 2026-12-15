@@ -213,8 +213,9 @@ func TestTaskListOmitsConfigAndOperatorConfigIsRedacted(t *testing.T) {
 			"kind": "interval", "interval_seconds": 60, "timezone": "UTC",
 		},
 		"config": map[string]any{
-			"method": "GET",
-			"url":    "https://example.com/",
+			"method": "POST",
+			"url":    "https://example.com/path?api_key=url-secret#fragment",
+			"body":   "payload=body-secret",
 			"headers": map[string]any{
 				"Authorization": "Bearer http-secret",
 				"X-Trace":       "visible",
@@ -291,6 +292,9 @@ func TestTaskListOmitsConfigAndOperatorConfigIsRedacted(t *testing.T) {
 	if got := operatorShell["env"].(map[string]any)["API_TOKEN"]; got != "***" {
 		t.Fatalf("operator shell env = %v, want masked", got)
 	}
+	if got := operatorShell["command"]; got != "***" {
+		t.Fatalf("operator shell command = %v, want masked", got)
+	}
 
 	adminHTTP := configOf(adminDetail(httpTask.ID))
 	adminHeaders := adminHTTP["headers"].(map[string]any)
@@ -304,6 +308,12 @@ func TestTaskListOmitsConfigAndOperatorConfigIsRedacted(t *testing.T) {
 	}
 	if operatorHeaders["X-Trace"] != "visible" {
 		t.Fatalf("operator X-Trace = %v, want visible", operatorHeaders["X-Trace"])
+	}
+	if got := operatorHTTP["url"]; got != "https://example.com/path" {
+		t.Fatalf("operator url = %v, want query and fragment removed", got)
+	}
+	if got := operatorHTTP["body"]; got != "***" {
+		t.Fatalf("operator body = %v, want masked", got)
 	}
 }
 
@@ -385,11 +395,42 @@ func TestSessionLoginCSRFAndRole(t *testing.T) {
 	}
 }
 
+func TestPasswordLoginRequiresJSONContentType(t *testing.T) {
+	router, _ := newTestRouter(t)
+	body := `{"username":"` + testAdminUsername + `","password":"` + testAdminPassword + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/session", strings.NewReader(body))
+	req.Header.Set("Content-Type", "text/plain")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("status = %d, want %d body=%s", rec.Code, http.StatusUnsupportedMediaType, rec.Body.String())
+	}
+	if cookies := rec.Result().Cookies(); len(cookies) != 0 {
+		t.Fatalf("login CSRF attempt must not issue a session cookie: %+v", cookies)
+	}
+}
+
+func TestPasswordLoginRejectsTrailingJSON(t *testing.T) {
+	router, _ := newTestRouter(t)
+	body := `{"username":"` + testAdminUsername + `","password":"` + testAdminPassword + `"} {}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/session", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d body=%s", rec.Code, http.StatusBadRequest, rec.Body.String())
+	}
+	if cookies := rec.Result().Cookies(); len(cookies) != 0 {
+		t.Fatalf("trailing JSON must not issue a session cookie: %+v", cookies)
+	}
+}
+
 func TestSessionCookieSecureBehindProxy(t *testing.T) {
 	router, _ := newTestRouter(t, func(cfg *config.Config) {
 		cfg.TrustedProxies = []string{"127.0.0.1"}
 	})
 	req := newLoginRequest(t, testAdminUsername, testAdminPassword)
+	req.RemoteAddr = "127.0.0.1:12345"
 	req.Header.Set("X-Forwarded-Proto", "https")
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
@@ -399,6 +440,24 @@ func TestSessionCookieSecureBehindProxy(t *testing.T) {
 	cookies := rec.Result().Cookies()
 	if len(cookies) != 1 || !cookies[0].Secure {
 		t.Fatalf("cookie should be Secure behind HTTPS proxy: %+v", cookies)
+	}
+}
+
+func TestSessionCookieIgnoresForwardedProtoFromUntrustedPeer(t *testing.T) {
+	router, _ := newTestRouter(t, func(cfg *config.Config) {
+		cfg.TrustedProxies = []string{"127.0.0.1"}
+	})
+	req := newLoginRequest(t, testAdminUsername, testAdminPassword)
+	req.RemoteAddr = "192.0.2.10:12345"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].Secure {
+		t.Fatalf("untrusted peer must not control Secure: %+v", cookies)
 	}
 }
 

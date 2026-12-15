@@ -31,17 +31,19 @@ type Factory func(model.TaskType) (executor.Executor, error)
 
 // Runner claims queued runs and executes them with a bounded worker pool.
 type Runner struct {
-	store   *store.SQLiteStore
-	cfg     config.Config
-	clock   clock.Clock
-	logger  *slog.Logger
-	metrics *metrics.Metrics
-	alerts  *alert.Dispatcher
-	state   *runstate.Manager
-	factory Factory
-	wake    chan struct{}
-	done    chan struct{}
-	wg      sync.WaitGroup
+	store       *store.SQLiteStore
+	cfg         config.Config
+	clock       clock.Clock
+	logger      *slog.Logger
+	metrics     *metrics.Metrics
+	alerts      *alert.Dispatcher
+	state       *runstate.Manager
+	factory     Factory
+	wake        chan struct{}
+	done        chan struct{}
+	workersDone chan struct{}
+	workersOnce sync.Once
+	wg          sync.WaitGroup
 }
 
 // New creates a Runner.
@@ -64,6 +66,7 @@ func New(st *store.SQLiteStore, cfg config.Config, clk clock.Clock, logger *slog
 	return &Runner{
 		store: st, cfg: cfg, clock: clk, logger: logger, metrics: m, alerts: alerts,
 		state: state, factory: factory, wake: make(chan struct{}, 1), done: make(chan struct{}),
+		workersDone: make(chan struct{}),
 	}
 }
 
@@ -140,13 +143,14 @@ func (r *Runner) Wait(ctx context.Context) bool {
 	case <-ctx.Done():
 		return false
 	}
-	done := make(chan struct{})
-	go func() {
-		r.wg.Wait()
-		close(done)
-	}()
+	r.workersOnce.Do(func() {
+		go func() {
+			r.wg.Wait()
+			close(r.workersDone)
+		}()
+	})
 	select {
-	case <-done:
+	case <-r.workersDone:
 		return true
 	case <-ctx.Done():
 		return false
@@ -275,6 +279,9 @@ func (r *Runner) execute(run *model.TaskRun) {
 
 	fmt.Fprintf(writer, "[tickd] run finish status=%s duration_ms=%d\n", status, duration.Milliseconds())
 	if logErr := writer.Err(); logErr != nil {
+		// A log write failure is an infrastructure error, not a reason to
+		// re-run a command that may already have completed successfully.
+		result.Retryable = false
 		if status == model.RunSucceeded {
 			status = model.RunFailed
 			reason = "log_write_failed"

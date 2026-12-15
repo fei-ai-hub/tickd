@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -102,7 +103,7 @@ func TestRecoverCanceledRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := newRun(t, task, now)
-	if err := st.CreateManualRun(ctx, run, 100); err != nil {
+	if err := st.CreateManualRun(ctx, run, 0, 100); err != nil {
 		t.Fatal(err)
 	}
 	claimed, err := st.ClaimNextRun(ctx, now)
@@ -158,7 +159,7 @@ func TestFinishRunHonorsCancelRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := newRun(t, task, now)
-	if err := st.CreateManualRun(ctx, run, 100); err != nil {
+	if err := st.CreateManualRun(ctx, run, 0, 100); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.ClaimNextRun(ctx, now); err != nil {
@@ -191,7 +192,7 @@ func TestSetRunLogPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := newRun(t, task, now)
-	if err := st.CreateManualRun(ctx, run, 100); err != nil {
+	if err := st.CreateManualRun(ctx, run, 0, 100); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.ClaimNextRun(ctx, now); err != nil {
@@ -203,6 +204,72 @@ func TestSetRunLogPath(t *testing.T) {
 	got, err := st.GetRun(ctx, run.ID)
 	if err != nil || got.LogPath != "2026/12/13/x.log" {
 		t.Fatalf("run log path = %q err=%v", got.LogPath, err)
+	}
+}
+
+func TestListTasksOmitsConfig(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	task := newTestTask(t, time.Now().UTC().Add(time.Minute))
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	page, err := st.ListTasks(ctx, TaskFilter{Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 {
+		t.Fatalf("items = %d", len(page.Items))
+	}
+	if len(page.Items[0].Config) != 0 {
+		t.Fatalf("list task must omit config, got %s", page.Items[0].Config)
+	}
+	full, err := st.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(full.Config) == 0 {
+		t.Fatal("detail task must include config")
+	}
+}
+
+func TestScheduledRunCASChecksRevision(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	due := now.Add(-time.Second)
+	task := newTestTask(t, due)
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	next := now.Add(time.Minute)
+	run := newRun(t, task, now)
+	created, _, err := st.EnqueueScheduledRun(ctx, task.ID, due, task.Revision+1, &next, true, run, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created {
+		t.Fatal("stale task revision must not enqueue a scheduled run")
+	}
+	page, err := st.ListRuns(ctx, RunFilter{TaskID: task.ID, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 0 {
+		t.Fatalf("runs = %d, want 0", page.Total)
+	}
+}
+
+func TestManualRunRejectsStaleRevision(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	task := newTestTask(t, time.Now().UTC().Add(time.Minute))
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	run := newRun(t, task, time.Now().UTC())
+	if err := st.CreateManualRun(ctx, run, task.Revision+1, 100); !errors.Is(err, ErrConflict) {
+		t.Fatalf("error = %v, want ErrConflict", err)
 	}
 }
 
@@ -223,8 +290,12 @@ func TestTaskCRUDAndOptimisticUpdate(t *testing.T) {
 	if err := st.UpdateTask(ctx, got, got.Revision, task.NextRunAt, "", got.UpdatedAt); err != nil {
 		t.Fatal(err)
 	}
+	afterUpdate, err := st.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	advanced := next.Add(time.Minute)
-	if ok, err := st.AdvanceTaskSchedule(ctx, task.ID, next, &advanced, true); err != nil || !ok {
+	if ok, err := st.AdvanceTaskSchedule(ctx, task.ID, next, afterUpdate.Revision, &advanced, true); err != nil || !ok {
 		t.Fatalf("advance: ok=%v err=%v", ok, err)
 	}
 	got.Name = "again"
@@ -250,7 +321,7 @@ func TestEnqueueAndClaim(t *testing.T) {
 	next := now.Add(time.Minute)
 	run := newRun(t, task, due)
 	run.Trigger = model.TriggerSchedule
-	created, status, err := st.EnqueueScheduledRun(ctx, task.ID, due, &next, true, run, 100)
+	created, status, err := st.EnqueueScheduledRun(ctx, task.ID, due, task.Revision, &next, true, run, 100)
 	if err != nil || !created || status != model.RunQueued {
 		t.Fatalf("enqueue created=%v status=%s err=%v", created, status, err)
 	}
@@ -281,10 +352,10 @@ func TestClaimSkipsOverlap(t *testing.T) {
 	}
 	first := newRun(t, task, now.Add(-time.Second))
 	second := newRun(t, task, now.Add(-time.Second))
-	if err := st.CreateManualRun(ctx, first, 100); err != nil {
+	if err := st.CreateManualRun(ctx, first, 0, 100); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CreateManualRun(ctx, second, 100); err != nil {
+	if err := st.CreateManualRun(ctx, second, 0, 100); err != nil {
 		t.Fatal(err)
 	}
 	claimed, err := st.ClaimNextRun(ctx, now)
@@ -310,12 +381,12 @@ func TestQueueFullSkipped(t *testing.T) {
 		t.Fatal(err)
 	}
 	queued := newRun(t, task, now)
-	if err := st.CreateManualRun(ctx, queued, 100); err != nil {
+	if err := st.CreateManualRun(ctx, queued, 0, 100); err != nil {
 		t.Fatal(err)
 	}
 	next := now.Add(time.Minute)
 	run := newRun(t, task, now)
-	created, status, err := st.EnqueueScheduledRun(ctx, task.ID, *task.NextRunAt, &next, true, run, 1)
+	created, status, err := st.EnqueueScheduledRun(ctx, task.ID, *task.NextRunAt, task.Revision, &next, true, run, 1)
 	if err != nil || !created || status != model.RunSkipped {
 		t.Fatalf("created=%v status=%s err=%v", created, status, err)
 	}
@@ -334,7 +405,7 @@ func TestCancelAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	queued := newRun(t, task, now)
-	if err := st.CreateManualRun(ctx, queued, 100); err != nil {
+	if err := st.CreateManualRun(ctx, queued, 0, 100); err != nil {
 		t.Fatal(err)
 	}
 	status, err := st.RequestCancel(ctx, queued.ID, now)
@@ -343,7 +414,7 @@ func TestCancelAndRecovery(t *testing.T) {
 	}
 
 	running := newRun(t, task, now)
-	if err := st.CreateManualRun(ctx, running, 100); err != nil {
+	if err := st.CreateManualRun(ctx, running, 0, 100); err != nil {
 		t.Fatal(err)
 	}
 	claimed, err := st.ClaimNextRun(ctx, now)
@@ -368,7 +439,7 @@ func TestPurgeRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := newRun(t, task, now.Add(-time.Hour))
-	if err := st.CreateManualRun(ctx, run, 100); err != nil {
+	if err := st.CreateManualRun(ctx, run, 0, 100); err != nil {
 		t.Fatal(err)
 	}
 	claimed, err := st.ClaimNextRun(ctx, now.Add(-time.Hour))
