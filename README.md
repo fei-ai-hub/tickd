@@ -84,6 +84,12 @@ git push origin v0.4.1
 gh release create v0.4.1 --verify-tag --title "tickd v0.4.1" --generate-notes
 ```
 
+Release notes 至少列出上一个 release（首次发布时为上一个 tag）到当前 tag 的 commit。`--generate-notes` 会自动生成；发布前也可以用下面的命令核对：
+
+```bash
+git log --oneline --reverse v0.4.0..v0.4.1
+```
+
 也可以先在 GitHub Releases 页面选择已有 tag 创建 Release，再点击 Publish release。只有发布 Release 才会触发镜像构建和推送。
 
 注意：如果在 GitHub Actions 中用默认的 `GITHUB_TOKEN` 创建 Release，GitHub 不会再用该 `release` 事件触发本 workflow。Release 应由人工在页面或本地 `gh release create` 发布；如果以后要自动创建 Release，需要使用 PAT 或 GitHub App token。
