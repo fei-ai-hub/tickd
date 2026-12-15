@@ -2,7 +2,7 @@
 
 单机自托管的定时任务执行系统。通过 API 管理 Shell / HTTP 任务，支持 cron、固定间隔和一次性调度，记录每次运行的日志和结果，失败时可通过 Webhook 告警。
 
-当前版本：`0.4.0`（内置同源 Web 管理界面；DAG 暂不排期）。
+当前版本：`0.4.1`（内置同源 Web 管理界面；DAG 暂不排期）。
 
 ## 特性
 
@@ -70,7 +70,7 @@ docker compose up -d
 GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
 
 - 默认分支每次推送：`ghcr.io/fei-ai-hub/tickd:main`
-- 推送 `v*` Git tag：发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.4.0`），同时更新 `latest`
+- 推送 `v*` Git tag：发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.4.1`），同时更新 `latest`
 - `main` 只跟随默认分支，不会被稳定版发布覆盖
 - 生产部署只引用固定 `v*` tag，不使用 `main` 或 `latest`；只允许拉取，不允许在部署节点构建
 - 发布 job 使用组织统一 reusable workflow：`fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`，由它完成多架构构建、GHCR 推送和 package 可见性校验
@@ -78,15 +78,15 @@ GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
 镜像同时支持 `linux/amd64` 和 `linux/arm64`。发布新的稳定版本：
 
 ```bash
-git tag -a v0.4.0 -m "tickd v0.4.0"
-git push origin v0.4.0
+git tag -a v0.4.1 -m "tickd v0.4.1"
+git push origin v0.4.1
 ```
 
 拉取镜像：
 
 ```bash
 docker pull ghcr.io/fei-ai-hub/tickd:main
-docker pull ghcr.io/fei-ai-hub/tickd:v0.4.0
+docker pull ghcr.io/fei-ai-hub/tickd:v0.4.1
 docker pull ghcr.io/fei-ai-hub/tickd:latest
 ```
 
@@ -292,4 +292,5 @@ node ui_test.mjs
 - `v0.2.2`：Web UI 改为用户名/密码登录；数据目录改为 bind mount；API Key 继续用于 API 客户端
 - `v0.3.0`：首次登录强制修改密码，忘记密码可通过环境变量重置；镜像内置 Python 3 和 git，便于迁移脚本类定时任务
 - `v0.4.0`：新增插件化签到页面，内置 V2EX 签到脚本；签到任务使用独立映射表和 0600 secret 文件保存敏感输入
+- `v0.4.1`：新增 NodeSeek 签到插件（固定/随机奖励、Cloudflare/风控识别）和签到插件开发规范
 - DAG / 任务依赖：暂不排期，若后续确认将使用独立的工作流模型

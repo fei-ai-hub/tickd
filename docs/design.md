@@ -2,8 +2,8 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | v0.4.0 已实现 |
-| 版本 | v0.4.0 |
+| 状态 | v0.4.1 已实现 |
+| 版本 | v0.4.1 |
 | 日期 | 2026-12-13 |
 | 项目 | tickd（独立项目） |
 | 阶段 | 已实现，随代码提交 |
@@ -772,6 +772,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - `file: true` 的敏感字段写入 `TICKD_CHECKIN_DIR/.secrets/<plugin>/<key>`（目录 `0700`、文件 `0600`），任务只拿到 `<KEY>_FILE` 路径；这样 Cookie 等明文不会进入任务配置或运行快照。V2EX、NodeSeek 插件使用该模式。
 - 无法解析或校验失败的插件会被跳过，API 返回 `warnings`，不会让整个签到页 500。
 - 删除插件目录不会删除已创建的 `checkin-<id>` 任务，需要在任务页面手动暂停或删除；删除任务时会同时删除映射。
+- v0.4.1 补充 NodeSeek 签到插件（固定/随机奖励、Cloudflare/风控分类）和 `checkins/PLUGIN_GUIDE.md` 开发规范。
 
 ## 9. 配置项
 
@@ -913,7 +914,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - 应用以非 root 用户运行，`/data` 在镜像内预创建并设置属主。
 - 版本号通过构建参数写入二进制，启动日志可显示。
 - v0.2 起 Web UI 静态资源嵌入二进制，由同一容器同源提供；不新增前端容器，也不依赖外部 CDN。
-- GitHub Actions 在测试通过后发布多架构镜像：默认分支推送发布 `ghcr.io/fei-ai-hub/tickd:main`；推送 `v*` Git tag 发布同名稳定版并更新 `latest`，例如 `ghcr.io/fei-ai-hub/tickd:v0.4.0` 和 `ghcr.io/fei-ai-hub/tickd:latest`。`main` 只跟随默认分支，不会被稳定版覆盖。发布使用 `GITHUB_TOKEN` 和 `packages: write`，不依赖额外仓库密钥。
+- GitHub Actions 在测试通过后发布多架构镜像：默认分支推送发布 `ghcr.io/fei-ai-hub/tickd:main`；推送 `v*` Git tag 发布同名稳定版并更新 `latest`，例如 `ghcr.io/fei-ai-hub/tickd:v0.4.1` 和 `ghcr.io/fei-ai-hub/tickd:latest`。`main` 只跟随默认分支，不会被稳定版覆盖。发布使用 `GITHUB_TOKEN` 和 `packages: write`，不依赖额外仓库密钥。
 
 ### 12.2 Compose 示例
 
@@ -922,7 +923,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 ```yaml
 services:
   tickd:
-    image: ghcr.io/fei-ai-hub/tickd:v0.4.0
+    image: ghcr.io/fei-ai-hub/tickd:v0.4.1
     container_name: tickd
     restart: unless-stopped
     init: true
@@ -1095,4 +1096,4 @@ v0.1 已实现 M1 + M2；v0.2 已实现 M3 中的 Web UI 部分（任务管理�
 6. **后续范围**：Web UI 已纳入 v0.2；DAG 暂定不排期。如果 DAG 要做，是否接受单独的 `workflows` / `workflow_runs` 模型，而不是改造现有任务表？
 7. **Web UI 技术栈**：已选择原生 ES2020 + HTML/CSS，零框架、零构建链，源码在 `web/` 并通过 `go:embed` 发布。
 
-v0.1 已按本设计实现；v0.2 已实现 Web UI；v0.3.0 已实现 Web UI 首次登录强制改密/密码重置，并在镜像中内置 Python 3 和 git；v0.4.0 已实现插件化签到页面、签到任务映射和敏感输入 secret 文件。以上其余条目为后续版本或运维决策的待确认项。
+v0.1 已按本设计实现；v0.2 已实现 Web UI；v0.3.0 已实现 Web UI 首次登录强制改密/密码重置，并在镜像中内置 Python 3 和 git；v0.4.0 已实现插件化签到页面、签到任务映射和敏感输入 secret 文件；v0.4.1 补充 NodeSeek 签到插件和插件开发规范。以上其余条目为后续版本或运维决策的待确认项。
