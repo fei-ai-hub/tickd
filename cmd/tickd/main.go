@@ -68,6 +68,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
+	cfg.SecretKey = nil
 	defer func() {
 		if st != nil {
 			_ = st.Close()
@@ -102,8 +103,11 @@ func run() error {
 	m := metrics.New(st, logger)
 	state := runstate.New()
 	alerts := alert.New(cfg, logger, m)
-	alerts.Start(ctx)
 	svc := service.New(st, cfg, clock.System{}, logger, m, state, alerts)
+	if err := svc.ConfigureAlerts(ctx); err != nil {
+		return fmt.Errorf("configure alerts: %w", err)
+	}
+	alerts.Start(ctx)
 	run := runner.New(st, cfg, clock.System{}, logger, m, alerts, state, nil)
 	sched := scheduler.New(st, cfg, clock.System{}, logger, m, run.Wake)
 	svc.SetWake(func() {
@@ -320,6 +324,7 @@ func hardenProcess(logger *slog.Logger) {
 // the values from ordinary environment inspection as well.
 func clearSecretEnv() {
 	for _, key := range []string{
+		"TICKD_SECRET_KEY", "TICKD_SECRET_KEY_FILE",
 		"TICKD_ADMIN_KEY", "TICKD_ADMIN_KEY_FILE",
 		"TICKD_OPERATOR_KEY", "TICKD_OPERATOR_KEY_FILE",
 		"TICKD_ADMIN_PASSWORD", "TICKD_ADMIN_PASSWORD_FILE",
