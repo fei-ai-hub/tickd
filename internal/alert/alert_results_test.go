@@ -241,6 +241,78 @@ func TestQueueDropOutcome(t *testing.T) {
 		}
 	})
 
+	t.Run("evicted oldest emits outcome when retry fails", func(t *testing.T) {
+		m := metrics.New(nil, nil)
+		d := New(config.Config{
+			AlertWebhookURL: "http://example.invalid/",
+			AlertTimeout:    time.Second,
+		}, nil, m)
+		d.ConfigureNotifyHub(&NotifyHubConfig{
+			BaseURL:  "http://example.invalid",
+			SendKey:  "nh_send_test",
+			Channels: []string{"ops-mail"},
+			Timeout:  time.Second,
+		})
+		outcomes := make(chan Outcome, 4)
+		d.SetResultHandler(func(o Outcome) {
+			outcomes <- o
+		})
+
+		oldHook := afterQueueFullPop
+		afterQueueFullPop = func(d *Dispatcher) {
+			// Refill the slot freed by evicting the oldest payload so the
+			// retry send below fails.
+			d.queue <- Payload{Run: RunInfo{ID: "concurrent-producer"}}
+		}
+		t.Cleanup(func() { afterQueueFullPop = oldHook })
+
+		for i := 0; i < queueSize; i++ {
+			if !d.Enqueue(Payload{Run: RunInfo{ID: strconv.Itoa(i)}}) {
+				t.Fatalf("enqueue %d failed", i)
+			}
+		}
+		if d.Enqueue(Payload{Run: RunInfo{ID: "newest"}}) {
+			t.Fatal("enqueue newest returned true when freed slot was refilled, want false")
+		}
+
+		var got []Outcome
+		for {
+			select {
+			case outcome := <-outcomes:
+				got = append(got, outcome)
+				continue
+			default:
+			}
+			break
+		}
+
+		wantIDs := []string{"0", "newest"}
+		if len(got) != len(wantIDs) {
+			t.Fatalf("got %d outcomes, want %d: %+v", len(got), len(wantIDs), got)
+		}
+		wantResults := []TargetResult{
+			{Target: "webhook", Status: "dropped", Error: "alert queue full"},
+			{Target: "notify_hub", Status: "dropped", Error: "alert queue full"},
+		}
+		for i, wantID := range wantIDs {
+			if got[i].Reason != ReasonQueueFull {
+				t.Fatalf("outcome[%d].Reason = %q, want %q", i, got[i].Reason, ReasonQueueFull)
+			}
+			if got[i].Payload.Run.ID != wantID {
+				t.Fatalf("outcome[%d].Payload.Run.ID = %q, want %q", i, got[i].Payload.Run.ID, wantID)
+			}
+			if !reflect.DeepEqual(got[i].Results, wantResults) {
+				t.Fatalf("outcome[%d].Results = %+v, want %+v", i, got[i].Results, wantResults)
+			}
+		}
+		if got := alertDeliveryCount(t, m, "webhook", "dropped"); got != 1 {
+			t.Fatalf("webhook dropped metric = %v, want 1", got)
+		}
+		if got := alertDeliveryCount(t, m, "notify_hub", "dropped"); got != 1 {
+			t.Fatalf("notify_hub dropped metric = %v, want 1", got)
+		}
+	})
+
 	t.Run("disabled dispatcher emits disabled outcome", func(t *testing.T) {
 		d := New(config.Config{}, nil, nil)
 		outcomes := make(chan Outcome, 1)

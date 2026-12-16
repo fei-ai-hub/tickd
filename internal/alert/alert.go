@@ -186,6 +186,10 @@ func (d *Dispatcher) droppedResults() []TargetResult {
 	return results
 }
 
+// afterQueueFullPop runs after Enqueue evicts the oldest queued payload and
+// before it retries the send to the freed slot. It is a test seam.
+var afterQueueFullPop = func(*Dispatcher) {}
+
 // Enqueue adds an alert without blocking. It returns false when alerts are
 // disabled or the queue is full.
 func (d *Dispatcher) Enqueue(payload Payload) bool {
@@ -205,6 +209,9 @@ func (d *Dispatcher) Enqueue(payload Payload) bool {
 			droppedOld = true
 		default:
 		}
+		if droppedOld {
+			afterQueueFullPop(d)
+		}
 		select {
 		case d.queue <- payload:
 			d.logger.Warn("alert queue full, dropped oldest alert", "event", payload.Event, "run_id", payload.Run.ID)
@@ -220,6 +227,13 @@ func (d *Dispatcher) Enqueue(payload Payload) bool {
 		default:
 			d.logger.Warn("alert queue full, dropping payload", "event", payload.Event, "run_id", payload.Run.ID)
 			d.recordDropped()
+			if droppedOld {
+				d.emitOutcome(Outcome{
+					Payload: droppedPayload,
+					Results: d.droppedResults(),
+					Reason:  ReasonQueueFull,
+				})
+			}
 			d.emitOutcome(Outcome{
 				Payload: payload,
 				Results: d.droppedResults(),
