@@ -2,7 +2,7 @@
 
 单机自托管的定时任务执行系统。通过 API 管理 Shell / HTTP 任务，支持 cron、固定间隔和一次性调度，记录每次运行的日志和结果，失败时可通过通用 Webhook 或经 Web 管理界面配置的 notify-hub 告警。
 
-当前版本：`0.5.0`（内置同源 Web 管理界面；DAG 暂不排期）。
+当前版本：`0.6.0`（内置同源 Web 管理界面；DAG 暂不排期）。
 
 ## 特性
 
@@ -73,7 +73,7 @@ docker compose up -d
 GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
 
 - 默认分支每次推送：`ghcr.io/fei-ai-hub/tickd:main`
-- 发布与 `v*` tag 关联的非预发布 GitHub Release：按该 Release 的 tag 构建并发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.5.0`），同时更新 `latest`
+- 发布与 `v*` tag 关联的非预发布 GitHub Release：按该 Release 的 tag 构建并发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.6.0`），同时更新 `latest`
 - 单纯推送 `v*` Git tag 只运行 CI 测试（含本地 docker build 验证），不会构建或推送 GHCR 镜像；预发布（prerelease）和草稿（draft）Release 不会发布稳定镜像
 - `main` 只跟随默认分支，不会被稳定版发布覆盖
 - 生产部署只引用固定 `v*` tag，不使用 `main` 或 `latest`；只允许拉取，不允许在部署节点构建
@@ -82,15 +82,15 @@ GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
 镜像同时支持 `linux/amd64` 和 `linux/arm64`。发布新的稳定版本：
 
 ```bash
-git tag -a v0.5.0 -m "tickd v0.5.0"
-git push origin v0.5.0
-gh release create v0.5.0 --verify-tag --title "tickd v0.5.0" --generate-notes
+git tag -a v0.6.0 -m "tickd v0.6.0"
+git push origin v0.6.0
+gh release create v0.6.0 --verify-tag --title "tickd v0.6.0" --generate-notes
 ```
 
 Release notes 至少列出上一个 release（首次发布时为上一个 tag）到当前 tag 的 commit。`--generate-notes` 会自动生成；发布前也可以用下面的命令核对：
 
 ```bash
-git log --oneline --reverse v0.4.2..v0.5.0
+git log --oneline --reverse v0.5.0..v0.6.0
 ```
 
 也可以先在 GitHub Releases 页面选择已有 tag 创建 Release，再点击 Publish release。只有发布 Release 才会触发镜像构建和推送。
@@ -101,7 +101,7 @@ git log --oneline --reverse v0.4.2..v0.5.0
 
 ```bash
 docker pull ghcr.io/fei-ai-hub/tickd:main
-docker pull ghcr.io/fei-ai-hub/tickd:v0.5.0
+docker pull ghcr.io/fei-ai-hub/tickd:v0.6.0
 docker pull ghcr.io/fei-ai-hub/tickd:latest
 ```
 
@@ -343,4 +343,5 @@ node ui_test.mjs
 - `v0.4.1`：新增 NodeSeek 签到插件（固定/随机奖励、Cloudflare/风控识别）和签到插件开发规范
 - `v0.4.2`：代码审查修复与安全加固：登录 CSRF、签到 secret 事务化、认证/代理头/SSRF/重定向、调度与重试一致性、迁移与索引；UI E2E 进入 CI
 - `v0.5.0`：新增 Web UI 配置的 notify-hub 告警集成：发送密钥以 AES-256-GCM 加密存库、`TICKD_SECRET_KEY` 主密钥启动校验、`alert_settings` 迁移与多目标告警投递
+- `v0.6.0`：新增任务级告警开关、运行告警汇总状态与 Webhook/notify-hub 逐目标投递明细；删除任务时同步删除运行记录与日志
 - DAG / 任务依赖：暂不排期，若后续确认将使用独立的工作流模型

@@ -2,8 +2,8 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | v0.5.0 已实现 |
-| 版本 | v0.5.0 |
+| 状态 | v0.6.0 已实现 |
+| 版本 | v0.6.0 |
 | 日期 | 2026-12-16 |
 | 项目 | tickd（独立项目） |
 | 阶段 | 已实现，随代码提交 |
@@ -1061,7 +1061,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - 应用以非 root 用户运行，`/data` 在镜像内预创建并设置属主。
 - 版本号通过构建参数写入二进制，启动日志可显示。
 - v0.2 起 Web UI 静态资源嵌入二进制，由同一容器同源提供；不新增前端容器，也不依赖外部 CDN。
-- GitHub Actions 在测试通过后发布多架构镜像：默认分支推送发布 `ghcr.io/fei-ai-hub/tickd:main`；发布与 `v*` tag 关联的非预发布 GitHub Release 时，按该 Release 的 tag 发布同名稳定版并更新 `latest`，例如 `ghcr.io/fei-ai-hub/tickd:v0.5.0` 和 `ghcr.io/fei-ai-hub/tickd:latest`；单纯推送 tag 或发布预发布/草稿 Release 不发布稳定镜像。`main` 只跟随默认分支，不会被稳定版覆盖。发布使用 `GITHUB_TOKEN` 和 `packages: write`，不依赖额外仓库密钥。
+- GitHub Actions 在测试通过后发布多架构镜像：默认分支推送发布 `ghcr.io/fei-ai-hub/tickd:main`；发布与 `v*` tag 关联的非预发布 GitHub Release 时，按该 Release 的 tag 发布同名稳定版并更新 `latest`，例如 `ghcr.io/fei-ai-hub/tickd:v0.6.0` 和 `ghcr.io/fei-ai-hub/tickd:latest`；单纯推送 tag 或发布预发布/草稿 Release 不发布稳定镜像。`main` 只跟随默认分支，不会被稳定版覆盖。发布使用 `GITHUB_TOKEN` 和 `packages: write`，不依赖额外仓库密钥。
 
 ### 12.2 Compose 示例
 
@@ -1070,7 +1070,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 ```yaml
 services:
   tickd:
-    image: ghcr.io/fei-ai-hub/tickd:v0.5.0
+    image: ghcr.io/fei-ai-hub/tickd:v0.6.0
     container_name: tickd
     restart: unless-stopped
     init: true
@@ -1253,4 +1253,4 @@ v0.1 已实现 M1 + M2；v0.2 已实现 M3 中的 Web UI 部分（任务管理�
 6. **后续范围**：Web UI 已纳入 v0.2；DAG 暂定不排期。如果 DAG 要做，是否接受单独的 `workflows` / `workflow_runs` 模型，而不是改造现有任务表？
 7. **Web UI 技术栈**：已选择原生 ES2020 + HTML/CSS，零框架、零构建链，源码在 `web/` 并通过 `go:embed` 发布。
 
-v0.1 已按本设计实现；v0.2 已实现 Web UI；v0.3.0 已实现 Web UI 首次登录强制改密/密码重置，并在镜像中内置 Python 3 和 git；v0.4.0 已实现插件化签到页面、签到任务映射和敏感输入 secret 文件；v0.4.1 补充 NodeSeek 签到插件和插件开发规范；v0.4.2 完成代码审查修复与安全加固；v0.5.0 完成可选的 notify-hub 告警设置、主密钥加密发送密钥与多目标告警投递，并增加任务级告警开关、运行告警汇总状态与逐目标投递明细。以上其余条目为后续版本或运维决策的待确认项。
+v0.1 已按本设计实现；v0.2 已实现 Web UI；v0.3.0 已实现 Web UI 首次登录强制改密/密码重置，并在镜像中内置 Python 3 和 git；v0.4.0 已实现插件化签到页面、签到任务映射和敏感输入 secret 文件；v0.4.1 补充 NodeSeek 签到插件和插件开发规范；v0.4.2 完成代码审查修复与安全加固；v0.5.0 完成可选的 notify-hub 告警设置、主密钥加密发送密钥与多目标告警投递；v0.6.0 增加任务级告警开关、运行告警汇总状态与逐目标投递明细，并实现删除任务时同步删除运行记录与日志。以上其余条目为后续版本或运维决策的待确认项。
