@@ -72,10 +72,10 @@ docker compose up -d
 
 GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
 
-- 默认分支每次推送：`ghcr.io/fei-ai-hub/tickd:main`
+- 默认分支每次推送：只运行 `test` + `ui-e2e` CI 校验，不构建或推送镜像
 - 发布与 `v*` tag 关联的非预发布 GitHub Release：按该 Release 的 tag 构建并发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.6.0`），同时更新 `latest`
 - 单纯推送 `v*` Git tag 不触发 CI 或镜像发布（tag 必须打在已通过默认分支 CI 的提交上）；预发布（prerelease）和草稿（draft）Release 不会发布稳定镜像
-- `main` 只跟随默认分支，不会被稳定版发布覆盖
+- 不发布 `:main` 开发镜像；稳定版镜像只在发布 GitHub Release 时构建
 - 生产部署只引用固定 `v*` tag，不使用 `main` 或 `latest`；只允许拉取，不允许在部署节点构建
 - 发布 job 使用组织统一 reusable workflow：`fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`，由它完成多架构构建、GHCR 推送和 package 可见性校验
 
@@ -100,7 +100,6 @@ git log --oneline --reverse v0.5.0..v0.6.0
 拉取镜像：
 
 ```bash
-docker pull ghcr.io/fei-ai-hub/tickd:main
 docker pull ghcr.io/fei-ai-hub/tickd:v0.6.0
 docker pull ghcr.io/fei-ai-hub/tickd:latest
 ```

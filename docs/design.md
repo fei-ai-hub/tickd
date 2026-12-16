@@ -1061,7 +1061,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - 应用以非 root 用户运行，`/data` 在镜像内预创建并设置属主。
 - 版本号通过构建参数写入二进制，启动日志可显示。
 - v0.2 起 Web UI 静态资源嵌入二进制，由同一容器同源提供；不新增前端容器，也不依赖外部 CDN。
-- GitHub Actions 在测试通过后发布多架构镜像：默认分支推送发布 `ghcr.io/fei-ai-hub/tickd:main`；发布与 `v*` tag 关联的非预发布 GitHub Release 时，按该 Release 的 tag 发布同名稳定版并更新 `latest`，例如 `ghcr.io/fei-ai-hub/tickd:v0.6.0` 和 `ghcr.io/fei-ai-hub/tickd:latest`；单纯推送 tag 不触发 CI 或镜像发布（tag 须打在已通过默认分支 CI 的提交上），发布预发布/草稿 Release 不发布稳定镜像。`master` 分支连续推送和 PR 更新会通过 concurrency 取消旧运行，避免重复消耗 Actions。`main` 只跟随默认分支，不会被稳定版覆盖。发布使用 `GITHUB_TOKEN` 和 `packages: write`，不依赖额外仓库密钥。
+- GitHub Actions 在测试通过后发布多架构镜像：默认分支推送只运行 `test` + `ui-e2e` CI 校验，不发布 `:main` 开发镜像；发布与 `v*` tag 关联的非预发布 GitHub Release 时，按该 Release 的 tag 发布同名稳定版并更新 `latest`，例如 `ghcr.io/fei-ai-hub/tickd:v0.6.0` 和 `ghcr.io/fei-ai-hub/tickd:latest`；单纯推送 tag 不触发 CI 或镜像发布（tag 须打在已通过默认分支 CI 的提交上），发布预发布/草稿 Release 不发布稳定镜像。`master` 分支连续推送和 PR 更新会通过 concurrency 取消旧运行，避免重复消耗 Actions。发布使用 `GITHUB_TOKEN` 和 `packages: write`，不依赖额外仓库密钥。
 
 ### 12.2 Compose 示例
 
