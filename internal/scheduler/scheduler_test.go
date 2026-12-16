@@ -47,6 +47,7 @@ func schedulerTask(t *testing.T, next time.Time, policy model.MisfirePolicy) *mo
 		IntervalSeconds:     60,
 		Timezone:            "UTC",
 		Enabled:             true,
+		AlertEnabled:        true,
 		NextRunAt:           &next,
 		MisfirePolicy:       policy,
 		ConcurrencyPolicy:   model.ConcurrencyForbid,

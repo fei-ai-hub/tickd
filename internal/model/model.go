@@ -109,6 +109,7 @@ type Task struct {
 	RunAt               *time.Time
 	Timezone            string
 	Enabled             bool
+	AlertEnabled        bool
 	NextRunAt           *time.Time
 	MisfirePolicy       MisfirePolicy
 	ConcurrencyPolicy   ConcurrencyPolicy
@@ -136,6 +137,7 @@ type RunSnapshot struct {
 	RetryBackoffSeconds int               `json:"retry_backoff_seconds"`
 	Idempotent          bool              `json:"idempotent"`
 	ConcurrencyPolicy   ConcurrencyPolicy `json:"concurrency_policy"`
+	AlertEnabled        *bool             `json:"alert_enabled,omitempty"`
 }
 
 // TaskRun is one attempt to execute a task.
@@ -146,6 +148,7 @@ type TaskRun struct {
 	TaskType             TaskType
 	Trigger              RunTrigger
 	Status               RunStatus
+	AlertStatus          AlertStatus
 	Attempt              int
 	RetryOfRunID         *string
 	ScheduledAt          time.Time

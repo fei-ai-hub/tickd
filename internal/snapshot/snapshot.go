@@ -9,6 +9,7 @@ import (
 
 // Build captures the immutable execution configuration for a run.
 func Build(task *model.Task) (json.RawMessage, error) {
+	alertEnabled := task.AlertEnabled
 	snap := model.RunSnapshot{
 		TaskID:              task.ID,
 		TaskName:            task.Name,
@@ -19,6 +20,7 @@ func Build(task *model.Task) (json.RawMessage, error) {
 		RetryBackoffSeconds: task.RetryBackoffSeconds,
 		Idempotent:          task.Idempotent,
 		ConcurrencyPolicy:   task.ConcurrencyPolicy,
+		AlertEnabled:        &alertEnabled,
 	}
 	data, err := json.Marshal(snap)
 	if err != nil {

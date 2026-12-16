@@ -203,14 +203,15 @@ func insertTaskTx(ctx context.Context, ex execer, task *model.Task) error {
 	_, err := ex.ExecContext(ctx, `
 		INSERT INTO tasks (
 			id, name, description, type, config_json, schedule_kind, cron_expr,
-			interval_seconds, run_at, timezone, enabled, next_run_at,
+			interval_seconds, run_at, timezone, enabled, alert_enabled, next_run_at,
 			misfire_policy, concurrency_policy, timeout_seconds, max_attempts,
 			retry_backoff_seconds, jitter_seconds, idempotent, revision, paused,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		task.ID, task.Name, task.Description, string(task.Type), string(task.Config),
 		string(task.ScheduleKind), nullString(task.CronExpr), nullInt(task.IntervalSeconds),
-		nullTimeMillis(task.RunAt), task.Timezone, boolToInt(task.Enabled), nullTimeMillis(task.NextRunAt),
+		nullTimeMillis(task.RunAt), task.Timezone, boolToInt(task.Enabled), boolToInt(task.AlertEnabled),
+		nullTimeMillis(task.NextRunAt),
 		string(task.MisfirePolicy), string(task.ConcurrencyPolicy), task.TimeoutSeconds, task.MaxAttempts,
 		task.RetryBackoffSeconds, task.JitterSeconds, boolToInt(task.Idempotent),
 		task.Revision, boolToInt(task.Paused),
@@ -312,14 +313,15 @@ func (s *SQLiteStore) UpdateTask(ctx context.Context, task *model.Task, expected
 		UPDATE tasks SET
 			name = ?, description = ?, type = ?, config_json = ?, schedule_kind = ?,
 			cron_expr = ?, interval_seconds = ?, run_at = ?, timezone = ?,
-			enabled = ?, next_run_at = ?, misfire_policy = ?, concurrency_policy = ?,
+			enabled = ?, alert_enabled = ?, next_run_at = ?, misfire_policy = ?, concurrency_policy = ?,
 			timeout_seconds = ?, max_attempts = ?, retry_backoff_seconds = ?,
 			jitter_seconds = ?, idempotent = ?, paused = ?, revision = revision + 1,
 			updated_at = ?
 		WHERE id = ? AND deleted_at IS NULL AND revision = ? AND next_run_at IS ?`,
 		task.Name, task.Description, string(task.Type), string(task.Config), string(task.ScheduleKind),
 		nullString(task.CronExpr), nullInt(task.IntervalSeconds), nullTimeMillis(task.RunAt), task.Timezone,
-		boolToInt(task.Enabled), nullTimeMillis(task.NextRunAt), string(task.MisfirePolicy),
+		boolToInt(task.Enabled), boolToInt(task.AlertEnabled), nullTimeMillis(task.NextRunAt),
+		string(task.MisfirePolicy),
 		string(task.ConcurrencyPolicy), task.TimeoutSeconds, task.MaxAttempts,
 		task.RetryBackoffSeconds, task.JitterSeconds, boolToInt(task.Idempotent),
 		boolToInt(task.Paused), timeToMillis(task.UpdatedAt),
@@ -475,7 +477,7 @@ func (s *SQLiteStore) AdvanceTaskSchedule(ctx context.Context, taskID string, ex
 
 const taskSelect = `SELECT
 		id, name, description, type, config_json, schedule_kind, cron_expr,
-		interval_seconds, run_at, timezone, enabled, next_run_at,
+		interval_seconds, run_at, timezone, enabled, alert_enabled, next_run_at,
 		misfire_policy, concurrency_policy, timeout_seconds, max_attempts,
 		retry_backoff_seconds, jitter_seconds, idempotent, revision, paused,
 		created_at, updated_at, deleted_at
@@ -483,7 +485,7 @@ const taskSelect = `SELECT
 
 const taskSummarySelect = `SELECT
 		id, name, description, type, schedule_kind, cron_expr,
-		interval_seconds, run_at, timezone, enabled, next_run_at,
+		interval_seconds, run_at, timezone, enabled, alert_enabled, next_run_at,
 		misfire_policy, concurrency_policy, timeout_seconds, max_attempts,
 		retry_backoff_seconds, jitter_seconds, idempotent, revision, paused,
 		created_at, updated_at, deleted_at
@@ -503,6 +505,7 @@ func scanTask(scanner rowScanner) (*model.Task, error) {
 		interval     sql.NullInt64
 		runAt        sql.NullInt64
 		enabled      int
+		alertEnabled int
 		nextRunAt    sql.NullInt64
 		misfire      string
 		concurrency  string
@@ -515,7 +518,7 @@ func scanTask(scanner rowScanner) (*model.Task, error) {
 	)
 	err := scanner.Scan(
 		&task.ID, &task.Name, &task.Description, &taskType, &config, &scheduleKind, &cronExpr,
-		&interval, &runAt, &task.Timezone, &enabled, &nextRunAt,
+		&interval, &runAt, &task.Timezone, &enabled, &alertEnabled, &nextRunAt,
 		&misfire, &concurrency, &task.TimeoutSeconds, &task.MaxAttempts,
 		&task.RetryBackoffSeconds, &task.JitterSeconds, &idempotent, &revision, &paused,
 		&createdAt, &updatedAt, &deletedAt,
@@ -530,6 +533,7 @@ func scanTask(scanner rowScanner) (*model.Task, error) {
 	task.IntervalSeconds = int(interval.Int64)
 	task.RunAt = timePtrFromNull(runAt)
 	task.Enabled = enabled != 0
+	task.AlertEnabled = alertEnabled != 0
 	task.NextRunAt = timePtrFromNull(nextRunAt)
 	task.MisfirePolicy = model.MisfirePolicy(misfire)
 	task.ConcurrencyPolicy = model.ConcurrencyPolicy(concurrency)
@@ -551,6 +555,7 @@ func scanTaskSummary(scanner rowScanner) (*model.Task, error) {
 		interval     sql.NullInt64
 		runAt        sql.NullInt64
 		enabled      int
+		alertEnabled int
 		nextRunAt    sql.NullInt64
 		misfire      string
 		concurrency  string
@@ -563,7 +568,7 @@ func scanTaskSummary(scanner rowScanner) (*model.Task, error) {
 	)
 	err := scanner.Scan(
 		&task.ID, &task.Name, &task.Description, &taskType, &scheduleKind, &cronExpr,
-		&interval, &runAt, &task.Timezone, &enabled, &nextRunAt,
+		&interval, &runAt, &task.Timezone, &enabled, &alertEnabled, &nextRunAt,
 		&misfire, &concurrency, &task.TimeoutSeconds, &task.MaxAttempts,
 		&task.RetryBackoffSeconds, &task.JitterSeconds, &idempotent, &revision, &paused,
 		&createdAt, &updatedAt, &deletedAt,
@@ -577,6 +582,7 @@ func scanTaskSummary(scanner rowScanner) (*model.Task, error) {
 	task.IntervalSeconds = int(interval.Int64)
 	task.RunAt = timePtrFromNull(runAt)
 	task.Enabled = enabled != 0
+	task.AlertEnabled = alertEnabled != 0
 	task.NextRunAt = timePtrFromNull(nextRunAt)
 	task.MisfirePolicy = model.MisfirePolicy(misfire)
 	task.ConcurrencyPolicy = model.ConcurrencyPolicy(concurrency)

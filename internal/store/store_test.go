@@ -35,6 +35,7 @@ func newTestTask(t *testing.T, next time.Time) *model.Task {
 		IntervalSeconds:     60,
 		Timezone:            "UTC",
 		Enabled:             true,
+		AlertEnabled:        true,
 		NextRunAt:           &next,
 		MisfirePolicy:       model.MisfireSkip,
 		ConcurrencyPolicy:   model.ConcurrencyForbid,

@@ -56,6 +56,7 @@ func runnerTask(t *testing.T, command string, maxAttempts, timeoutSeconds int) *
 		IntervalSeconds:     60,
 		Timezone:            "UTC",
 		Enabled:             true,
+		AlertEnabled:        true,
 		MisfirePolicy:       model.MisfireSkip,
 		ConcurrencyPolicy:   model.ConcurrencyForbid,
 		TimeoutSeconds:      timeoutSeconds,
