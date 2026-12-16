@@ -15,7 +15,7 @@ import (
 
 func newTestStore(t *testing.T) *SQLiteStore {
 	t.Helper()
-	st, err := Open(context.Background(), t.TempDir()+"/test.db")
+	st, err := Open(context.Background(), t.TempDir()+"/test.db", []byte("01234567890123456789012345678901"))
 	if err != nil {
 		t.Fatal(err)
 	}

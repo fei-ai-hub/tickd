@@ -18,7 +18,7 @@ import (
 
 func newTestService(t *testing.T) (*Service, *clock.Fake) {
 	t.Helper()
-	st, err := store.Open(context.Background(), t.TempDir()+"/test.db")
+	st, err := store.Open(context.Background(), t.TempDir()+"/test.db", []byte("01234567890123456789012345678901"))
 	if err != nil {
 		t.Fatal(err)
 	}

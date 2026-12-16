@@ -64,7 +64,7 @@ func run() error {
 	}
 	defer lock.Close()
 
-	st, err := store.Open(ctx, cfg.DBPath)
+	st, err := store.Open(ctx, cfg.DBPath, cfg.SecretKey)
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}

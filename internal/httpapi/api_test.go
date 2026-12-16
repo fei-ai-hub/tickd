@@ -39,7 +39,7 @@ func newTestRouter(t *testing.T, opts ...func(*config.Config)) (*gin.Engine, *se
 func newTestRouterWithPasswordChange(t *testing.T, mustChange bool, opts ...func(*config.Config)) (*gin.Engine, *service.Service) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	st, err := store.Open(context.Background(), t.TempDir()+"/test.db")
+	st, err := store.Open(context.Background(), t.TempDir()+"/test.db", []byte("01234567890123456789012345678901"))
 	if err != nil {
 		t.Fatal(err)
 	}

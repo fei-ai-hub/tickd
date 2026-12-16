@@ -19,6 +19,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"tickd/internal/model"
+	"tickd/internal/secure"
 )
 
 //go:embed migrations/*.sql
@@ -26,11 +27,16 @@ var migrationFS embed.FS
 
 // SQLiteStore persists tasks, runs and schedule state in SQLite.
 type SQLiteStore struct {
-	db *sql.DB
+	db     *sql.DB
+	cipher *secure.Cipher
 }
 
 // Open opens, configures and migrates a SQLite database.
-func Open(ctx context.Context, path string) (*SQLiteStore, error) {
+func Open(ctx context.Context, path string, secretKey []byte) (*SQLiteStore, error) {
+	secretCipher, err := secure.NewCipher(secretKey)
+	if err != nil {
+		return nil, fmt.Errorf("initialize data encryption: %w", err)
+	}
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("database path is required")
 	}
@@ -49,6 +55,7 @@ func Open(ctx context.Context, path string) (*SQLiteStore, error) {
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "synchronous(NORMAL)")
+	q.Add("_pragma", "secure_delete(1)")
 	u.RawQuery = q.Encode()
 
 	db, err := sql.Open("sqlite", u.String())
@@ -67,10 +74,14 @@ func Open(ctx context.Context, path string) (*SQLiteStore, error) {
 		return nil, err
 	}
 
-	s := &SQLiteStore{db: db}
+	s := &SQLiteStore{db: db, cipher: secretCipher}
 	if err := s.migrate(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate database: %w", err)
+	}
+	if _, err := s.GetAlertSettings(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("validate alert settings: %w", err)
 	}
 	if err := chmodDatabaseFiles(absPath); err != nil {
 		db.Close()

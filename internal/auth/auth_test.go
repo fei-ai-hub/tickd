@@ -23,7 +23,7 @@ const (
 
 func testManager(t *testing.T) (*Manager, config.Config, context.Context) {
 	t.Helper()
-	st, err := store.Open(context.Background(), t.TempDir()+"/auth.db")
+	st, err := store.Open(context.Background(), t.TempDir()+"/auth.db", []byte("01234567890123456789012345678901"))
 	if err != nil {
 		t.Fatal(err)
 	}
