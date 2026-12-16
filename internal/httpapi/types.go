@@ -30,6 +30,7 @@ type createTaskRequest struct {
 	ConcurrencyPolicy   *string         `json:"concurrency_policy,omitempty"`
 	MisfirePolicy       *string         `json:"misfire_policy,omitempty"`
 	Idempotent          *bool           `json:"idempotent,omitempty"`
+	AlertEnabled        *bool           `json:"alert_enabled,omitempty"`
 }
 
 type patchTaskRequest struct {
@@ -46,6 +47,7 @@ type patchTaskRequest struct {
 	MisfirePolicy       *string          `json:"misfire_policy,omitempty"`
 	Idempotent          *bool            `json:"idempotent,omitempty"`
 	Enabled             *bool            `json:"enabled,omitempty"`
+	AlertEnabled        *bool            `json:"alert_enabled,omitempty"`
 }
 
 type scheduleDTO struct {
@@ -74,6 +76,7 @@ type taskDTO struct {
 	ConcurrencyPolicy   string          `json:"concurrency_policy"`
 	MisfirePolicy       string          `json:"misfire_policy"`
 	Idempotent          bool            `json:"idempotent"`
+	AlertEnabled        bool            `json:"alert_enabled"`
 	CreatedAt           string          `json:"created_at"`
 	UpdatedAt           string          `json:"updated_at"`
 }
@@ -85,28 +88,37 @@ type taskListResponse struct {
 	Total    int       `json:"total"`
 }
 
+type runAlertDeliveryDTO struct {
+	Target    string `json:"target"`
+	Status    string `json:"status"`
+	Error     string `json:"error,omitempty"`
+	UpdatedAt string `json:"updated_at"`
+}
+
 type runDTO struct {
-	ID           string  `json:"id"`
-	TaskID       string  `json:"task_id"`
-	TaskName     string  `json:"task_name"`
-	TaskType     string  `json:"task_type"`
-	Trigger      string  `json:"trigger"`
-	Status       string  `json:"status"`
-	Attempt      int     `json:"attempt"`
-	RetryOfRunID *string `json:"retry_of_run_id,omitempty"`
-	ScheduledAt  string  `json:"scheduled_at"`
-	StartedAt    *string `json:"started_at,omitempty"`
-	FinishedAt   *string `json:"finished_at,omitempty"`
-	DurationMS   int64   `json:"duration_ms"`
-	ExitCode     *int    `json:"exit_code,omitempty"`
-	HTTPStatus   *int    `json:"http_status,omitempty"`
-	Error        string  `json:"error,omitempty"`
-	Reason       string  `json:"reason,omitempty"`
-	Misfire      bool    `json:"misfire"`
-	LogAvailable bool    `json:"log_available"`
-	LogSize      int64   `json:"log_size"`
-	LogTruncated bool    `json:"log_truncated"`
-	CreatedAt    string  `json:"created_at"`
+	ID              string                `json:"id"`
+	TaskID          string                `json:"task_id"`
+	TaskName        string                `json:"task_name"`
+	TaskType        string                `json:"task_type"`
+	Trigger         string                `json:"trigger"`
+	Status          string                `json:"status"`
+	AlertStatus     string                `json:"alert_status"`
+	AlertDeliveries []runAlertDeliveryDTO `json:"alert_deliveries,omitempty"`
+	Attempt         int                   `json:"attempt"`
+	RetryOfRunID    *string               `json:"retry_of_run_id,omitempty"`
+	ScheduledAt     string                `json:"scheduled_at"`
+	StartedAt       *string               `json:"started_at,omitempty"`
+	FinishedAt      *string               `json:"finished_at,omitempty"`
+	DurationMS      int64                 `json:"duration_ms"`
+	ExitCode        *int                  `json:"exit_code,omitempty"`
+	HTTPStatus      *int                  `json:"http_status,omitempty"`
+	Error           string                `json:"error,omitempty"`
+	Reason          string                `json:"reason,omitempty"`
+	Misfire         bool                  `json:"misfire"`
+	LogAvailable    bool                  `json:"log_available"`
+	LogSize         int64                 `json:"log_size"`
+	LogTruncated    bool                  `json:"log_truncated"`
+	CreatedAt       string                `json:"created_at"`
 }
 
 type runListResponse struct {
@@ -139,6 +151,7 @@ func taskToDTO(task *model.Task) taskDTO {
 		ConcurrencyPolicy:   string(task.ConcurrencyPolicy),
 		MisfirePolicy:       string(task.MisfirePolicy),
 		Idempotent:          task.Idempotent,
+		AlertEnabled:        task.AlertEnabled,
 		CreatedAt:           formatTime(task.CreatedAt),
 		UpdatedAt:           formatTime(task.UpdatedAt),
 		Schedule: scheduleDTO{
@@ -243,6 +256,15 @@ func sensitiveHeader(name string) bool {
 	return false
 }
 
+func runAlertDeliveryToDTO(d model.RunAlertDelivery) runAlertDeliveryDTO {
+	return runAlertDeliveryDTO{
+		Target:    d.Target,
+		Status:    string(d.Status),
+		Error:     d.Error,
+		UpdatedAt: formatTime(d.UpdatedAt),
+	}
+}
+
 func runToDTO(run *model.TaskRun) runDTO {
 	return runDTO{
 		ID:           run.ID,
@@ -251,6 +273,7 @@ func runToDTO(run *model.TaskRun) runDTO {
 		TaskType:     string(run.TaskType),
 		Trigger:      string(run.Trigger),
 		Status:       string(run.Status),
+		AlertStatus:  string(run.AlertStatus),
 		Attempt:      run.Attempt,
 		RetryOfRunID: run.RetryOfRunID,
 		ScheduledAt:  formatTime(run.ScheduledAt),

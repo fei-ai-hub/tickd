@@ -157,12 +157,22 @@ func (h *Handlers) listRuns(c *gin.Context) {
 }
 
 func (h *Handlers) getRun(c *gin.Context) {
-	run, err := h.service.GetRun(c.Request.Context(), c.Param("id"))
+	ctx := c.Request.Context()
+	run, err := h.service.GetRun(ctx, c.Param("id"))
 	if err != nil {
 		h.fail(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, runToDTO(run))
+	deliveries, err := h.service.ListRunAlertDeliveries(ctx, c.Param("id"))
+	if err != nil {
+		h.fail(c, err)
+		return
+	}
+	dto := runToDTO(run)
+	for _, delivery := range deliveries {
+		dto.AlertDeliveries = append(dto.AlertDeliveries, runAlertDeliveryToDTO(delivery))
+	}
+	c.JSON(http.StatusOK, dto)
 }
 
 func (h *Handlers) runLog(c *gin.Context) {
@@ -325,6 +335,7 @@ func createInput(req createTaskRequest) (service.CreateTaskInput, error) {
 		ConcurrencyPolicy:   concurrency,
 		MisfirePolicy:       misfire,
 		Idempotent:          req.Idempotent,
+		AlertEnabled:        req.AlertEnabled,
 	}, nil
 }
 
@@ -339,6 +350,7 @@ func updateInput(req patchTaskRequest) (service.UpdateTaskInput, error) {
 		JitterSeconds:       req.JitterSeconds,
 		Idempotent:          req.Idempotent,
 		Enabled:             req.Enabled,
+		AlertEnabled:        req.AlertEnabled,
 	}
 	if req.Type != nil {
 		value := model.TaskType(*req.Type)
