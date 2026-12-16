@@ -138,6 +138,52 @@ try {
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0,
     'credentials must not be written to browser storage');
 
+  // Alert settings page is admin-only and never round-trips the send key.
+  assert.equal(await page.locator('#tab-alerts').isVisible(), true, 'admin should see alert settings tab');
+  const alertLoadPromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/settings/alerts` && response.request().method() === 'GET',
+  );
+  await page.click('#tab-alerts');
+  await page.locator('#view-alerts').waitFor({ state: 'visible' });
+  assert.equal((await alertLoadPromise).status(), 200, 'alert settings load should return 200');
+  assert.equal(await page.locator('#alert-notify-hub-enabled').isChecked(), false,
+    'notify-hub should start disabled');
+  assert.equal(await page.inputValue('#alert-notify-hub-timeout'), '25', 'notify-hub timeout should default to 25');
+  assert.equal(await page.inputValue('#alert-notify-hub-send-key'), '', 'send key input must start empty');
+
+  await page.fill('#alert-notify-hub-url', 'https://notify.example.com');
+  await page.fill('#alert-notify-hub-channels', 'ops-mail, ops-webhook');
+  await page.fill('#alert-notify-hub-send-key', 'nh_send_ui_test_secret');
+  await page.check('#alert-notify-hub-enabled');
+  const alertSavePromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/settings/alerts` && response.request().method() === 'PUT',
+  );
+  await page.click('#alert-settings-form button[type=submit]');
+  const alertSaveResponse = await alertSavePromise;
+  assert.equal(alertSaveResponse.status(), 200, 'alert settings save should return 200');
+  const savedAlerts = await alertSaveResponse.json();
+  assert.equal(savedAlerts.notify_hub.send_key, '***', 'saved send key must be masked');
+  await page.waitForFunction(
+    () => document.querySelector('#alert-notify-hub-send-key')?.value === '',
+    null,
+    { timeout: 10000 },
+  );
+  await page.locator('#alert-notify-hub-key-help').waitFor({ state: 'visible' });
+  assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0,
+    'alert settings must not be written to browser storage');
+  const alertCleanup = await api('PUT', '/api/v1/settings/alerts', {
+    notify_hub: {
+      enabled: false,
+      url: '',
+      channels: [],
+      timeout_seconds: 25,
+      send_key: '',
+    },
+  });
+  assert.equal(alertCleanup.status, 200, 'alert settings cleanup should return 200');
+  await page.click('#tab-tasks');
+  await page.locator('#view-tasks').waitFor({ state: 'visible' });
+
   // Create an interval task through the UI.
   await page.click('#new-task-btn');
   await page.locator('#task-form-panel').waitFor({ state: 'visible' });
@@ -275,6 +321,7 @@ try {
     await login(operatorUsername, operatorPassword);
     assert.equal((await page.locator('#role-label').textContent()).trim(), 'operator');
     assert.equal(await page.locator('#new-task-btn').isHidden(), true, 'operator must not see the create button');
+    assert.equal(await page.locator('#tab-alerts').isHidden(), true, 'operator must not see alert settings tab');
     const operatorRow = await taskRow(taskName);
     assert.equal(await operatorRow.getByRole('button', { name: '编辑', exact: true }).count(), 0);
     assert.equal(await operatorRow.getByRole('button', { name: '删除', exact: true }).count(), 0);

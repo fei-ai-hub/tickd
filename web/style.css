@@ -208,6 +208,9 @@ tbody tr:hover { background: #fafcff; }
 .checkin-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .checkin-status { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 
+/* Alert settings */
+.alert-settings-panel { max-width: 760px; }
+
 /* Status + meta */
 .badge {
   display: inline-flex;

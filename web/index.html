@@ -55,6 +55,7 @@
           <button id="tab-tasks" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="view-tasks">任务</button>
           <button id="tab-runs" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-runs">运行记录</button>
           <button id="tab-checkins" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-checkins" hidden>签到</button>
+          <button id="tab-alerts" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-alerts" hidden>告警设置</button>
         </nav>
       </div>
       <div class="topbar-right">
@@ -217,6 +218,47 @@
         <p id="checkins-error" class="error" role="alert" hidden></p>
         <div id="checkins-list" class="checkin-list"></div>
         <p id="checkins-empty" class="empty" hidden>没有发现签到插件。请将插件目录放入 TICKD_CHECKIN_DIR。</p>
+      </section>
+
+      <section id="view-alerts" role="tabpanel" aria-labelledby="tab-alerts" hidden>
+        <div class="section-head">
+          <div>
+            <h1>告警设置</h1>
+            <p class="muted">配置 notify-hub 告警目标；发送密钥加密保存到数据库</p>
+          </div>
+          <div class="actions">
+            <button id="refresh-alerts-btn" class="ghost" type="button">刷新</button>
+          </div>
+        </div>
+
+        <div class="panel alert-settings-panel">
+          <form id="alert-settings-form" class="form-grid">
+            <div class="field checkbox span-2">
+              <label><input id="alert-notify-hub-enabled" type="checkbox"> 启用 notify-hub 告警</label>
+            </div>
+            <div class="field span-2">
+              <label for="alert-notify-hub-url">通知基础地址</label>
+              <input id="alert-notify-hub-url" type="text" placeholder="https://notify.pfei.online">
+            </div>
+            <div class="field span-2">
+              <label for="alert-notify-hub-channels">渠道</label>
+              <input id="alert-notify-hub-channels" type="text" placeholder="ops-mail, ops-webhook">
+            </div>
+            <div class="field">
+              <label for="alert-notify-hub-timeout">超时（秒）</label>
+              <input id="alert-notify-hub-timeout" type="number" min="5" max="300" value="25">
+            </div>
+            <div class="field">
+              <label for="alert-notify-hub-send-key">发送密钥</label>
+              <input id="alert-notify-hub-send-key" type="password" autocomplete="new-password" placeholder="nh_send_...">
+              <div id="alert-notify-hub-key-help" class="checkin-help" hidden>已保存；留空保持不变。</div>
+            </div>
+            <p id="alert-settings-error" class="error span-2" role="alert" hidden></p>
+            <div class="actions span-2">
+              <button type="submit" class="primary">保存</button>
+            </div>
+          </form>
+        </div>
       </section>
 
       <section id="view-runs" role="tabpanel" aria-labelledby="tab-runs" hidden>

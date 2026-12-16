@@ -107,7 +107,7 @@
     stopPolling();
     state.pollHandle = window.setInterval(() => {
       if (document.hidden || state.loading) return;
-      if (state.currentView === 'checkins') return;
+      if (state.currentView === 'checkins' || state.currentView === 'alerts') return;
       const job = state.currentView === 'runs' ? loadRuns() : loadTasks();
       job.catch((err) => {
         if (err.message !== 'unauthorized') console.error(err);
@@ -162,6 +162,15 @@
     $('task-form').reset();
     $('task-config').value = '';
     $('task-form-title').textContent = '新建任务';
+    $('alert-notify-hub-enabled').checked = false;
+    $('alert-notify-hub-url').value = '';
+    $('alert-notify-hub-channels').value = '';
+    $('alert-notify-hub-timeout').value = '25';
+    $('alert-notify-hub-send-key').value = '';
+    $('alert-notify-hub-send-key').placeholder = 'nh_send_...';
+    $('alert-notify-hub-key-help').hidden = true;
+    $('alert-settings-error').hidden = true;
+    $('alert-settings-error').textContent = '';
     $('toast').hidden = true;
     window.clearTimeout(toast.timer);
     $('app').hidden = true;
@@ -386,23 +395,27 @@
   function applyRole() {
     $('new-task-btn').hidden = !isAdmin();
     $('tab-checkins').hidden = !isAdmin();
+    $('tab-alerts').hidden = !isAdmin();
     if (!isAdmin()) {
       $('task-form-panel').hidden = true;
     }
   }
 
   function showView(view) {
-    if (view === 'checkins' && !isAdmin()) view = 'tasks';
+    if ((view === 'checkins' || view === 'alerts') && !isAdmin()) view = 'tasks';
     state.currentView = view;
     $('tab-tasks').classList.toggle('active', view === 'tasks');
     $('tab-runs').classList.toggle('active', view === 'runs');
     $('tab-checkins').classList.toggle('active', view === 'checkins');
+    $('tab-alerts').classList.toggle('active', view === 'alerts');
     $('tab-tasks').setAttribute('aria-selected', view === 'tasks' ? 'true' : 'false');
     $('tab-runs').setAttribute('aria-selected', view === 'runs' ? 'true' : 'false');
     $('tab-checkins').setAttribute('aria-selected', view === 'checkins' ? 'true' : 'false');
+    $('tab-alerts').setAttribute('aria-selected', view === 'alerts' ? 'true' : 'false');
     $('view-tasks').hidden = view !== 'tasks';
     $('view-runs').hidden = view !== 'runs';
     $('view-checkins').hidden = view !== 'checkins';
+    $('view-alerts').hidden = view !== 'alerts';
     if (view === 'tasks') {
       loadTasks().catch((err) => {
         if (err.message !== 'unauthorized') toast(err.message, true);
@@ -417,6 +430,9 @@
       loadCheckins().catch((err) => {
         if (err.message !== 'unauthorized') toast(err.message, true);
       });
+    }
+    if (view === 'alerts') {
+      loadAlertSettings();
     }
   }
 
@@ -1078,6 +1094,65 @@
     showView('runs');
   }
 
+  function setAlertSettingsError(message) {
+    const node = $('alert-settings-error');
+    node.textContent = message || '';
+    node.hidden = !message;
+  }
+
+  async function loadAlertSettings() {
+    setAlertSettingsError('');
+    try {
+      const data = await api('/settings/alerts');
+      const config = (data && data.notify_hub) || {};
+      $('alert-notify-hub-enabled').checked = !!config.enabled;
+      $('alert-notify-hub-url').value = config.url || '';
+      $('alert-notify-hub-channels').value = Array.isArray(config.channels)
+        ? config.channels.join(', ')
+        : '';
+      $('alert-notify-hub-timeout').value = config.timeout_seconds || 25;
+      const keyInput = $('alert-notify-hub-send-key');
+      keyInput.value = '';
+      const saved = config.send_key === '***';
+      keyInput.placeholder = saved ? '已保存，留空保持不变' : 'nh_send_...';
+      $('alert-notify-hub-key-help').hidden = !saved;
+    } catch (err) {
+      if (err.message !== 'unauthorized') {
+        setAlertSettingsError(err.message);
+      }
+    }
+  }
+
+  async function submitAlertSettings(event) {
+    event.preventDefault();
+    if (!isAdmin()) return;
+    setAlertSettingsError('');
+    const channels = $('alert-notify-hub-channels').value
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
+    const body = {
+      notify_hub: {
+        enabled: $('alert-notify-hub-enabled').checked,
+        url: $('alert-notify-hub-url').value.trim(),
+        channels,
+        timeout_seconds: Number($('alert-notify-hub-timeout').value),
+        send_key: $('alert-notify-hub-send-key').value,
+      },
+    };
+    try {
+      await api('/settings/alerts', { method: 'PUT', body });
+      toast('告警设置已保存');
+      await loadAlertSettings();
+    } catch (err) {
+      if (err.message !== 'unauthorized') {
+        setAlertSettingsError(err.message);
+      }
+    } finally {
+      $('alert-notify-hub-send-key').value = '';
+    }
+  }
+
   function bindEvents() {
     $('login-form').addEventListener('submit', login);
     $('password-form').addEventListener('submit', submitPasswordChange);
@@ -1088,9 +1163,12 @@
     $('tab-tasks').addEventListener('click', () => showView('tasks'));
     $('tab-runs').addEventListener('click', () => showView('runs'));
     $('tab-checkins').addEventListener('click', () => showView('checkins'));
+    $('tab-alerts').addEventListener('click', () => showView('alerts'));
     $('refresh-checkins-btn').addEventListener('click', () => loadCheckins().catch((err) => {
       if (err.message !== 'unauthorized') toast(err.message, true);
     }));
+    $('refresh-alerts-btn').addEventListener('click', () => loadAlertSettings());
+    $('alert-settings-form').addEventListener('submit', submitAlertSettings);
     $('refresh-tasks-btn').addEventListener('click', () => loadTasks().catch((err) => {
       if (err.message !== 'unauthorized') toast(err.message, true);
     }));
