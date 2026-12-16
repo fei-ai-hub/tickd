@@ -2,6 +2,8 @@ name: ci
 
 on:
   push:
+    # Tag pushes are covered by the CI run of the default-branch commit.
+    branches: [master]
   pull_request:
   release:
     types: [published]
@@ -9,9 +11,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7.1.0
@@ -61,6 +68,7 @@ jobs:
 
   ui-e2e:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7.1.0
