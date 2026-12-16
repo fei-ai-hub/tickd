@@ -111,10 +111,16 @@ func (s *Service) RecoverInterrupted(ctx context.Context) (int, error) {
 		}
 		s.logger.Warn("recovered run left running by previous process",
 			"run_id", run.ID, "task_id", run.TaskID, "attempt", run.Attempt)
-		if s.alerts.Enabled() && s.cfg.AlertOnInterrupted {
-			s.alerts.Enqueue(alert.NewPayload("run_interrupted", run.TaskID, run.TaskName,
+		if s.cfg.AlertOnInterrupted {
+			alertEnabled := true
+			var snapshot model.RunSnapshot
+			if err := json.Unmarshal(run.ConfigSnapshot, &snapshot); err == nil && snapshot.AlertEnabled != nil {
+				alertEnabled = *snapshot.AlertEnabled
+			}
+			payload := alert.NewPayload("run_interrupted", run.TaskID, run.TaskName,
 				string(run.TaskType), run.ID, string(model.RunInterrupted), run.Attempt,
-				run.ExitCode, run.HTTPStatus, run.DurationMS, run.Misfire, s.cfg.LogDir, run.LogPath))
+				run.ExitCode, run.HTTPStatus, run.DurationMS, run.Misfire, s.cfg.LogDir, run.LogPath)
+			alert.Trigger(ctx, s.store, s.alerts, payload, alertEnabled, s.logger)
 		}
 	}
 	return len(runs), nil

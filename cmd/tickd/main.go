@@ -104,6 +104,7 @@ func run() error {
 	state := runstate.New()
 	alerts := alert.New(cfg, logger, m)
 	svc := service.New(st, cfg, clock.System{}, logger, m, state, alerts)
+	alerts.SetResultHandler(svc.RecordAlertOutcome)
 	if err := svc.ConfigureAlerts(ctx); err != nil {
 		return fmt.Errorf("configure alerts: %w", err)
 	}

@@ -92,6 +92,7 @@ type CreateTaskInput struct {
 	ConcurrencyPolicy   *model.ConcurrencyPolicy
 	MisfirePolicy       *model.MisfirePolicy
 	Idempotent          *bool
+	AlertEnabled        *bool
 }
 
 // UpdateTaskInput contains optional task updates. A nil field is unchanged.
@@ -108,5 +109,6 @@ type UpdateTaskInput struct {
 	ConcurrencyPolicy   *model.ConcurrencyPolicy
 	MisfirePolicy       *model.MisfirePolicy
 	Idempotent          *bool
+	AlertEnabled        *bool
 	Enabled             *bool
 }

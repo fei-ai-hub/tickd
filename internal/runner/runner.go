@@ -439,9 +439,6 @@ func (r *Runner) buildRetry(run *model.TaskRun, snapshot *model.RunSnapshot, res
 
 func (r *Runner) maybeAlert(run *model.TaskRun, status model.RunStatus, result executor.Result,
 	finish store.RunFinish, logPath string) {
-	if !r.alerts.Enabled() {
-		return
-	}
 	event := ""
 	switch status {
 	case model.RunFailed, model.RunTimedOut:
@@ -454,9 +451,15 @@ func (r *Runner) maybeAlert(run *model.TaskRun, status model.RunStatus, result e
 	default:
 		return
 	}
-	r.alerts.Enqueue(alert.NewPayload(event, run.TaskID, run.TaskName, string(run.TaskType),
+	alertEnabled := true
+	var snapshot model.RunSnapshot
+	if err := json.Unmarshal(run.ConfigSnapshot, &snapshot); err == nil && snapshot.AlertEnabled != nil {
+		alertEnabled = *snapshot.AlertEnabled
+	}
+	payload := alert.NewPayload(event, run.TaskID, run.TaskName, string(run.TaskType),
 		run.ID, string(status), run.Attempt, result.ExitCode, result.HTTPStatus,
-		finish.DurationMS, run.Misfire, r.cfg.LogDir, logPath))
+		finish.DurationMS, run.Misfire, r.cfg.LogDir, logPath)
+	alert.Trigger(context.Background(), r.store, r.alerts, payload, alertEnabled, r.logger)
 }
 
 func retryBackoff(baseSeconds, attempt int) time.Duration {

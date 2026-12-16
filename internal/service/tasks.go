@@ -48,6 +48,7 @@ func (s *Service) buildTask(input CreateTaskInput, now time.Time) (*model.Task, 
 		RunAt:               input.Schedule.RunAt,
 		Timezone:            input.Schedule.Timezone,
 		Enabled:             true,
+		AlertEnabled:        true,
 		MisfirePolicy:       model.MisfireSkip,
 		ConcurrencyPolicy:   model.ConcurrencyForbid,
 		TimeoutSeconds:      int(s.cfg.DefaultTimeout.Seconds()),
@@ -82,6 +83,9 @@ func (s *Service) buildTask(input CreateTaskInput, now time.Time) (*model.Task, 
 	}
 	if input.Idempotent != nil {
 		task.Idempotent = *input.Idempotent
+	}
+	if input.AlertEnabled != nil {
+		task.AlertEnabled = *input.AlertEnabled
 	}
 	if task.RunAt != nil {
 		t := task.RunAt.UTC()
@@ -162,6 +166,9 @@ func (s *Service) UpdateTask(ctx context.Context, id string, input UpdateTaskInp
 	}
 	if input.Idempotent != nil {
 		updated.Idempotent = *input.Idempotent
+	}
+	if input.AlertEnabled != nil {
+		updated.AlertEnabled = *input.AlertEnabled
 	}
 
 	wasEnabled := current.Enabled
