@@ -16,7 +16,7 @@ const runSelect = `SELECT
 		id, task_id, task_name, task_type, trigger, status, attempt, retry_of_run_id,
 		scheduled_at, started_at, finished_at, duration_ms, exit_code, http_status,
 		error, reason, misfire, dispatch_when_disabled, config_snapshot_json, log_path,
-		log_size, log_truncated, cancel_requested, created_at
+		log_size, log_truncated, alert_status, cancel_requested, created_at
 		FROM task_runs`
 
 // runSummarySelect omits the potentially large config snapshot for listings.
@@ -24,7 +24,7 @@ const runSummarySelect = `SELECT
 		id, task_id, task_name, task_type, trigger, status, attempt, retry_of_run_id,
 		scheduled_at, started_at, finished_at, duration_ms, exit_code, http_status,
 		error, reason, misfire, dispatch_when_disabled, log_path, log_size,
-		log_truncated, cancel_requested, created_at
+		log_truncated, alert_status, cancel_requested, created_at
 		FROM task_runs`
 
 // GetRun fetches a run by ID.
@@ -827,6 +827,7 @@ func scanRun(scanner rowScanner) (*model.TaskRun, error) {
 		dispatchWhenDisabled int
 		snapshot             string
 		logTruncated         int
+		alertStatus          string
 		cancelReq            int
 		createdAt            int64
 	)
@@ -834,7 +835,7 @@ func scanRun(scanner rowScanner) (*model.TaskRun, error) {
 		&run.ID, &run.TaskID, &run.TaskName, &taskType, &trigger, &status, &run.Attempt,
 		&retryOf, &scheduledAt, &startedAt, &finishedAt, &run.DurationMS, &exitCode,
 		&httpStatus, &run.Error, &run.Reason, &misfire, &dispatchWhenDisabled, &snapshot,
-		&run.LogPath, &run.LogSize, &logTruncated, &cancelReq, &createdAt,
+		&run.LogPath, &run.LogSize, &logTruncated, &alertStatus, &cancelReq, &createdAt,
 	)
 	if err != nil {
 		return nil, err
@@ -842,6 +843,7 @@ func scanRun(scanner rowScanner) (*model.TaskRun, error) {
 	run.TaskType = model.TaskType(taskType)
 	run.Trigger = model.RunTrigger(trigger)
 	run.Status = model.RunStatus(status)
+	run.AlertStatus = model.AlertStatus(alertStatus)
 	run.RetryOfRunID = nullStringPtr(retryOf)
 	run.ScheduledAt = timeFromMillis(scheduledAt)
 	run.StartedAt = timePtrFromNull(startedAt)
@@ -872,6 +874,7 @@ func scanRunSummary(scanner rowScanner) (*model.TaskRun, error) {
 		misfire              int
 		dispatchWhenDisabled int
 		logTruncated         int
+		alertStatus          string
 		cancelReq            int
 		createdAt            int64
 	)
@@ -879,7 +882,7 @@ func scanRunSummary(scanner rowScanner) (*model.TaskRun, error) {
 		&run.ID, &run.TaskID, &run.TaskName, &taskType, &trigger, &status, &run.Attempt,
 		&retryOf, &scheduledAt, &startedAt, &finishedAt, &run.DurationMS, &exitCode,
 		&httpStatus, &run.Error, &run.Reason, &misfire, &dispatchWhenDisabled,
-		&run.LogPath, &run.LogSize, &logTruncated, &cancelReq, &createdAt,
+		&run.LogPath, &run.LogSize, &logTruncated, &alertStatus, &cancelReq, &createdAt,
 	)
 	if err != nil {
 		return nil, err
@@ -887,6 +890,7 @@ func scanRunSummary(scanner rowScanner) (*model.TaskRun, error) {
 	run.TaskType = model.TaskType(taskType)
 	run.Trigger = model.RunTrigger(trigger)
 	run.Status = model.RunStatus(status)
+	run.AlertStatus = model.AlertStatus(alertStatus)
 	run.RetryOfRunID = nullStringPtr(retryOf)
 	run.ScheduledAt = timeFromMillis(scheduledAt)
 	run.StartedAt = timePtrFromNull(startedAt)
