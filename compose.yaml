@@ -29,6 +29,8 @@ services:
       TICKD_LOG_DIR: "/data/logs"
       TICKD_WORK_DIR: "/data/work"
       TICKD_CHECKIN_DIR: "/data/jobs/checkins"
+      TICKD_SECRET_KEY: "${TICKD_SECRET_KEY:-}"
+      TICKD_SECRET_KEY_FILE: "${TICKD_SECRET_KEY_FILE:-}"
       TICKD_ADMIN_KEY: "${TICKD_ADMIN_KEY:-}"
       TICKD_ADMIN_KEY_FILE: "${TICKD_ADMIN_KEY_FILE:-}"
       TICKD_OPERATOR_KEY: "${TICKD_OPERATOR_KEY:-}"

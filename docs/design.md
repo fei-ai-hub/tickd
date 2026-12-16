@@ -15,8 +15,8 @@
 - **定位**：单机自托管的定时任务服务，API 优先，内置同源 Web 管理界面。
 - **能力**：Shell / HTTP 任务，cron / interval / once 调度，超时、重试、并发控制、手动触发、取消、运行历史和日志。
 - **可靠性**：SQLite 作为持久队列，调度与执行解耦；重启后恢复队列，运行中崩溃默认标记为 `interrupted`，不自动重跑非幂等任务。
-- **运维**：单容器 Compose，SQLite + 本地日志，通用 Webhook 告警，Prometheus 指标。
-- **安全边界**：能创建 Shell 任务等同于容器内任意命令执行，API 必须限制在内网并妥善保管密钥。
+- **运维**：单容器 Compose，SQLite + 本地日志，通用 Webhook 与经 Web UI/API 配置的 notify-hub 告警，Prometheus 指标。
+- **安全边界**：能创建 Shell 任务等同于容器内任意命令执行，API 必须限制在内网并妥善保管密钥；notify-hub 发送密钥使用主密钥以 AES-256-GCM 加密后存入 SQLite。
 - **暂不包含**：多节点、多租户、DAG（暂定，暂不排期）。Web UI 从 v0.2 起提供，与 API 同源。
 
 ## 1. 背景与目标
@@ -35,7 +35,7 @@ tickd 的目标是提供一个**单机自托管、API 优先**的定时任务执
 - 支持 Shell 命令和 HTTP 请求两类任务。
 - 具备超时、重试、并发控制、错过触发处理和崩溃恢复。
 - 单容器部署，数据落本地 SQLite，零外部依赖。
-- 失败可通过通用 Webhook 告警，不绑定特定通知系统。
+- 失败可通过通用 Webhook 或可选原生 notify-hub 告警；核心仍不依赖特定通知系统的代码或数据。
 
 ## 2. 范围
 
@@ -50,7 +50,7 @@ tickd 的目标是提供一个**单机自托管、API 优先**的定时任务执
 - 运行历史、日志文件、日志尾部查询
 - 历史数据与日志的定期清理
 - Web UI 用户名/密码登录、API Key 鉴权、请求限流、审计日志
-- 通用 Webhook 告警，支持 HMAC 签名
+- 告警：通用 Webhook（支持 HMAC 签名）与可选 notify-hub 原生告警（管理员通过 Web UI/API 配置，发送密钥加密存库）
 - Prometheus 指标、健康检查、优雅停机
 - Docker Compose 单容器部署，镜像固定版本
 
@@ -63,6 +63,7 @@ tickd 的目标是提供一个**单机自托管、API 优先**的定时任务执
 - 独立前端容器、跨域部署或依赖外部 CDN 的 UI（v0.2 起提供同源内置 UI）
 - 指定容器/镜像内执行任务（v1 只在 tickd 容器内执行）
 - 跨机器分发任务
+- notify-hub 管理能力（不创建/查询渠道、不自动发现渠道、不管理发送密钥生命周期）
 
 ## 3. 技术选型
 
@@ -75,9 +76,10 @@ tickd 的目标是提供一个**单机自托管、API 优先**的定时任务执
 | Cron 解析 | `robfig/cron/v3` | 成熟稳定，支持时区 |
 | 指标 | `prometheus/client_golang` | 标准 Prometheus 文本格式 |
 | ID | UUIDv7 | 可按时间排序，便于分页和排查 |
+| 加密 | 标准库 `crypto/aes` + `crypto/cipher` | 与 notify-hub 兼容的 AES-256-GCM 发送密钥密文存储 |
 | 部署 | Docker Compose，固定镜像 tag | 符合现有部署规范 |
 
-这是一个**独立项目**：独立目录、独立进程、独立数据库，不依赖 notify-hub 的代码或数据。告警只定义通用 Webhook 契约；如果部署环境里有 notify-hub，可以由使用方自行把 Webhook 接到 notify-hub 的接收渠道。
+这是一个**独立项目**：独立目录、独立进程、独立数据库，不依赖 notify-hub 的代码或数据。告警同时支持通用 Webhook 与可选的原生 notify-hub HTTP API 集成：Webhook 继续由环境变量配置；notify-hub 由管理员在 Web UI/API 配置，发送密钥使用 32 字节主密钥以 AES-256-GCM 加密存储在 SQLite 中。
 
 ## 4. 总体架构
 
@@ -108,7 +110,7 @@ tickd 的目标是提供一个**单机自托管、API 优先**的定时任务执
 - **Scheduler**：轮询到期任务，在事务内生成 `queued` 运行记录并推进 `next_run_at`。
 - **Dispatcher**：从数据库领取 `queued` 运行，按并发策略交给 worker 执行。
 - **Executor**：Shell 与 HTTP 两种执行器，向上返回统一结果。
-- **Maintenance**：历史清理、Webhook 告警投递、孤儿日志清理。
+- **Maintenance**：历史清理、Webhook 与 notify-hub 告警投递、孤儿日志清理。
 - **SQLite**：任务、运行记录和状态的唯一事实来源；日志正文写在文件系统。
 
 调度与执行解耦，进程重启后 `queued` 运行可以继续被领取，`running` 运行按崩溃恢复规则处理。
@@ -123,7 +125,7 @@ tickd 的目标是提供一个**单机自托管、API 优先**的定时任务执
 | D4 | 每次尝试一条运行记录 | 重试历史清晰，日志按次独立 | 单条记录多个 attempt，日志混杂 |
 | D5 | 崩溃时 `running` 转为 `interrupted`，默认不自动重跑 | 避免副作用重复；幂等任务可显式配置重试 | 一律自动重跑，可能重复副作用 |
 | D6 | API 优先，v0.2 增加同源 Web UI | 首版降低复杂度和攻击面；UI 与 API 同源部署，复用同一套 API | 独立前端服务 |
-| D7 | 通用 Webhook 告警 | 独立项目不绑定 notify-hub | 直接调用 notify-hub API |
+| D7 | 通用 Webhook + 可选原生 notify-hub 告警 | 保留现有 Webhook 环境变量兼容；notify-hub 通过管理员 Web UI/API 配置，发送密钥加密存库，仍不依赖 notify-hub 代码或数据 | 仅 Webhook（无法直接使用 notify-hub API）；仅 notify-hub（破坏现有兼容） |
 | D8 | Shell 使用独立进程组，两级信号终止 | 保证子进程被清理，避免孤儿进程 | 只 kill 父进程 |
 | D9 | 时间统一存 UTC，调度按任务时区计算 | 避免跨时区和夏令时歧义 | 全部存本地时间 |
 | D10 | Web UI 使用用户名/密码 + 同源会话认证 | 浏览器提交用户名/密码后使用 HttpOnly Cookie + CSRF，不把凭据放进 localStorage；API Key 留给程序化客户端 | 前端保存 API Key |
@@ -428,15 +430,25 @@ Maintenance 每小时执行一次：
 - 启动时做一次孤儿日志清理。
 - 清理操作记录日志和指标，单次删除分批进行，避免长事务阻塞调度。
 
-### 6.11 Webhook 告警
+### 6.11 Webhook 与 notify-hub 告警
 
-告警是**尽力而为**，不阻塞任务状态流转。
+告警是**尽力而为**，不阻塞任务状态流转。支持两个可同时启用的目标：由环境变量配置的通用 Webhook，以及由管理员在 Web UI/API 配置的原生 notify-hub。两者互不影响、独立投递和重试。
 
 触发条件：
 
 - 运行最终失败（`failed` / `timed_out` 且重试耗尽），事件名 `run_failed`。
 - 运行被标记为 `interrupted`，事件名 `run_interrupted`，由 `TICKD_ALERT_ON_INTERRUPTED` 控制，默认开启。
 - v0.2 可选：任务连续失败 N 次。
+
+#### 投递协调
+
+- Dispatcher 使用容量 100 的异步队列；是否启用按当前有效目标判断（通用 Webhook 已配置或 notify-hub 已启用）。队列满时丢弃最旧告警，并按当前已启用目标分别计入 `tickd_alert_deliveries_total{target,result}` 的 `dropped`。
+- 每个告警事件对每个已启用目标独立投递：两个目标并发执行、各自重试，一个目标失败不影响另一个；目标 panic 按目标恢复并记录日志。
+- 进程启动后始终运行投递 worker（即使启动时没有启用任何目标），以便之后在界面开启 notify-hub 后立即生效。通用 Webhook 目标由启动环境变量确定；notify-hub 目标保存在 `alert_settings`，保存设置后原子替换运行时配置，无需重启。
+- 每个目标最多尝试 3 次（含首次）；重试等待可被优雅停机上下文取消。
+- 告警日志只记录目标名、事件、run_id、HTTP 状态码或错误分类，不记录发送密钥、请求体或完整响应体。
+
+#### 通用 Webhook
 
 请求格式：
 
@@ -462,12 +474,76 @@ Maintenance 每小时执行一次：
 ```
 
 - 使用 `POST`，`Content-Type: application/json`。
-- 配置 `alert_webhook_secret` 时，增加 `X-Tickd-Timestamp` 和 `X-Tickd-Signature`：
+- 配置 `TICKD_ALERT_WEBHOOK_SECRET` 时，增加 `X-Tickd-Timestamp` 和 `X-Tickd-Signature`：
   - 签名内容：`timestamp + "." + body`
   - 算法：HMAC-SHA256，十六进制输出
   - 接收方应校验时间戳偏差（建议 5 分钟）防重放。
 - 最多投递 3 次（含首次），失败后指数退避；仍失败则丢弃并记录日志和指标，不无限重试。
-- 告警队列有上限，满时丢弃最旧告警并计数。
+- 不跟随重定向；非 loopback 地址默认必须使用 HTTPS，除非显式设置 `TICKD_ALERT_ALLOW_INSECURE_HTTP=true`。
+- 通用 Webhook 继续只通过 `TICKD_ALERT_WEBHOOK_*` 环境变量配置，不从 Web UI 管理。
+
+#### notify-hub 目标
+
+请求：
+
+- `POST <baseURL>/api/v1/notifications`
+- `Content-Type: application/json`
+- `X-API-Key: <send key>`
+- `Idempotency-Key: tickd-<event>-<run_id>`（同一事件所有重试复用，按 rune 截断不超过 200 字符）
+- 不跟随重定向。
+
+请求体字段映射：
+
+| 字段 | 映射 |
+|---|---|
+| `title` | `[tickd] <task_name> <event>`，按 rune 截断到 200 字符 |
+| `content` | 任务与运行摘要（task id/name/type、run id、status、attempt、duration_ms、misfire、occurred_at，有值时包含 exit_code/http_status），日志尾部非空时追加 `log tail:` 与最多 4 KiB 日志尾部；按 rune 截断到 100000 字符 |
+| `severity` | `run_failed` → `critical`；`run_interrupted` → `warning`；其他事件 → `warning` |
+| `metadata` | JSON 对象：`source: "tickd"`、`event`、`occurred_at`、`task_id`、`task_name`、`task_type`、`run_id`、`status`、`attempt`、`duration_ms`、`misfire`，有值时包含 `exit_code`、`http_status`；不包含日志正文 |
+| `channels` | 告警设置中保存的渠道列表（至少 1 个、最多 100 个） |
+
+响应与重试规则：
+
+- 只有 HTTP `201` 且响应 JSON 的 `status == "success"` 视为成功。
+- HTTP `201` 但 `status` 为 `partial` / `failed` / `processing`、缺失或响应不可解析：记录失败，不重试（相同幂等键重放不会重新投递）。
+- `400/401/403/404/405/409/413` 及其他 4xx（除 `408`、`429`）为永久失败，不重试。
+- `408`、`429`、`5xx`、网络错误和超时为可重试错误，单个目标最多尝试 3 次（含首次），同一事件复用同一幂等键：首次重试前退避 1s，第二次前退避 2s；响应带数字 `Retry-After` 且大于当前退避时采用 `Retry-After`（上限 30s）；等待可被上下文取消。
+
+#### 管理员设置 API 与 Web UI
+
+设置 API 仅管理员可访问（管理员 API Key 或管理员会话 + CSRF；运维与未认证请求被拒绝）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/settings/alerts` | 读取 notify-hub 告警设置 |
+| PUT | `/api/v1/settings/alerts` | 校验、保存并立即应用 notify-hub 告警设置 |
+
+GET 响应（保存后包含 `updated_at`）：
+
+```json
+{
+  "notify_hub": {
+    "enabled": true,
+    "url": "https://notify.pfei.online",
+    "channels": ["ops-mail"],
+    "timeout_seconds": 25,
+    "send_key": "***",
+    "updated_at": "2026-12-16T08:00:00Z"
+  }
+}
+```
+
+PUT 请求体字段与 GET 相同（不含 `updated_at`）。`send_key` 省略、空字符串或 `***` 表示保留已有密钥；非空且不是 `***` 表示替换。响应中 `send_key` 已保存时固定返回 `***`，未保存时返回 `""`，永不返回真实密钥；保存成功返回 `200` 和更新后的同一 GET 结构，参数校验失败返回 `400 invalid_request`（错误信息不回显密钥）。
+
+校验规则：
+
+- `enabled=true` 时：基础地址必填，必须是绝对 `http`/`https` URL，且不含 userinfo、查询串或 fragment；非 loopback 的 HTTP 地址必须显式设置 `TICKD_ALERT_ALLOW_INSECURE_HTTP=true`；渠道至少 1 个、最多 100 个；必须存在已保存或新提供的发送密钥。
+- `enabled=false` 时允许空地址/空渠道，但非空字段仍做格式校验；超时范围 5~300 秒，默认 25 秒。
+- 渠道列表去空白、去重（忽略大小写，保留首次出现的写法），不允许空项，单项不超过 200 字节，最多 100 项。
+- 基础地址保存时去掉尾部 `/`，投递时拼接 `/api/v1/notifications`。
+- 审计日志记录设置变更事件、启用状态、渠道数量、是否存在发送密钥、操作者角色和 `request_id`，不记录发送密钥、URL 查询串或配置内容。
+
+Web UI 顶部导航为管理员显示「告警设置」页（运维不可见）：表单包含启用 notify-hub 复选框、基础地址、逗号分隔渠道、超时和发送密钥 password 输入框。密钥输入框始终不预填已有值，已保存时显示「已保存；留空保持不变」提示；保存成功或失败后不在页面持久显示，不写入 `localStorage`/`sessionStorage`，DOM 错误中不回显密钥。页面通过 `GET`/`PUT /api/v1/settings/alerts` 加载和保存，沿用 Cookie 会话 + CSRF。
 
 ## 7. 数据模型
 
@@ -478,6 +554,7 @@ PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 PRAGMA synchronous = NORMAL;
+PRAGMA secure_delete = ON;
 
 CREATE TABLE schema_migrations (
     version     INTEGER PRIMARY KEY,
@@ -500,6 +577,16 @@ CREATE TABLE checkin_sites (
     task_id    TEXT NOT NULL UNIQUE,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE alert_settings (
+    id                          INTEGER PRIMARY KEY CHECK (id = 1),
+    notify_hub_enabled          INTEGER NOT NULL DEFAULT 0,
+    notify_hub_url              TEXT NOT NULL DEFAULT '',
+    notify_hub_channels         TEXT NOT NULL DEFAULT '[]',
+    notify_hub_send_key         TEXT NOT NULL DEFAULT '',
+    notify_hub_timeout_seconds  INTEGER NOT NULL DEFAULT 25,
+    updated_at                  INTEGER NOT NULL
 );
 
 CREATE TABLE tasks (
@@ -588,6 +675,7 @@ CREATE INDEX ix_runs_finished
 - `revision` 每次任务写入递增；API 更新使用 revision + next_run_at 双 CAS，避免并发 PATCH 丢更新或把暂停任务重新启用。
 - `paused` 表示显式暂停；一次性任务执行完成后是 `enabled=0, paused=0`，显式暂停是 `enabled=0, paused=1`，两者不能混用。
 - `dispatch_when_disabled` 标记“计划耗尽后的最后一次运行”或手动运行；Dispatcher 允许这类运行在任务因计划耗尽而禁用时执行，但显式暂停仍会阻止非手动运行。
+- `alert_settings` 是单例表（`id = 1`，迁移 `007_alert_settings.sql`），无记录时返回默认关闭配置和 25 秒超时；`notify_hub_channels` 保存 JSON 字符串数组；`notify_hub_send_key` 只允许空字符串或 `enc:v1:` 密文，启动时校验非空密文必须能被当前主密钥解密。
 
 ## 8. API 设计
 
@@ -740,6 +828,7 @@ Web UI 使用独立的用户名/密码登录：
 | GET | `/ui/` | Web 管理界面（v0.2） |
 | POST/GET/DELETE | `/api/v1/session` | 浏览器会话（v0.2） |
 | POST | `/api/v1/session/password` | 登录后修改密码（首次登录/重置后强制） |
+| GET/PUT | `/api/v1/settings/alerts` | 管理员读取/保存 notify-hub 告警设置（见 6.11） |
 
 `/metrics` 需要管理员或运维 API Key；如果绑定公网，必须在反向代理层限制。
 
@@ -748,7 +837,7 @@ Web UI 使用独立的用户名/密码登录：
 Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源路由。
 
 - **同源部署**：UI 静态资源通过 `go:embed` 编进二进制，从 `/ui/` 提供，访问 `/` 重定向到 `/ui/`；API 仍在 `/api/v1`，不启用 CORS，不新增前端容器。
-- **页面范围**：任务列表、创建/编辑、详情、暂停/恢复、手动触发；运行列表与筛选；运行详情与日志 tail；取消运行。首版 UI 不提供任务依赖图。
+- **页面范围**：任务列表、创建/编辑、详情、暂停/恢复、手动触发；运行列表与筛选；运行详情与日志 tail；取消运行；管理员告警设置（notify-hub）。首版 UI 不提供任务依赖图。
 - **会话接口**：
   - `POST /api/v1/session`：用管理员/运维用户名和密码登录，成功返回角色和 CSRF token，并设置 `tickd_session` Cookie。
   - `GET /api/v1/session`：返回当前角色和 CSRF token。
@@ -759,7 +848,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - **会话生命周期**：256-bit 随机 ID，服务端内存存储；空闲 30 分钟或绝对 12 小时过期；进程重启后全部失效，需要重新登录。改密成功后该角色的其他会话立即失效。
 - **凭据处理**：环境变量密码仅用于初始化和重置；用户密码以 bcrypt 哈希保存在 SQLite。浏览器只在登录时提交一次用户名和密码，不写入 localStorage/sessionStorage；CSRF token 只保存在内存；页面不展示解析后的环境变量。忘记密码时通过修改环境变量密码并重启重置，重置后再次强制改密。
 - **前端技术栈**：原生 ES2020 + HTML/CSS 单页应用，无框架、无运行时构建链；源码位于 `web/`，通过 `go:embed` 编入二进制。约束同源、嵌入式发布和上述安全属性。
-- **权限映射**：管理员登录后可创建、编辑、删除、暂停/恢复任务；运维登录后只能查看、手动触发、取消运行和读取日志，界面同时隐藏管理员操作。
+- **权限映射**：管理员登录后可创建、编辑、删除、暂停/恢复任务，并可访问「告警设置」页配置 notify-hub；运维登录后只能查看、手动触发、取消运行和读取日志，界面同时隐藏管理员操作与告警设置页。
 - **DAG**：不在 UI 规划内；若后续确认，单独设计工作流模型和页面，不复用任务详情页强行拼装。
 
 ### 8.7 签到页面与插件（v0.4.0 已实现）
@@ -784,6 +873,8 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 | `TICKD_LOG_DIR` | `./data/logs` | 运行日志目录（Compose 使用 `/data/logs`） |
 | `TICKD_WORK_DIR` | `./data/work` | 任务工作目录根，也是默认工作目录（Compose 使用 `/data/work`） |
 | `TICKD_CHECKIN_DIR` | `./checkins` | 签到插件目录，每个站点一个子目录（Compose 使用 `/data/jobs/checkins`） |
+| `TICKD_SECRET_KEY` | 与 `_FILE` 二选一且必填 | 32 字节主密钥（64 位十六进制或标准/base64url/raw base64 编码），用于加密存储 notify-hub 发送密钥；启动后从进程环境清除，不写入数据库、日志或 compose；升级到该功能前必须配置 |
+| `TICKD_SECRET_KEY_FILE` | 与 `TICKD_SECRET_KEY` 二选一且必填 | 主密钥文件，推荐 Docker Secret 或 600 权限文件；与数据库备份分开保管，丢失后需重新录入发送密钥 |
 | `TICKD_ADMIN_KEY` | 必填 | API 客户端管理员密钥，至少 32 字符 |
 | `TICKD_ADMIN_KEY_FILE` | 空 | 管理员 API 密钥文件，二选一；文件必须可被容器 UID 10001 读取 |
 | `TICKD_OPERATOR_KEY` | 空 | API 客户端运维密钥 |
@@ -803,11 +894,12 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 | `TICKD_RETENTION_DAYS` | `30` | 运行记录保留天数；`0` 关闭按时间清理，仅按每任务上限清理 |
 | `TICKD_MAX_RUNS_PER_TASK` | `1000` | 单任务运行记录上限 |
 | `TICKD_LOG_MAX_BYTES` | `10485760` | 单次日志上限（10 MiB） |
-| `TICKD_ALERT_WEBHOOK_URL` | 空 | 告警 Webhook 地址 |
+| `TICKD_ALERT_WEBHOOK_URL` | 空 | 通用 Webhook 告警地址；notify-hub 在 Web UI/API 的告警设置中配置 |
+| `TICKD_ALERT_ALLOW_INSECURE_HTTP` | `false` | 允许非 loopback 的 HTTP 告警目标（通用 Webhook 与 notify-hub）；默认只允许 HTTPS 或 loopback HTTP |
 | `TICKD_ALERT_ON_INTERRUPTED` | `true` | `interrupted` 运行是否触发告警 |
-| `TICKD_ALERT_WEBHOOK_SECRET` | 空 | 告警 HMAC 密钥，至少 16 字符 |
-| `TICKD_ALERT_WEBHOOK_SECRET_FILE` | 空 | 告警 HMAC 密钥文件，二选一 |
-| `TICKD_ALERT_TIMEOUT` | `10s` | 告警请求超时 |
+| `TICKD_ALERT_WEBHOOK_SECRET` | 空 | 通用 Webhook 告警 HMAC 密钥，至少 16 字符 |
+| `TICKD_ALERT_WEBHOOK_SECRET_FILE` | 空 | 通用 Webhook 告警 HMAC 密钥文件，二选一 |
+| `TICKD_ALERT_TIMEOUT` | `10s` | 通用 Webhook 告警请求超时；notify-hub 超时在告警设置中配置（默认 25s） |
 | `TICKD_RATE_LIMIT_RPS` | `20` | 每个客户端 IP 的请求速率 |
 | `TICKD_RATE_LIMIT_BURST` | `40` | 限流突发容量 |
 | `TICKD_AUTH_FAILURE_LIMIT` | `10` | 每 IP 每分钟认证失败上限，0 关闭 |
@@ -817,7 +909,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 | `TICKD_LOG_FORMAT` | `text` | `json/text`；Compose 默认 JSON |
 | `TZ` | `UTC` | 容器默认时区，任务仍按自身时区计算 |
 
-启动时做完整配置校验，任何非法值直接失败，避免带病运行。
+启动时做完整配置校验，任何非法值直接失败，避免带病运行。notify-hub 基础地址、渠道、超时和发送密钥不使用环境变量配置，而是保存在 `alert_settings` 表中，通过管理员设置 API/Web UI 修改；启动时同时校验已有发送密钥密文，主密钥缺失、非法或无法解密密文都会导致启动失败。
 
 ## 10. 安全设计
 
@@ -840,9 +932,11 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 
 - 任务配置中的环境变量值支持 `${ENV:NAME}` 引用，运行时从进程环境解析；HTTP 日志和错误信息只保留 scheme + host，path/query 会脱敏，解析后的值不写数据库、不写日志。
 - Shell 命令和 HTTP Header 中同样支持 `${ENV:NAME}`；Shell 命令中的引用会被转换为安全的 shell 变量引用，不会把值直接插入命令源码。敏感值应放在 `config.env` 中并通过安全引用使用。
-- 管理员密钥和 Web UI 初始/重置密码默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE`、`TICKD_ADMIN_PASSWORD_FILE` / Docker Secret。Web UI 密码在启动时用 bcrypt 哈希，配置结构中不保留明文；用户设置的新密码哈希保存在 SQLite。告警 HMAC 密钥支持 `TICKD_ALERT_WEBHOOK_SECRET_FILE`。
-- 进程启动后会清除密钥和密码环境变量，Shell 子进程过滤 `TICKD_*` 环境变量并拒绝 `${ENV:TICKD_*}`；服务进程设置 `PR_SET_DUMPABLE=0`，降低同 UID 子进程读取 `/proc/1/environ` 的风险。Docker inspect 仍可能保留容器创建时的环境变量，宿主机管理员应视为可信边界；真正的高隔离部署应把 Shell 执行器放到独立 UID/PID namespace 或独立容器。
-- HTTP 重定向默认拒绝跨 host 和 HTTPS→HTTP；Webhook 默认不跟随重定向。
+- 管理员密钥、Web UI 初始/重置密码和告警加密主密钥默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE`、`TICKD_ADMIN_PASSWORD_FILE` / Docker Secret。Web UI 密码在启动时用 bcrypt 哈希，配置结构中不保留明文；用户设置的新密码哈希保存在 SQLite。告警 HMAC 密钥和告警加密主密钥支持文件（`TICKD_ALERT_WEBHOOK_SECRET_FILE`、`TICKD_SECRET_KEY_FILE`）。
+- 进程启动后会清除密钥和密码环境变量（含 `TICKD_SECRET_KEY` / `TICKD_SECRET_KEY_FILE`），Shell 子进程过滤 `TICKD_*` 环境变量并拒绝 `${ENV:TICKD_*}`；服务进程设置 `PR_SET_DUMPABLE=0`，降低同 UID 子进程读取 `/proc/1/environ` 的风险。Docker inspect 仍可能保留容器创建时的环境变量，宿主机管理员应视为可信边界；真正的高隔离部署应把 Shell 执行器放到独立 UID/PID namespace 或独立容器。
+- notify-hub 发送密钥使用 `TICKD_SECRET_KEY` / `TICKD_SECRET_KEY_FILE` 提供的 32 字节主密钥以 AES-256-GCM 加密存储：随机 12 字节 nonce，密文格式为 `enc:v1:<base64url(nonce||ciphertext)>`，`enc:v1:` 作为 AAD 绑定格式版本。主密钥与环境变量/文件二选一注入，不写入数据库、日志或 `compose.yaml`；数据库中的 `alert_settings.notify_hub_send_key` 只允许空字符串或合法 `enc:v1:` 密文，出现明文或无法用当前主密钥解密的密文时启动失败且不覆盖数据库。丢失主密钥后加密的发送密钥不可恢复，需要在界面重新录入。
+- SQLite DSN 启用 `PRAGMA secure_delete(1)`，数据库及 WAL/SHM 文件权限保持 `0600`。告警设置 API 永不返回真实发送密钥：已配置时 `send_key` 固定返回 `***`，未配置时返回空字符串 `""`；更新时省略、空字符串或 `***` 均保留已有密钥。审计日志不记录发送密钥、URL 查询串或配置内容。notify-hub 基础地址不允许 userinfo/query/fragment，非 loopback HTTP 必须显式设置 `TICKD_ALERT_ALLOW_INSECURE_HTTP=true`。
+- HTTP 重定向默认拒绝跨 host 和 HTTPS→HTTP；Webhook 与 notify-hub 默认不跟随重定向。
 - `X-Forwarded-Proto` 只有在配置了 `TICKD_TRUSTED_PROXIES` 时才用于判断 HTTPS（Secure Cookie）；否则视为普通请求，避免直接客户端伪造该头。
 
 ### 10.3 容器加固
@@ -882,7 +976,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 | `tickd_scheduler_lag_seconds` | gauge | 到期任务的实际延迟 |
 | `tickd_scheduler_ticks_total` | counter | 调度 tick 次数 |
 | `tickd_worker_busy` | gauge | 忙碌 worker 数 |
-| `tickd_alert_deliveries_total{result}` | counter | 告警投递结果 |
+| `tickd_alert_deliveries_total{target,result}` | counter | 告警投递结果；`target` 为 `webhook` / `notify_hub`，`result` 为 `success` / `failed` / `dropped` |
 | `tickd_http_requests_total{method,path,status}` | counter | API 请求量 |
 | `tickd_purged_runs_total` | counter | 历史清理删除的终态运行数 |
 
@@ -945,6 +1039,8 @@ services:
       TICKD_LOG_DIR: "/data/logs"
       TICKD_WORK_DIR: "/data/work"
       TICKD_CHECKIN_DIR: "/data/jobs/checkins"
+      TICKD_SECRET_KEY: "${TICKD_SECRET_KEY:-}"
+      TICKD_SECRET_KEY_FILE: "${TICKD_SECRET_KEY_FILE:-}"
       TICKD_ADMIN_KEY: "${TICKD_ADMIN_KEY:?TICKD_ADMIN_KEY must be set in .env}"
       TICKD_OPERATOR_KEY: "${TICKD_OPERATOR_KEY:-}"
       TICKD_ADMIN_USERNAME: "${TICKD_ADMIN_USERNAME:-admin}"
@@ -978,8 +1074,8 @@ services:
 
 ### 12.3 运维要点
 
-- 备份：停止写入或使用 SQLite 在线备份 API；至少定期备份 `/data/tickd.db`。
-- 升级：先看迁移是否向后兼容，滚动升级不适用于单实例，直接停机升级。
+- 备份：停止写入或使用 SQLite 在线备份 API；至少定期备份 `/data/tickd.db`。主密钥必须与数据库备份分开保管。
+- 升级：先看迁移是否向后兼容，滚动升级不适用于单实例，直接停机升级。升级到支持 notify-hub 告警的版本前，先在环境变量或密钥文件中配置 `TICKD_SECRET_KEY` / `TICKD_SECRET_KEY_FILE`，并同步更新对应 `compose.yaml` 映射；缺失或非法主密钥会导致启动失败。主密钥丢失后需在界面重新录入 notify-hub 发送密钥。
 - 磁盘：监控 `/data` 使用率；日志上限和保留策略是兜底，不是无限容量。
 - 时钟：宿主机必须开启 NTP；时钟大幅回拨会影响调度，需要人工检查 `next_run_at`。
 - 镜像：Shell 任务依赖的工具需要自定义镜像；默认镜像只包含基础工具，不承诺完整发行版环境。
@@ -991,8 +1087,8 @@ services:
 tickd/
 ├── cmd/tickd/              # 程序入口
 ├── internal/
-│   ├── httpapi/            # 路由、中间件、处理器、浏览器会话
-│   ├── alert/              # Webhook 告警
+│   ├── httpapi/            # 路由、中间件、处理器、浏览器会话与告警设置 API
+│   ├── alert/              # Webhook 与 notify-hub 告警投递
 │   ├── auth/               # Web UI 凭据、初始/重置密码与密码策略
 │   ├── clock/              # 可注入时钟，便于测试
 │   ├── config/             # 环境变量配置与校验
@@ -1001,10 +1097,11 @@ tickd/
 │   ├── metrics/            # Prometheus 指标
 │   ├── model/              # 领域模型与状态常量
 │   ├── scheduler/          # 调度与派发
-│   ├── service/            # 任务/运行业务逻辑
+│   ├── secure/             # AES-256-GCM 加解密与 enc:v1: 密文格式
+│   ├── service/            # 任务/运行业务逻辑与告警设置校验/更新
 │   ├── session/            # 浏览器会话存储（v0.2）
-│   └── store/              # SQLite 存储与迁移
-├── web/                    # Web UI 源码与 go:embed 入口（v0.2）
+│   └── store/              # SQLite 存储与迁移（含加密告警设置）
+├── web/                    # Web UI 源码与 go:embed 入口（含管理员告警设置页）
 ├── checkins/               # 网站每日签到脚本（v2ex 等，由 tickd 调度）
 ├── docs/
 │   ├── design.md           # 本文件
@@ -1034,6 +1131,9 @@ tickd/
 - 日志截断、tail 行数限制。
 - API 鉴权、权限矩阵、参数校验、错误码。
 - 浏览器会话、Cookie 属性、CSRF 校验、登录限流（v0.2）。
+- AES-256-GCM 加解密、随机 nonce、篡改/错误密钥/格式校验；主密钥 hex/base64/文件解析与启动校验。
+- 告警设置校验、发送密钥保留/替换、数据库仅保存 `enc:v1:` 密文、启动拒绝明文或错误主密钥密文。
+- notify-hub 请求映射、响应与重试分类、`Retry-After`、幂等键、与 Webhook 独立投递及运行时启停。
 
 ### 14.2 集成测试
 
@@ -1092,9 +1192,9 @@ v0.1 已实现 M1 + M2；v0.2 已实现 M3 中的 Web UI 部分（任务管理�
 1. **项目名**：`tickd` 是否可用，还是换一个名字。
 2. **技术栈**：v0.1 已采用 Go 1.27 + Gin + SQLite；如后续换栈需单独评估。
 3. **调度精度**：cron 采用标准 5 字段（分钟级）是否满足；秒级需求是否只用 interval。
-4. **告警契约**：通用 Webhook + HMAC 是否够用，是否需要兼容特定通知系统的格式。
+4. **告警契约**：通用 Webhook + HMAC 保持兼容；已实现可选的 notify-hub 原生集成（管理员在 Web UI/API 配置，发送密钥加密存库），不再作为待确认项。
 5. **保留策略**：30 天 / 单任务 1000 条 / 单次日志 10 MiB 是否合适。
 6. **后续范围**：Web UI 已纳入 v0.2；DAG 暂定不排期。如果 DAG 要做，是否接受单独的 `workflows` / `workflow_runs` 模型，而不是改造现有任务表？
 7. **Web UI 技术栈**：已选择原生 ES2020 + HTML/CSS，零框架、零构建链，源码在 `web/` 并通过 `go:embed` 发布。
 
-v0.1 已按本设计实现；v0.2 已实现 Web UI；v0.3.0 已实现 Web UI 首次登录强制改密/密码重置，并在镜像中内置 Python 3 和 git；v0.4.0 已实现插件化签到页面、签到任务映射和敏感输入 secret 文件；v0.4.1 补充 NodeSeek 签到插件和插件开发规范；v0.4.2 完成代码审查修复与安全加固。以上其余条目为后续版本或运维决策的待确认项。
+v0.1 已按本设计实现；v0.2 已实现 Web UI；v0.3.0 已实现 Web UI 首次登录强制改密/密码重置，并在镜像中内置 Python 3 和 git；v0.4.0 已实现插件化签到页面、签到任务映射和敏感输入 secret 文件；v0.4.1 补充 NodeSeek 签到插件和插件开发规范；v0.4.2 完成代码审查修复与安全加固；此外已实现可选的 notify-hub 告警设置与主密钥加密发送密钥。以上其余条目为后续版本或运维决策的待确认项。

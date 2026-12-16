@@ -1,6 +1,6 @@
 # tickd
 
-单机自托管的定时任务执行系统。通过 API 管理 Shell / HTTP 任务，支持 cron、固定间隔和一次性调度，记录每次运行的日志和结果，失败时可通过 Webhook 告警。
+单机自托管的定时任务执行系统。通过 API 管理 Shell / HTTP 任务，支持 cron、固定间隔和一次性调度，记录每次运行的日志和结果，失败时可通过通用 Webhook 或经 Web 管理界面配置的 notify-hub 告警。
 
 当前版本：`0.4.2`（内置同源 Web 管理界面；DAG 暂不排期）。
 
@@ -9,7 +9,7 @@
 - 任务类型：Shell 命令、HTTP 请求
 - 镜像内置 Python 3 和 git，可直接调度 Python 脚本和需要拉取仓库的任务
 - `checkins/` 目录附带可由 tickd 调度的网站每日签到脚本（V2EX、NodeSeek）
-- 内置同源 Web 管理界面：任务创建/编辑/暂停/触发、运行列表、日志查看和取消
+- 内置同源 Web 管理界面：任务创建/编辑/暂停/触发、运行列表、日志查看、取消和告警设置
 - 调度方式：5 字段 cron、固定间隔、一次性
 - 任务时区、misfire（错过触发）策略
 - 全局 worker 池、任务级并发策略、队列上限
@@ -18,7 +18,7 @@
 - 运行历史、日志文件、日志尾部查询
 - SQLite 持久化，WAL 模式，无外部数据库依赖
 - Web UI 用户名/密码登录；首次登录强制修改初始密码；忘记密码可通过更新环境变量并重启重置；API Key 鉴权（管理员 / 运维两种权限）、限流、认证失败限流
-- 通用 Webhook 告警，支持 HMAC-SHA256 签名
+- 告警：通用 Webhook（支持 HMAC-SHA256 签名，由环境变量配置）与可选 notify-hub（管理员在「告警设置」页配置，发送密钥以 AES-256-GCM 加密存储，接口不返回明文）
 - Prometheus 指标、健康检查、优雅停机
 - Docker Compose 单容器部署，镜像固定版本
 
@@ -28,9 +28,9 @@
 cp .env.example .env
 chmod 600 .env
 # 编辑 .env：
+#   TICKD_SECRET_KEY     换成 openssl rand -hex 32 生成的 32 字节主密钥
 #   TICKD_ADMIN_KEY      换成至少 32 字符的随机值（API 客户端使用）
 #   TICKD_ADMIN_PASSWORD 换成至少 12 字符的初始/重置密码（首次登录后强制修改）
-# 可用：openssl rand -hex 32
 
 # 容器以 UID 10001 运行，数据目录必须是宿主机 bind mount 且可写
 mkdir -p data
@@ -62,6 +62,8 @@ docker compose up -d
 ```
 
 `docker compose pull` 失败（401/403、tag 不存在、架构不匹配、网络失败等）时必须停止并原样报告错误，不得改用本地源码构建、其他 registry 或 `latest` 绕过。
+
+**升级提示：** 升级到支持原生 notify-hub 告警的版本前，必须在 `.env` 中配置 `TICKD_SECRET_KEY`，或通过 `TICKD_SECRET_KEY_FILE` / Docker Secret 提供主密钥文件，并同步更新对应 `compose.yaml` 中的 `TICKD_SECRET_KEY` / `TICKD_SECRET_KEY_FILE` 环境变量映射。主密钥缺失或非法时服务会启动失败；主密钥需与数据库备份分开保管，丢失后需在界面重新录入 notify-hub 发送密钥。
 
 `compose.yaml` 默认只把端口绑定到 `127.0.0.1`。需要从其他机器访问时，可在 `.env` 中设置 `TICKD_BIND_ADDR` 为具体网卡地址（例如 `10.10.10.6`）或 `0.0.0.0`，并确保网络环境可信；公网访问仍必须在前置 TLS 反向代理后面。
 
@@ -170,6 +172,7 @@ HTTP 任务示例：
 |---|---|---|
 | POST/GET/DELETE | `/api/v1/session` | 浏览器用户名/密码登录、查询会话、退出登录 |
 | POST | `/api/v1/session/password` | 登录后修改密码（首次登录强制） |
+| GET/PUT | `/api/v1/settings/alerts` | 读取 / 保存 notify-hub 告警设置（管理员） |
 | POST | `/api/v1/tasks` | 创建任务（管理员） |
 | GET | `/api/v1/tasks` | 任务列表 |
 | GET/PATCH/DELETE | `/api/v1/tasks/{id}` | 详情 / 修改 / 软删除 |
@@ -194,6 +197,8 @@ API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权�
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
+| `TICKD_SECRET_KEY` | 与 `TICKD_SECRET_KEY_FILE` 二选一且必填 | 32 字节主密钥，用于加密存储 notify-hub 发送密钥；编码为 64 位十六进制或标准/base64url/raw base64；升级到该版本前必须配置，丢失后需重新录入发送密钥 |
+| `TICKD_SECRET_KEY_FILE` | 与 `TICKD_SECRET_KEY` 二选一且必填 | 主密钥文件，推荐 Docker Secret 或 600 权限文件；与数据库备份分开保管 |
 | `TICKD_ADMIN_KEY` | 与 `TICKD_ADMIN_KEY_FILE` 二选一 | API 客户端管理员密钥，至少 32 字符 |
 | `TICKD_ADMIN_KEY_FILE` | 与 key 二选一 | 管理员 API 密钥文件，文件必须可被容器 UID 10001 读取 |
 | `TICKD_OPERATOR_KEY` | 空 | API 客户端运维密钥，可选 |
@@ -212,13 +217,29 @@ API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权�
 | `TICKD_HTTP_ADDR` | `127.0.0.1:8080` | HTTP 监听地址；Compose 内为 `:8080` |
 | `TICKD_CHECKIN_DIR` | `./checkins` | 签到插件目录；Compose 内为 `/data/jobs/checkins` |
 | `TICKD_RETENTION_DAYS` | `30` | 运行记录保留天数；`0` 仅按每任务上限清理 |
-| `TICKD_ALERT_WEBHOOK_URL` | 空 | 告警 Webhook；非 loopback 地址默认必须使用 HTTPS |
-| `TICKD_ALERT_ALLOW_INSECURE_HTTP` | `false` | 允许非 loopback 的 HTTP 告警 Webhook；默认只允许 HTTPS 或 loopback HTTP |
+| `TICKD_ALERT_WEBHOOK_URL` | 空 | 通用告警 Webhook；非 loopback 地址默认必须使用 HTTPS；notify-hub 在 Web UI「告警设置」中配置 |
+| `TICKD_ALERT_ALLOW_INSECURE_HTTP` | `false` | 允许非 loopback 的 HTTP 告警目标（通用 Webhook 与 notify-hub）；默认只允许 HTTPS 或 loopback HTTP |
 | `TICKD_HTTP_ALLOWED_HOSTS` | 空 | HTTP 任务域名白名单 |
 | `TICKD_TRUSTED_PROXIES` | 空 | 可信反向代理 CIDR；反代部署时必须配置 |
 | `TICKD_AUTH_FAILURE_LIMIT` | `10` | 每 IP 每分钟认证失败上限 |
 
 完整列表和语义见设计文档。Web UI 环境密码只作为初始/重置密码；不设置某个角色的密码会禁用该角色的密码登录（API Key 不受影响）。
+
+## 配置 notify-hub 告警
+
+tickd 可以选择启用原生 notify-hub 告警，与现有环境变量配置的通用 Webhook 互不影响，也可以同时启用。
+
+1. 先在 notify-hub 管理台创建通知渠道和发送密钥（tickd 不负责创建或查询渠道）。
+2. 登录 tickd Web 管理界面（管理员账号），打开顶部导航的「告警设置」。
+3. 勾选「启用 notify-hub 告警」，填写 notify-hub 基础地址（例如 `https://notify.pfei.online`）、渠道（逗号分隔的渠道 ID 或名称，至少 1 个、最多 100 个）、请求超时（5~300 秒，默认 25 秒）和发送密钥，保存后立即生效，无需重启。
+
+说明：
+
+- 发送密钥使用 `TICKD_SECRET_KEY` 以 AES-256-GCM 加密后存入 SQLite；API 与界面永不返回明文，已保存时只返回固定占位符 `***`。密钥输入框不回填已有值，浏览器不会把发送密钥写入 `localStorage`/`sessionStorage`，保存后会清空输入框。
+- 留空发送密钥或提交 `***` 表示保留已保存的密钥；输入新密钥表示替换。启用 notify-hub 时至少需要一个已保存或新提交的发送密钥。
+- 非 loopback 的 HTTP 基础地址默认拒绝，需显式设置 `TICKD_ALERT_ALLOW_INSECURE_HTTP=true`；基础地址不能包含 userinfo、查询串或 fragment。
+- 生产环境推荐把主密钥放入权限 600 的文件或 Docker Secret，并设置 `TICKD_SECRET_KEY_FILE=/run/secrets/tickd_secret_key`（与 `TICKD_SECRET_KEY` 二选一）。主密钥不要与数据库备份放在一起；丢失主密钥后无法解密已保存的发送密钥，需要重新录入。
+- 告警设置 API 仅管理员可访问：`GET /api/v1/settings/alerts` 读取设置，`PUT /api/v1/settings/alerts` 保存设置；运维角色和未认证请求会被拒绝。
 
 ## 每日签到脚本
 
@@ -244,6 +265,7 @@ NODESEEK_COOKIE='session=...; pjwt=...; smac=...' \
 需要 Go 1.27：
 
 ```bash
+export TICKD_SECRET_KEY="$(openssl rand -hex 32)"
 export TICKD_ADMIN_KEY="$(openssl rand -hex 32)"
 export TICKD_ADMIN_USERNAME=admin
 export TICKD_ADMIN_PASSWORD='replace-with-a-strong-password'
@@ -290,7 +312,8 @@ node ui_test.mjs
 - 会话保存在进程内存：空闲 30 分钟或满 12 小时失效，进程重启后需要重新登录。
 - `/metrics` 需要管理员或运维 API Key，并受 API 限流保护。
 - 容器以非 root 运行，只读根文件系统，仅 `/data` 和 `/tmp` 可写，并移除全部 capabilities；Compose 默认启用 `init`、PID/内存/CPU 限制和 Docker 日志轮转。
-- 管理员密钥和 Web UI 初始/重置密码默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE`、`TICKD_ADMIN_PASSWORD_FILE` 和 Docker Secret。告警 HMAC 密钥也支持文件。
+- 管理员密钥、Web UI 初始/重置密码和告警加密主密钥默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE`、`TICKD_ADMIN_PASSWORD_FILE` 和 Docker Secret，告警 HMAC 密钥与主密钥也支持文件（`TICKD_ALERT_WEBHOOK_SECRET_FILE`、`TICKD_SECRET_KEY_FILE`）。
+- notify-hub 发送密钥使用 `TICKD_SECRET_KEY` 以 AES-256-GCM（随机 12 字节 nonce，密文格式 `enc:v1:<base64url(nonce||ciphertext)>`）加密后存入 SQLite；数据库启用 `secure_delete(1)`，文件权限保持 0600，API 已配置时只返回 `***`（未配置时返回空字符串 `""`）。主密钥只从 `TICKD_SECRET_KEY` 或 `TICKD_SECRET_KEY_FILE` 读取，启动后从进程环境清除，不写入数据库、日志或 `compose.yaml`；启动时会校验已有密文，遇到明文或无法解密的密文会拒绝启动且不覆盖数据库。丢失主密钥后发送密钥不可恢复，需要在界面重新录入。
 - HTTP 任务默认拒绝回环、私网、链路本地和保留地址，防止 SSRF；确需访问内网时在任务配置中显式设置 `allow_private_networks: true`。
 - HTTP 日志和错误只保留 scheme + host，敏感 URL path/query 会脱敏；Shell 子进程会过滤 `TICKD_*` 环境变量并拒绝 `${ENV:TICKD_*}`，服务进程会清除密钥环境变量并设置 `PR_SET_DUMPABLE=0`。
 - 任务日志可能包含业务敏感信息，运维密钥也拥有日志读取权限。真正的高隔离部署应把 Shell 执行器放到独立 UID/容器。
