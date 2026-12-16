@@ -57,8 +57,8 @@ func New(st *store.SQLiteStore, logger *slog.Logger) *Metrics {
 		}),
 		AlertDeliveries: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "tickd_alert_deliveries_total",
-			Help: "Webhook alert delivery outcomes.",
-		}, []string{"result"}),
+			Help: "Alert delivery outcomes by target.",
+		}, []string{"target", "result"}),
 		HTTPRequests: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "tickd_http_requests_total",
 			Help: "HTTP API requests by method, route and status.",

@@ -8,13 +8,73 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"tickd/internal/config"
+	"tickd/internal/metrics"
 )
+
+func alertDeliveryCount(t *testing.T, m *metrics.Metrics, target, result string) float64 {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("metrics scrape status = %d, want 200", rec.Code)
+	}
+	for _, line := range strings.Split(rec.Body.String(), "\n") {
+		if !strings.HasPrefix(line, "tickd_alert_deliveries_total{") {
+			continue
+		}
+		if !strings.Contains(line, `target="`+target+`"`) || !strings.Contains(line, `result="`+result+`"`) {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			t.Fatalf("unexpected metric line %q", line)
+		}
+		value, err := strconv.ParseFloat(fields[1], 64)
+		if err != nil {
+			t.Fatalf("parse metric value %q: %v", fields[1], err)
+		}
+		return value
+	}
+	t.Fatalf("metric target=%s result=%s not found:\n%s", target, result, rec.Body.String())
+	return 0
+}
+
+func waitForAlertDelivery(t *testing.T, m *metrics.Metrics, target, result string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		rec := httptest.NewRecorder()
+		m.Handler().ServeHTTP(rec, req)
+		for _, line := range strings.Split(rec.Body.String(), "\n") {
+			if !strings.HasPrefix(line, "tickd_alert_deliveries_total{") {
+				continue
+			}
+			if !strings.Contains(line, `target="`+target+`"`) || !strings.Contains(line, `result="`+result+`"`) {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) == 2 {
+				if value, err := strconv.ParseFloat(fields[1], 64); err == nil && value > 0 {
+					return
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for metric target=%s result=%s", target, result)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
 
 func TestDeliverSignsPayload(t *testing.T) {
 	var body []byte
@@ -114,5 +174,112 @@ func TestEnqueueDropsOldestWhenFull(t *testing.T) {
 	}
 	if last.Run.ID != "newest" {
 		t.Fatalf("last alert = %q, want newest", last.Run.ID)
+	}
+}
+
+func TestWebhookRetriesWithBackoffAndMetrics(t *testing.T) {
+	var delays []time.Duration
+	replaceWaitBeforeRetry(t, func(ctx context.Context, delay time.Duration) bool {
+		delays = append(delays, delay)
+		return true
+	})
+
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	m := metrics.New(nil, nil)
+	d := New(config.Config{
+		AlertWebhookURL: server.URL,
+		AlertTimeout:    2 * time.Second,
+	}, nil, m)
+	d.deliver(context.Background(), Payload{Event: "run_failed", Run: RunInfo{ID: "run-1", Status: "failed"}})
+
+	if got := hits.Load(); got != maxAttempts {
+		t.Fatalf("webhook hits = %d, want %d", got, maxAttempts)
+	}
+	if want := []time.Duration{time.Second, 2 * time.Second}; !reflect.DeepEqual(delays, want) {
+		t.Fatalf("retry delays = %v, want %v", delays, want)
+	}
+	if got := alertDeliveryCount(t, m, "webhook", "failed"); got != 1 {
+		t.Fatalf("webhook failed metric = %v, want 1", got)
+	}
+}
+
+func TestAlertDeliveryMetricsPerTarget(t *testing.T) {
+	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer webhook.Close()
+	notify := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"status":"success"}`))
+	}))
+	defer notify.Close()
+
+	m := metrics.New(nil, nil)
+	d := New(config.Config{
+		AlertWebhookURL: webhook.URL,
+		AlertTimeout:    2 * time.Second,
+	}, nil, m)
+	d.ConfigureNotifyHub(&NotifyHubConfig{
+		BaseURL:  notify.URL,
+		SendKey:  "nh_send_test",
+		Channels: []string{"ops-mail"},
+		Timeout:  2 * time.Second,
+	})
+	d.deliver(context.Background(), Payload{
+		Event: "run_failed",
+		Task:  TaskInfo{Name: "backup"},
+		Run:   RunInfo{ID: "run-1", Status: "failed"},
+	})
+
+	if got := alertDeliveryCount(t, m, "webhook", "success"); got != 1 {
+		t.Fatalf("webhook success metric = %v, want 1", got)
+	}
+	if got := alertDeliveryCount(t, m, "notify_hub", "success"); got != 1 {
+		t.Fatalf("notify_hub success metric = %v, want 1", got)
+	}
+}
+
+func TestQueueDropMetricsPerEnabledTarget(t *testing.T) {
+	m := metrics.New(nil, nil)
+	d := New(config.Config{
+		AlertWebhookURL: "http://example.invalid/",
+		AlertTimeout:    time.Second,
+	}, nil, m)
+	d.ConfigureNotifyHub(&NotifyHubConfig{
+		BaseURL:  "http://example.invalid",
+		SendKey:  "nh_send_test",
+		Channels: []string{"ops-mail"},
+		Timeout:  time.Second,
+	})
+	for i := 0; i < queueSize; i++ {
+		if !d.Enqueue(Payload{Run: RunInfo{ID: strconv.Itoa(i)}}) {
+			t.Fatalf("enqueue %d failed", i)
+		}
+	}
+	if !d.Enqueue(Payload{Run: RunInfo{ID: "extra"}}) {
+		t.Fatal("enqueue extra failed")
+	}
+	if got := alertDeliveryCount(t, m, "webhook", "dropped"); got != 1 {
+		t.Fatalf("webhook dropped metric = %v, want 1", got)
+	}
+	if got := alertDeliveryCount(t, m, "notify_hub", "dropped"); got != 1 {
+		t.Fatalf("notify_hub dropped metric = %v, want 1", got)
+	}
+
+	d.ConfigureNotifyHub(nil)
+	if !d.Enqueue(Payload{Run: RunInfo{ID: "extra-2"}}) {
+		t.Fatal("enqueue extra-2 failed")
+	}
+	if got := alertDeliveryCount(t, m, "webhook", "dropped"); got != 2 {
+		t.Fatalf("webhook dropped metric = %v, want 2", got)
+	}
+	if got := alertDeliveryCount(t, m, "notify_hub", "dropped"); got != 1 {
+		t.Fatalf("notify_hub dropped metric = %v, want 1", got)
 	}
 }

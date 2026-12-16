@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"tickd/internal/config"
@@ -25,6 +27,9 @@ const (
 	queueSize    = 100
 	maxAttempts  = 3
 	logTailBytes = 4 << 10
+
+	targetWebhook   = "webhook"
+	targetNotifyHub = "notify_hub"
 )
 
 // Payload is the JSON document sent to the alert webhook.
@@ -54,13 +59,14 @@ type RunInfo struct {
 	Misfire    bool   `json:"misfire"`
 }
 
-// Dispatcher sends webhook alerts asynchronously with bounded retries.
+// Dispatcher sends alerts to configured targets asynchronously with bounded retries.
 type Dispatcher struct {
-	cfg     config.Config
-	logger  *slog.Logger
-	metrics *metrics.Metrics
-	client  *http.Client
-	queue   chan Payload
+	cfg       config.Config
+	logger    *slog.Logger
+	metrics   *metrics.Metrics
+	client    *http.Client
+	queue     chan Payload
+	notifyHub atomic.Pointer[NotifyHubConfig]
 }
 
 // New creates an alert dispatcher. A nil Dispatcher is valid and drops alerts.
@@ -88,21 +94,21 @@ func New(cfg config.Config, logger *slog.Logger, m *metrics.Metrics) *Dispatcher
 
 // Start launches the delivery worker until ctx is canceled.
 func (d *Dispatcher) Start(ctx context.Context) {
-	if d == nil || d.cfg.AlertWebhookURL == "" {
+	if d == nil {
 		return
 	}
 	go d.loop(ctx)
 }
 
-// Enabled reports whether alerts are configured.
+// Enabled reports whether at least one alert target is configured.
 func (d *Dispatcher) Enabled() bool {
-	return d != nil && d.cfg.AlertWebhookURL != ""
+	return d != nil && (d.cfg.AlertWebhookURL != "" || d.notifyHub.Load() != nil)
 }
 
 // Enqueue adds an alert without blocking. It returns false when alerts are
 // disabled or the queue is full.
 func (d *Dispatcher) Enqueue(payload Payload) bool {
-	if d == nil || d.cfg.AlertWebhookURL == "" {
+	if !d.Enabled() {
 		return false
 	}
 	select {
@@ -117,17 +123,28 @@ func (d *Dispatcher) Enqueue(payload Payload) bool {
 		select {
 		case d.queue <- payload:
 			d.logger.Warn("alert queue full, dropped oldest alert", "event", payload.Event, "run_id", payload.Run.ID)
-			if d.metrics != nil {
-				d.metrics.AlertDeliveries.WithLabelValues("dropped").Inc()
-			}
+			d.recordDropped()
 			return true
 		default:
 			d.logger.Warn("alert queue full, dropping payload", "event", payload.Event, "run_id", payload.Run.ID)
-			if d.metrics != nil {
-				d.metrics.AlertDeliveries.WithLabelValues("dropped").Inc()
-			}
+			d.recordDropped()
 			return false
 		}
+	}
+}
+
+func (d *Dispatcher) recordDropped() {
+	if d.cfg.AlertWebhookURL != "" {
+		d.recordDelivery(targetWebhook, "dropped")
+	}
+	if d.notifyHub.Load() != nil {
+		d.recordDelivery(targetNotifyHub, "dropped")
+	}
+}
+
+func (d *Dispatcher) recordDelivery(target, result string) {
+	if d.metrics != nil {
+		d.metrics.AlertDeliveries.WithLabelValues(target, result).Inc()
 	}
 }
 
@@ -170,15 +187,45 @@ func (d *Dispatcher) loop(ctx context.Context) {
 }
 
 func (d *Dispatcher) deliver(ctx context.Context, payload Payload) {
-	defer func() {
-		if rec := recover(); rec != nil {
-			d.logger.Error("alert delivery panic recovered", "run_id", payload.Run.ID, "panic", rec)
-		}
-	}()
+	var wg sync.WaitGroup
+	launch := func(target string, fn func(context.Context) error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					d.logger.Error("alert delivery panic recovered", "target", target, "event", payload.Event, "run_id", payload.Run.ID, "panic", rec)
+					d.recordDelivery(target, "failed")
+				}
+			}()
+			if err := fn(ctx); err != nil {
+				d.logger.Error("alert delivery failed", "target", target, "event", payload.Event, "run_id", payload.Run.ID, "error", err)
+				d.recordDelivery(target, "failed")
+				return
+			}
+			d.logger.Info("alert delivered", "target", target, "event", payload.Event, "run_id", payload.Run.ID)
+			d.recordDelivery(target, "success")
+		}()
+	}
+
+	if d.cfg.AlertWebhookURL != "" {
+		launch(targetWebhook, func(ctx context.Context) error {
+			return d.deliverWebhook(ctx, payload)
+		})
+	}
+	if cfg := d.notifyHub.Load(); cfg != nil {
+		cfgCopy := *cfg
+		launch(targetNotifyHub, func(ctx context.Context) error {
+			return d.deliverNotifyHub(ctx, payload, cfgCopy)
+		})
+	}
+	wg.Wait()
+}
+
+func (d *Dispatcher) deliverWebhook(ctx context.Context, payload Payload) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		d.logger.Error("marshal alert payload", "error", err, "run_id", payload.Run.ID)
-		return
+		return fmt.Errorf("marshal alert payload: %w", err)
 	}
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -187,23 +234,36 @@ func (d *Dispatcher) deliver(ctx context.Context, payload Payload) {
 			if attempt == maxAttempts {
 				break
 			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			delay := time.Duration(1<<uint(attempt-1)) * time.Second
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(delay):
+			if !waitBeforeRetry(ctx, delay) {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return lastErr
 			}
 			continue
 		}
-		d.logger.Info("alert delivered", "event", payload.Event, "run_id", payload.Run.ID)
-		if d.metrics != nil {
-			d.metrics.AlertDeliveries.WithLabelValues("success").Inc()
-		}
-		return
+		return nil
 	}
-	d.logger.Error("alert delivery failed", "event", payload.Event, "run_id", payload.Run.ID, "error", lastErr)
-	if d.metrics != nil {
-		d.metrics.AlertDeliveries.WithLabelValues("failed").Inc()
+	if lastErr == nil {
+		lastErr = errors.New("alert webhook delivery failed")
+	}
+	return lastErr
+}
+
+// waitBeforeRetry waits for delay or until ctx is canceled. It returns false
+// when the context is canceled before the delay elapses.
+var waitBeforeRetry = func(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
