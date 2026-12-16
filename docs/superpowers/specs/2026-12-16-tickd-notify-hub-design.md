@@ -1,13 +1,15 @@
 # tickd 接入 notify-hub 告警设计
 
 日期：2026-12-16
-状态：待批准
+状态：已批准（主密钥、加密格式与脱敏约定参考 notify-hub）
 
 ## 背景与意图
 
 tickd 目前只提供通用 Webhook 告警（`TICKD_ALERT_WEBHOOK_URL` + 可选 HMAC 签名），载荷是 tickd 自定义的 `event/task/run/log_tail`。notify-hub 是对外提供发送 API 的统一通知网关，要求 `POST /api/v1/notifications`、发送密钥、显式 `channels` 和不同的请求体结构。
 
 目标是在 tickd 内新增可选的**原生 notify-hub 告警目标**，管理员可在 Web 管理界面配置 notify-hub 基础地址、可用渠道和发送密钥；发送密钥使用 32 字节主密钥以 AES-256-GCM 加密后存入 SQLite，接口响应、日志、配置文件和数据库中均不出现明文发送密钥。现有通用 Webhook 能力保持不变。tickd 仍不依赖 notify-hub 的代码或数据，只通过 HTTP API 集成。
+
+主密钥配置、加解密格式、密钥脱敏和密文校验方式**参考 notify-hub 的实现约定**：`internal/secure` 使用相同的 `enc:v1:` 密文格式和 AES-256-GCM 参数；主密钥通过 `*_SECRET_KEY` / `*_SECRET_KEY_FILE` 二选一注入；敏感字段在响应中统一显示为 `***`，更新时省略或回传 `***` 保留原值。
 
 ## 目标与非目标
 
@@ -47,11 +49,12 @@ tickd 目前只提供通用 Webhook 告警（`TICKD_ALERT_WEBHOOK_URL` + 可选 
 | `TICKD_SECRET_KEY` | 32 字节主密钥，编码为 64 位十六进制或 base64；与 `_FILE` 二选一 |
 | `TICKD_SECRET_KEY_FILE` | 主密钥文件；生产推荐 Docker Secret / 权限 600 文件，与数据库备份分开保管 |
 
-- 启动时校验主密钥必须存在且恰好 32 字节；两个变量同时设置或内容无效时启动失败。
-- 主密钥加入启动后的环境变量清理列表；不写入数据库、日志或 `compose.yaml`。
-- 新增 `internal/secure`：AES-256-GCM，随机 12 字节 nonce，密文格式 `enc:v1:<base64url(nonce||ciphertext)>`，`enc:v1:` 作为 AAD 绑定格式版本。
-- SQLite `alert_settings` 表中的 `notify_hub_send_key` 只保存密文或空字符串；任何时刻都不写入明文。启动读取设置时用当前主密钥解密校验，密文无法解密（主密钥不匹配或损坏）时启动失败，提示恢复原主密钥，不覆盖数据库。
-- 使用新密钥替换发送密钥时只写入新的密文；数据库文件权限继续由现有逻辑限制为 `0600`。
+- 启动时校验主密钥必须存在且恰好 32 字节；两个变量同时设置或内容无效时启动失败。解析规则参考 notify-hub：64 位十六进制或标准/base64url（含 raw 变体）解码后恰好 32 字节。
+- 主密钥加入启动后的环境变量清理列表；不写入数据库、日志或 `compose.yaml`。生产推荐通过 `_FILE` 指向 Docker Secret 或权限 600 文件，并与数据库备份分开保管。
+- 新增 `internal/secure`，实现与 notify-hub 保持同一格式：AES-256-GCM，随机 12 字节 nonce，密文格式 `enc:v1:<base64url(nonce||ciphertext)>`，`enc:v1:` 作为 AAD 绑定格式版本。
+- 参考 notify-hub，`store.Open` 接收主密钥并初始化 `secure.Cipher`，由存储层负责设置项的加密/解密；SQLite DSN 启用 `PRAGMA secure_delete(1)`，数据库文件权限继续限制为 `0600`。
+- SQLite `alert_settings` 表中的 `notify_hub_send_key` 只保存密文或空字符串；任何时刻都不写入明文，也不接受明文回退。启动迁移后校验该表已有密文：非空值必须是合法 `enc:v1:` 密文且能被当前主密钥解密，否则启动失败并提示检查 `TICKD_SECRET_KEY`，不覆盖数据库。
+- 使用新密钥替换发送密钥时只写入新的密文；重新保存其他字段时允许使用新 nonce 重新加密已有密钥或保留原密文，二者都不产生明文落盘。
 - 丢失主密钥后加密的发送密钥不可恢复，需在界面重新录入发送密钥；升级到本版本前已有部署必须先在环境变量或密钥文件中配置 `TICKD_SECRET_KEY`。
 - 新增 SQLite 迁移 `007_alert_settings.sql`：
 
@@ -68,7 +71,7 @@ CREATE TABLE alert_settings (
 ```
 
 - `notify_hub_channels` 保存 JSON 字符串数组；读取时无记录返回默认关闭配置，保存时按 `id = 1` upsert。
-- 发送密钥不返回给客户端：视图只包含 `has_send_key` 布尔值，不包含密钥、摘要或部分掩码。
+- 发送密钥不返回明文、摘要或部分掩码；响应参考 notify-hub 脱敏约定：已保存时字段返回固定占位符 `***`，未保存时返回空字符串 `""`，前端据此显示「已保存；留空保持不变」。
 
 ## 界面与 API 设计
 
@@ -96,7 +99,7 @@ CREATE TABLE alert_settings (
     "url": "https://notify.pfei.online",
     "channels": ["ops-mail"],
     "timeout_seconds": 25,
-    "has_send_key": true,
+    "send_key": "***",
     "updated_at": "2026-12-16T08:00:00Z"
   }
 }
@@ -116,7 +119,7 @@ CREATE TABLE alert_settings (
 }
 ```
 
-- `send_key` 省略、空字符串或 `***` 表示保留已有密钥；非空且非 `***` 表示替换。响应只返回脱敏后的 `has_send_key`。
+- `send_key` 省略、空字符串或 `***` 表示保留已有密钥；非空且非 `***` 表示替换。响应中 `send_key` 已保存时只返回 `***`，不返回真实密钥。
 - 保存成功返回 `200` 和更新后的同一 GET 结构；参数校验失败返回 `400 invalid_request`。
 - 审计日志记录设置变更事件、启用状态、渠道数量、操作者角色/`request_id`，不记录密钥、URL 查询串或配置内容。
 
@@ -176,7 +179,7 @@ CREATE TABLE alert_settings (
 
 - `internal/secure/`（新增 AES-256-GCM 加解密及测试）
 - `internal/config/config.go`、`internal/config/config_test.go`
-- `internal/store/`（迁移 `007_alert_settings.sql`、设置存取方法及测试）
+- `internal/store/`（`store.Open` 接收主密钥、迁移 `007_alert_settings.sql`、设置存取与加密校验方法及测试）
 - `internal/service/`（设置校验、加密/保留密钥、更新告警目标）
 - `internal/alert/alert.go`、`internal/alert/notifyhub.go`（新增）、相关测试
 - `internal/httpapi/`（管理员设置 API 及测试）
@@ -189,8 +192,8 @@ CREATE TABLE alert_settings (
 ## 测试策略
 
 - 加密测试：加解密往返、随机 nonce 不同、错误密钥/篡改密文失败、前缀与格式校验、`TICKD_SECRET_KEY` hex/base64/文件解析和启动缺失/非法校验。
-- 存储/服务测试：迁移创建 `alert_settings`；保存后数据库原始值为 `enc:v1:` 密文且不包含明文发送密钥；保留已有密钥、替换密钥、启用校验；启动加载时主密钥不匹配报错。
-- API 测试：管理员 GET/PUT、运维 403、未认证 401、响应不含密钥且仅返回 `has_send_key`、CSRF 校验沿用现有会话路径、校验错误不回显密钥、保存后立即更新告警目标。
+- 存储/服务测试：迁移创建 `alert_settings`；保存后数据库原始值为 `enc:v1:` 密文且不包含明文发送密钥；保留已有密钥、替换密钥、启用校验；启动加载时主密钥不匹配或库中出现非密文值报错。
+- API 测试：管理员 GET/PUT、运维 403、未认证 401、响应不含真实密钥（已配置只返回 `***`）、CSRF 校验沿用现有会话路径、校验错误不回显密钥、保存后立即更新告警目标。
 - 告警测试（使用 `httptest` 模拟 notify-hub）：请求路径/头/请求体字段、severity 映射、title/content 截断、metadata 内容、幂等键稳定；201 success 成功；201 partial/failed 不重试；400/401 等不重试；429/5xx/网络错误重试且复用幂等键；`Retry-After` 生效；重定向不跟随；Webhook 与 notify-hub 同时启用时互不影响；队列满丢弃计数；运行时启用/停用 notify-hub 生效。
 - Web UI：新增告警设置页菜单/表单/保存/错误提示，密钥输入不回填；必要时补充 UI E2E。
 - 运行 `gofmt -l .`、`go vet ./...`、`go test -race ./...`。
