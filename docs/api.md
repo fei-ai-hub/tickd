@@ -217,10 +217,13 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
   "concurrency_policy": "forbid",
   "misfire_policy": "skip",
   "idempotent": false,
+  "alert_enabled": true,
   "created_at": "2026-12-12T10:00:00Z",
   "updated_at": "2026-12-12T10:00:00Z"
 }
 ```
+
+列表与详情中的任务对象始终包含 `alert_enabled`。
 
 ## 调度配置
 
@@ -267,7 +270,8 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
   "jitter_seconds": 0,
   "concurrency_policy": "forbid",
   "misfire_policy": "skip",
-  "idempotent": false
+  "idempotent": false,
+  "alert_enabled": true
 }
 ```
 
@@ -288,6 +292,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 | `concurrency_policy` | 否 | `forbid` | `forbid` / `allow` |
 | `misfire_policy` | 否 | `skip` | `skip` / `run_once` |
 | `idempotent` | 否 | `false` | 崩溃恢复时是否允许自动重试 |
+| `alert_enabled` | 否 | `true` | 失败/中断时是否发送告警；关闭后该任务不再触发 `run_failed`（含 `timed_out`）和 `run_interrupted` 告警 |
 
 ### 任务列表
 
@@ -311,11 +316,12 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 
 `PATCH /api/v1/tasks/{id}`（管理员）
 
-请求体可以只包含要修改的字段，支持创建接口的全部字段以及 `enabled`。`enabled=false` 等价暂停（同时设置 `paused=true`），`enabled=true` 恢复；修改调度后会从当前时间重新计算 `next_run_at`，不会补跑旧周期。
+请求体可以只包含要修改的字段，支持创建接口的全部字段（含 `alert_enabled`）以及 `enabled`。`enabled=false` 等价暂停（同时设置 `paused=true`），`enabled=true` 恢复；修改调度后会从当前时间重新计算 `next_run_at`，不会补跑旧周期。修改 `alert_enabled` 不改变已生成/运行中运行的快照，后续新运行使用新值；缺少该字段的历史快照按开启告警处理。
 
 ```json
 {
   "timeout_seconds": 600,
+  "alert_enabled": false,
   "schedule": {"kind": "cron", "cron": "0 4 * * *", "timezone": "Asia/Shanghai"}
 }
 ```
@@ -324,7 +330,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 
 `DELETE /api/v1/tasks/{id}`（管理员）
 
-删除任务并同时删除该任务的全部运行记录和日志文件，返回 `204`。若存在运行中的运行，返回 `409 conflict`，任务、运行记录与日志保持不变，需先取消运行或等待结束后再删除；任务删除后按任务查询运行记录不再返回历史记录。
+删除任务并同时删除该任务的全部运行记录、运行告警明细和日志文件，返回 `204`。若存在运行中的运行，返回 `409 conflict`，任务、运行记录与日志保持不变，需先取消运行或等待结束后再删除；任务删除后按任务查询运行记录不再返回历史记录。
 
 ### 暂停 / 恢复
 
@@ -390,6 +396,38 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 
 查询参数：`task_id`、`status`、`trigger`、`from`、`to`（RFC3339）、`page`、`page_size`。
 
+列表项为运行对象（字段与运行详情相同），包含汇总告警状态 `alert_status`，**不包含** `alert_deliveries` 明细，避免列表变重。
+
+```json
+{
+  "items": [
+    {
+      "id": "01a26a80-5887-70f5-8cca-5575822c636e",
+      "task_id": "01a26a80-4ce5-76af-b13e-9aba0eec5580",
+      "task_name": "hello",
+      "task_type": "shell",
+      "trigger": "schedule",
+      "status": "failed",
+      "alert_status": "partial",
+      "attempt": 1,
+      "scheduled_at": "2026-12-12T13:45:25Z",
+      "started_at": "2026-12-12T13:45:25Z",
+      "finished_at": "2026-12-12T13:45:30Z",
+      "duration_ms": 5000,
+      "exit_code": 1,
+      "misfire": false,
+      "log_available": true,
+      "log_size": 291,
+      "log_truncated": false,
+      "created_at": "2026-12-12T13:45:25Z"
+    }
+  ],
+  "page": 1,
+  "page_size": 20,
+  "total": 1
+}
+```
+
 ### 运行详情
 
 `GET /api/v1/runs/{id}`
@@ -402,6 +440,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
   "task_type": "shell",
   "trigger": "schedule",
   "status": "succeeded",
+  "alert_status": "",
   "attempt": 1,
   "scheduled_at": "2026-12-12T13:45:25Z",
   "started_at": "2026-12-12T13:45:25Z",
@@ -416,7 +455,60 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 }
 ```
 
-状态：`queued`、`running`、`succeeded`、`failed`、`timed_out`、`canceled`、`skipped`、`interrupted`。
+运行状态：`queued`、`running`、`succeeded`、`failed`、`timed_out`、`canceled`、`skipped`、`interrupted`。
+
+运行详情额外返回 `alert_deliveries`（无投递明细时不返回该字段），按固定顺序 `webhook`、`notify_hub` 排列，每项字段为 `target`、`status`、`error`（失败时可能包含，最多 1024 个字符）、`updated_at`。触发过告警的运行示例：
+
+```json
+{
+  "id": "0193c3d0-0000-7000-8000-000000000002",
+  "task_id": "0193c3d0-0000-7000-8000-000000000001",
+  "task_name": "backup",
+  "task_type": "shell",
+  "trigger": "schedule",
+  "status": "failed",
+  "alert_status": "partial",
+  "alert_deliveries": [
+    {
+      "target": "webhook",
+      "status": "success",
+      "updated_at": "2026-12-12T13:45:31Z"
+    },
+    {
+      "target": "notify_hub",
+      "status": "failed",
+      "error": "notify-hub returned status 401",
+      "updated_at": "2026-12-12T13:45:32Z"
+    }
+  ],
+  "attempt": 1,
+  "scheduled_at": "2026-12-12T13:45:25Z",
+  "started_at": "2026-12-12T13:45:25Z",
+  "finished_at": "2026-12-12T13:45:30Z",
+  "duration_ms": 5000,
+  "exit_code": 1,
+  "misfire": false,
+  "log_available": true,
+  "log_size": 512,
+  "log_truncated": false,
+  "created_at": "2026-12-12T13:45:25Z"
+}
+```
+
+`alert_status` 为告警汇总状态，含义如下：
+
+| 值 | 说明 |
+|---|---|
+| `""` | 无告警事件（成功/取消/跳过等）、历史记录，或中断告警全局关闭 |
+| `disabled` | 告警事件对应任务快照 `alert_enabled=false`，未入队 |
+| `unconfigured` | 任务开启告警，但当前没有启用的告警目标 |
+| `pending` | 已进入告警队列，等待投递完成 |
+| `sent` | 所有已启用目标均成功 |
+| `partial` | 至少一个目标成功且至少一个未成功 |
+| `failed` | 所有目标均失败，或投递结果为空 |
+| `dropped` | 告警队列已满导致事件被丢弃 |
+
+`alert_deliveries[].status` 为单个目标投递状态：`success`、`failed`、`dropped`。`target` 固定为 `webhook` 或 `notify_hub`。
 
 ### 日志 tail
 

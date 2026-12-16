@@ -10,6 +10,7 @@
 - 镜像内置 Python 3 和 git，可直接调度 Python 脚本和需要拉取仓库的任务
 - `checkins/` 目录附带可由 tickd 调度的网站每日签到脚本（V2EX、NodeSeek）
 - 内置同源 Web 管理界面：任务创建/编辑/暂停/触发、运行列表、日志查看、取消和告警设置
+- 任务级「失败/中断时发送告警」开关（默认开启）；运行列表「告警」列展示汇总状态，运行详情展示 Webhook / notify-hub 逐目标投递结果
 - 调度方式：5 字段 cron、固定间隔、一次性
 - 任务时区、misfire（错过触发）策略
 - 全局 worker 池、任务级并发策略、队列上限
@@ -131,7 +132,8 @@ curl -s -X POST "$TICKD_API/api/v1/tasks" \
     "max_attempts": 2,
     "retry_backoff_seconds": 10,
     "concurrency_policy": "forbid",
-    "misfire_policy": "skip"
+    "misfire_policy": "skip",
+    "alert_enabled": true
   }'
 ```
 
@@ -181,13 +183,15 @@ HTTP 任务示例：
 | POST | `/api/v1/checkins/{plugin}/run` | 立即触发签到（管理员） |
 | POST | `/api/v1/tasks/{id}/run` | 手动触发 |
 | POST | `/api/v1/tasks/{id}/pause`、`/resume` | 暂停 / 恢复 |
-| GET | `/api/v1/runs` | 运行列表，支持 `task_id`、`status`、`from`、`to` |
-| GET | `/api/v1/runs/{id}` | 运行详情 |
+| GET | `/api/v1/runs` | 运行列表（含汇总 `alert_status`），支持 `task_id`、`status`、`from`、`to` |
+| GET | `/api/v1/runs/{id}` | 运行详情（含 `alert_status` 和逐目标 `alert_deliveries`） |
 | GET | `/api/v1/runs/{id}/log` | 日志 tail，`text/plain` |
 | POST | `/api/v1/runs/{id}/cancel` | 取消运行 |
 | GET | `/healthz`、`/readyz`、`/metrics` | 健康检查与指标 |
 
 API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权。管理员密钥拥有全部权限；可选的运维密钥只能读、触发和取消，不能创建或修改任务。Web UI 使用独立的用户名/密码登录，服务端签发 `HttpOnly` 会话 Cookie，写操作额外校验 CSRF token；API Key 不会出现在浏览器中。
+
+任务创建和 `PATCH /api/v1/tasks/{id}` 支持可选字段 `alert_enabled`（布尔，默认 `true`），任务对象（列表与详情）始终返回该字段；修改后只影响后续新运行的快照，已有/在途运行沿用其生成时的开关（旧快照缺少该字段按开启处理）。运行列表和详情返回 `alert_status`（`""`/`disabled`/`unconfigured`/`pending`/`sent`/`partial`/`failed`/`dropped`），运行详情额外返回按固定顺序（`webhook`、`notify_hub`）排列的 `alert_deliveries` 数组（`target`/`status`/`error`/`updated_at`），列表不返回明细。
 
 完整设计见 [`docs/design.md`](docs/design.md)，接口细节见 [`docs/api.md`](docs/api.md)。
 
@@ -240,6 +244,14 @@ tickd 可以选择启用原生 notify-hub 告警，与现有环境变量配置�
 - 非 loopback 的 HTTP 基础地址默认拒绝，需显式设置 `TICKD_ALERT_ALLOW_INSECURE_HTTP=true`；基础地址不能包含 userinfo、查询串或 fragment。
 - 生产环境推荐把主密钥放入权限 600 的文件或 Docker Secret，并设置 `TICKD_SECRET_KEY_FILE=/run/secrets/tickd_secret_key`（与 `TICKD_SECRET_KEY` 二选一）。主密钥不要与数据库备份放在一起；丢失主密钥后无法解密已保存的发送密钥，需要重新录入。
 - 告警设置 API 仅管理员可访问：`GET /api/v1/settings/alerts` 读取设置，`PUT /api/v1/settings/alerts` 保存设置；运维角色和未认证请求会被拒绝。
+
+## 任务告警开关与运行告警状态
+
+- 任务表单提供「失败/中断时发送告警」复选框，默认勾选；编辑任务时按当前值回显，任务详情显示告警开关状态。关闭后，该任务运行最终失败（`failed`/`timed_out`）或中断时不再触发告警；`interrupted` 告警仍同时受全局 `TICKD_ALERT_ON_INTERRUPTED` 约束。
+- API 字段为 `alert_enabled`（创建省略默认 `true`，任务列表/详情始终返回，`PATCH` 可修改）；Checkin 生成的任务同样默认开启。修改只影响之后新建的运行，已排队/运行中的运行沿用原快照。
+- 运行列表在「状态」列后增加「告警」列，显示每次运行的汇总告警状态：空值显示 `—`，`disabled` 已关闭、`unconfigured` 未配置告警、`pending` 发送中、`sent` 已发送、`partial` 部分失败、`failed` 发送失败、`dropped` 队列已满丢弃。
+- 运行详情显示「告警发送情况」，按目标列出 `webhook` / `notify_hub` 的投递结果（`success` 已发送、`failed` 发送失败、`dropped` 已丢弃）及失败错误；无目标明细时说明已关闭、未配置告警或队列丢弃。切换运行或登出时清空该区块，避免残留上一运行内容。
+- 告警仍为异步、非阻塞、有界重试，不改变运行状态、日志和重试逻辑；任务开启告警但未配置任何启用目标时记录 `unconfigured`，不会入队。
 
 ## 每日签到脚本
 
