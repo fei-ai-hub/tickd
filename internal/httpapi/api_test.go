@@ -33,10 +33,19 @@ func newTestRouter(t *testing.T, opts ...func(*config.Config)) (*gin.Engine, *se
 	return newTestRouterWithPasswordChange(t, false, opts...)
 }
 
+func newTestRouterWithStore(t *testing.T, opts ...func(*config.Config)) (*gin.Engine, *service.Service, *store.SQLiteStore) {
+	return newTestRouterWithPasswordChangeStore(t, false, opts...)
+}
+
 // newTestRouterWithPasswordChange builds a router with pre-provisioned users.
 // When mustChange is true the accounts are flagged like a fresh bootstrap
 // credential, so the first request beyond the session endpoints is rejected.
 func newTestRouterWithPasswordChange(t *testing.T, mustChange bool, opts ...func(*config.Config)) (*gin.Engine, *service.Service) {
+	router, svc, _ := newTestRouterWithPasswordChangeStore(t, mustChange, opts...)
+	return router, svc
+}
+
+func newTestRouterWithPasswordChangeStore(t *testing.T, mustChange bool, opts ...func(*config.Config)) (*gin.Engine, *service.Service, *store.SQLiteStore) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	st, err := store.Open(context.Background(), t.TempDir()+"/test.db", []byte("01234567890123456789012345678901"))
@@ -94,7 +103,7 @@ func newTestRouterWithPasswordChange(t *testing.T, mustChange bool, opts ...func
 	credentials := auth.NewManager(st, clk)
 	svc := service.New(st, cfg, clk, nil, nil, runstate.New(), nil)
 	router := NewRouter(cfg, svc, credentials, nil, nil, nil, nil)
-	return router, svc
+	return router, svc, st
 }
 
 func doJSON(t *testing.T, router http.Handler, method, path, key string, body any) *httptest.ResponseRecorder {

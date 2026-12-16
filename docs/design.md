@@ -232,7 +232,7 @@ for task in tasks:
 | 修改调度 | 立即按新调度重算下一次，不补跑旧周期 |
 | 暂停 | `enabled = 0`，不再产生计划运行；已排队运行标记为 `skipped` |
 | 恢复 | `enabled = 1`，按当前时间重算下一次，不补跑暂停期间 |
-| 删除 | 软删除；排队和重试中的运行标记 `canceled`，运行中的允许结束；Dispatcher 若仍领取到，标记 `skipped(task_deleted)` |
+| 删除 | 软删除任务并删除其全部运行记录与日志文件；存在 `running` 运行时返回 `409 conflict`，任务、运行记录与日志均保持不变 |
 | 手动触发已暂停任务 | 允许，属于显式操作，仍受并发策略限制 |
 
 ### 6.3 运行状态机
@@ -243,8 +243,8 @@ queued ──► running ──► succeeded
                     ├─► timed_out
                     └─► canceled
 
-queued ──► skipped        （并发冲突 / 队列满 / 任务暂停或删除）
-queued ──► canceled       （排队期间人工取消或任务删除）
+queued ──► skipped        （并发冲突 / 队列满 / 任务暂停 / 历史残留 task_deleted）
+queued ──► canceled       （排队期间人工取消）
 running ─► interrupted    （进程崩溃，启动恢复时写入）
 ```
 
@@ -257,8 +257,8 @@ running ─► interrupted    （进程崩溃，启动恢复时写入）
 | `succeeded` | Shell 退出码为 0 / HTTP 状态码符合预期 |
 | `failed` | 执行完成但结果不符合预期 |
 | `timed_out` | 超过任务超时时间被终止 |
-| `canceled` | 人工取消，或任务删除导致排队运行取消 |
-| `skipped` | 未执行，原因写入 `reason`（overlap、queue_full、task_disabled、misfire 等） |
+| `canceled` | 人工取消 |
+| `skipped` | 未执行，原因写入 `reason`（overlap、queue_full、task_disabled、misfire、历史残留 task_deleted 等） |
 | `interrupted` | 进程崩溃或强制停机导致状态不明，默认不自动重跑 |
 
 状态流转只允许上述方向；终态不可修改。所有状态变更都带 `finished_at` / `duration_ms`。
@@ -272,6 +272,7 @@ for {
     等待空闲 worker 槽位
     transaction (BEGIN IMMEDIATE):
         取最早的一条 queued 运行
+        # 正常删除任务会同步删除运行记录；此分支防御历史残留或异常状态
         if 运行对应任务已删除:
             mark skipped(reason=task_deleted)
             continue
@@ -429,6 +430,7 @@ Maintenance 每小时执行一次：
 - 先删除数据库记录，再删除日志文件；文件删除失败由孤儿清理兜底。
 - 启动时做一次孤儿日志清理。
 - 清理操作记录日志和指标，单次删除分批进行，避免长事务阻塞调度。
+- 删除任务时在同一事务中删除该任务的全部 `task_runs` 记录并清理 `checkin_sites` 映射，事务提交后删除对应日志文件；存在 `running` 运行时返回 `409 conflict`，不修改任务、运行记录或日志。
 
 ### 6.11 Webhook 与 notify-hub 告警
 
@@ -764,7 +766,7 @@ Web UI 使用独立的用户名/密码登录：
 | GET | `/tasks` | admin/operator | 列表，支持 `enabled`、`type`、`q`、分页；不返回 `config` |
 | GET | `/tasks/{id}` | admin/operator | 任务详情，包含 `config`；operator 的敏感值会脱敏 |
 | PATCH | `/tasks/{id}` | admin | 局部更新 |
-| DELETE | `/tasks/{id}` | admin | 软删除 |
+| DELETE | `/tasks/{id}` | admin | 软删除任务并删除全部运行记录与日志；运行中返回 409 |
 | POST | `/tasks/{id}/run` | admin/operator | 手动触发，返回 run_id |
 | POST | `/tasks/{id}/pause` | admin | 暂停 |
 | POST | `/tasks/{id}/resume` | admin | 恢复 |

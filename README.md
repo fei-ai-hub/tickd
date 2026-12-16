@@ -175,7 +175,7 @@ HTTP 任务示例：
 | GET/PUT | `/api/v1/settings/alerts` | 读取 / 保存 notify-hub 告警设置（管理员） |
 | POST | `/api/v1/tasks` | 创建任务（管理员） |
 | GET | `/api/v1/tasks` | 任务列表 |
-| GET/PATCH/DELETE | `/api/v1/tasks/{id}` | 详情 / 修改 / 软删除 |
+| GET/PATCH/DELETE | `/api/v1/tasks/{id}` | 详情 / 修改 / 软删除并删除运行记录与日志（运行中返回 409） |
 | GET | `/api/v1/checkins` | 签到插件列表与配置状态（管理员） |
 | PUT | `/api/v1/checkins/{plugin}` | 保存签到自定义输入（管理员） |
 | POST | `/api/v1/checkins/{plugin}/run` | 立即触发签到（管理员） |
