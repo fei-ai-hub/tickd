@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"tickd/internal/executor"
+	"tickd/internal/logfile"
 	"tickd/internal/model"
 	"tickd/internal/schedule"
 	"tickd/internal/snapshot"
@@ -207,10 +208,16 @@ func (s *Service) ListTasks(ctx context.Context, filter store.TaskFilter) (store
 // DeleteTask soft-deletes a task and cancels its queued runs.
 func (s *Service) DeleteTask(ctx context.Context, id string) error {
 	now := s.clock.Now().UTC()
-	if _, err := s.store.SoftDeleteTask(ctx, id, now); err != nil {
+	paths, err := s.store.SoftDeleteTask(ctx, id, now)
+	if err != nil {
 		return err
 	}
-	s.logger.Info("task deleted", "task_id", id)
+	for _, path := range paths {
+		if err := logfile.Remove(s.cfg.LogDir, path); err != nil {
+			s.logger.Warn("remove run log", "path", path, "error", err)
+		}
+	}
+	s.logger.Info("task deleted", "task_id", id, "removed_logs", len(paths))
 	s.wakeDispatcher()
 	return nil
 }
