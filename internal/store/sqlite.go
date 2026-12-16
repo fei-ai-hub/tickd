@@ -355,45 +355,80 @@ func (s *SQLiteStore) UpdateTask(ctx context.Context, task *model.Task, expected
 	return nil
 }
 
-// SoftDeleteTask marks a task deleted and cancels its queued runs.
-func (s *SQLiteStore) SoftDeleteTask(ctx context.Context, id string, now time.Time) error {
+// SoftDeleteTask marks a task deleted and removes all of its runs. Tasks with
+// a running run are rejected with ErrConflict. It returns the log paths of the
+// deleted runs so the caller can remove their log files after commit.
+func (s *SQLiteStore) SoftDeleteTask(ctx context.Context, id string, now time.Time) ([]string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin delete task: %w", err)
+		return nil, fmt.Errorf("begin delete task: %w", err)
 	}
+	defer tx.Rollback()
+
+	var deletedAt sql.NullInt64
+	err = tx.QueryRowContext(ctx, `SELECT deleted_at FROM tasks WHERE id = ?`, id).Scan(&deletedAt)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && deletedAt.Valid) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load task for delete: %w", err)
+	}
+	var running int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM task_runs WHERE task_id = ? AND status = 'running'`, id).Scan(&running); err != nil {
+		return nil, fmt.Errorf("count running runs: %w", err)
+	}
+	if running > 0 {
+		return nil, ErrConflict
+	}
+
 	res, err := tx.ExecContext(ctx,
 		`UPDATE tasks SET deleted_at = ?, updated_at = ?, enabled = 0, revision = revision + 1
 		 WHERE id = ? AND deleted_at IS NULL`,
 		timeToMillis(now), timeToMillis(now), id)
 	if err != nil {
-		tx.Rollback()
-		return fmt.Errorf("delete task: %w", err)
+		return nil, fmt.Errorf("delete task: %w", err)
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {
-		tx.Rollback()
-		return fmt.Errorf("delete task: %w", err)
+		return nil, fmt.Errorf("delete task: %w", err)
 	}
 	if affected == 0 {
-		tx.Rollback()
-		return ErrNotFound
+		return nil, ErrNotFound
 	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE task_runs
-		SET status = 'canceled', finished_at = ?, duration_ms = 0, reason = 'task_deleted'
-		WHERE task_id = ? AND status = 'queued'`,
-		timeToMillis(now), id); err != nil {
-		tx.Rollback()
-		return fmt.Errorf("cancel queued runs: %w", err)
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT log_path FROM task_runs
+		WHERE task_id = ? AND log_path <> ''
+		ORDER BY created_at ASC, id ASC`, id)
+	if err != nil {
+		return nil, fmt.Errorf("list run log paths: %w", err)
+	}
+	var paths []string
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan run log path: %w", err)
+		}
+		paths = append(paths, path)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close run log paths: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate run log paths: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM task_runs WHERE task_id = ?`, id); err != nil {
+		return nil, fmt.Errorf("delete task runs: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM checkin_sites WHERE task_id = ?`, id); err != nil {
-		tx.Rollback()
-		return fmt.Errorf("delete checkin mapping: %w", err)
+		return nil, fmt.Errorf("delete checkin mapping: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit delete task: %w", err)
+		return nil, fmt.Errorf("commit delete task: %w", err)
 	}
-	return nil
+	return paths, nil
 }
 
 func (s *SQLiteStore) ListDueTasks(ctx context.Context, now time.Time, limit int) ([]model.Task, error) {

@@ -207,7 +207,7 @@ func (s *Service) ListTasks(ctx context.Context, filter store.TaskFilter) (store
 // DeleteTask soft-deletes a task and cancels its queued runs.
 func (s *Service) DeleteTask(ctx context.Context, id string) error {
 	now := s.clock.Now().UTC()
-	if err := s.store.SoftDeleteTask(ctx, id, now); err != nil {
+	if _, err := s.store.SoftDeleteTask(ctx, id, now); err != nil {
 		return err
 	}
 	s.logger.Info("task deleted", "task_id", id)
