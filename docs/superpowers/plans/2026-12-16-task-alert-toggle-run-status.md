@@ -153,7 +153,7 @@ git commit -m "feat: add task alert flag and run alert schema"
   - 两条 failed → `failed`。
   - 两条 dropped 且 reason `"queue_full"` → `dropped`。
   - 无结果 reason `"queue_full"` → `dropped`；无结果 reason `"disabled"` → `unconfigured`；无结果空 reason → `failed`。
-  - 重复调用 upsert：同一目标先 failed 后 success，最终明细只有一条且 status `success`、最终聚合按最新结果计算。
+  - 重复调用 upsert：先写入 webhook failed + notify_hub success（`partial`），再以同一 run 调用 webhook success + notify_hub success；断言明细仍各只有一条且均为 `success`、最终聚合 `sent`；另测只传 webhook success 更新已有 webhook failed 后聚合基于数据库全部明细行计算而非仅当前入参。
 - `TestRecordRunAlertOutcomeTruncatesErrorAndIgnoresMissingRun`：failed error 长度 2048 个字符，保存后明细 Error 长度为 1024（rune 数）；调用不存在 runID 返回 nil，`ListRunAlertDeliveries` 返回空切片（非 nil）。
 - `TestRunAlertDeliveriesCascadeOnTaskDelete`：写入 outcome 后 `SoftDeleteTask(ctx, task.ID, now)` 成功；`ListRunAlertDeliveries(ctx, run.ID)` 返回空切片（外键级联）。
 
@@ -167,7 +167,7 @@ Expected: FAIL（方法未定义或 `alert_status` 未读取）。
 - `internal/store/runs.go`：`runSelect` 和 `runSummarySelect` 的 select 列增加 `alert_status`（放在 `cancel_requested` 之前，保持 select/scan 顺序一致）；`scanRun`、`scanRunSummary` 增加 `alertStatus string` 变量，扫描后 `run.AlertStatus = model.AlertStatus(alertStatus)`。
 - 创建 `internal/store/alert_deliveries.go`：
   - `SetRunAlertStatus`：执行 `UPDATE task_runs SET alert_status = ? WHERE id = ?`；错误包装 `set run alert status: %w`；0 行不报错。
-  - `RecordRunAlertOutcome`：开启事务；查询 `SELECT COUNT(*) FROM task_runs WHERE id = ?`，不存在时回滚并返回 nil；逐个 upsert `run_alert_deliveries`（`ON CONFLICT(run_id,target) DO UPDATE SET status=excluded.status, error=excluded.error, updated_at=excluded.updated_at`），错误文本先按 rune 截断到 1024；聚合规则：`len(deliveries)==0` 时 `reason=="queue_full"` → `dropped`、`reason=="disabled"` → `unconfigured`、否则 `failed`；有结果时全 success → `sent`、有 success 且非全 success → `partial`、全 dropped → `dropped`、否则 `failed`；更新 `task_runs.alert_status`；提交事务；错误包装含上下文。
+  - `RecordRunAlertOutcome`：开启事务；查询 `SELECT COUNT(*) FROM task_runs WHERE id = ?`，不存在时回滚并返回 nil；逐个 upsert `run_alert_deliveries`（`ON CONFLICT(run_id,target) DO UPDATE SET status=excluded.status, error=excluded.error, updated_at=excluded.updated_at`），错误文本先按 rune 截断到 1024；然后查询该 run 在 `run_alert_deliveries` 中全部状态行（按目标固定顺序或 SQL `SELECT status`）作为聚合依据：没有行时 `reason=="queue_full"` → `dropped`、`reason=="disabled"` → `unconfigured`、否则 `failed`；有行时全 success → `sent`、有 success 且非全 success → `partial`、全 dropped → `dropped`、否则 `failed`；更新 `task_runs.alert_status`；提交事务；错误包装含上下文。
   - `ListRunAlertDeliveries`：查询 `run_alert_deliveries WHERE run_id = ? ORDER BY CASE target WHEN 'webhook' THEN 0 WHEN 'notify_hub' THEN 1 ELSE 2 END, target`，返回非 nil 空切片、`UpdatedAt: timeFromMillis(updatedAt)`。
   - `truncateAlertError` 使用 `[]rune` 截断到 1024 字符。
 
