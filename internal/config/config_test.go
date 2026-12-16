@@ -1,6 +1,9 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,9 +12,12 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+const testSecretKeyHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 func setBaseEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("TICKD_ADMIN_KEY", strings.Repeat("a", 32))
+	t.Setenv("TICKD_SECRET_KEY", testSecretKeyHex)
 	t.Setenv("TICKD_DB_PATH", filepath.Join(t.TempDir(), "tickd.db"))
 	t.Setenv("TICKD_LOG_DIR", filepath.Join(t.TempDir(), "logs"))
 	t.Setenv("TICKD_WORK_DIR", filepath.Join(t.TempDir(), "work"))
@@ -189,5 +195,140 @@ func TestLoadRejectsBadDuration(t *testing.T) {
 	t.Setenv("TICKD_SHUTDOWN_TIMEOUT", "nope")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected invalid duration to fail")
+	}
+}
+
+func TestLoadSecretKeyHexAndBase64(t *testing.T) {
+	setBaseEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.SecretKey) != 32 {
+		t.Fatalf("secret key len = %d", len(cfg.SecretKey))
+	}
+	want, err := hex.DecodeString(testSecretKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(cfg.SecretKey, want) {
+		t.Fatalf("secret key = %x, want %x", cfg.SecretKey, want)
+	}
+	t.Setenv("TICKD_SECRET_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x7f}, 32)))
+	cfg, err = Load()
+	if err != nil || len(cfg.SecretKey) != 32 || cfg.SecretKey[0] != 0x7f {
+		t.Fatalf("base64 key: cfg=%v err=%v", cfg.SecretKey, err)
+	}
+}
+
+func TestLoadSecretKeyBase64Variants(t *testing.T) {
+	key := bytes.Repeat([]byte{0x7f}, 32)
+	for name, enc := range map[string]*base64.Encoding{
+		"std":    base64.StdEncoding,
+		"rawstd": base64.RawStdEncoding,
+		"url":    base64.URLEncoding,
+		"rawurl": base64.RawURLEncoding,
+	} {
+		t.Run(name, func(t *testing.T) {
+			setBaseEnv(t)
+			t.Setenv("TICKD_SECRET_KEY", enc.EncodeToString(key))
+			cfg, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(cfg.SecretKey, key) {
+				t.Fatalf("secret key = %x", cfg.SecretKey)
+			}
+		})
+	}
+}
+
+func TestLoadSecretKeyFile(t *testing.T) {
+	setBaseEnv(t)
+	path := filepath.Join(t.TempDir(), "secret-key")
+	if err := os.WriteFile(path, []byte(testSecretKeyHex+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TICKD_SECRET_KEY", "")
+	t.Setenv("TICKD_SECRET_KEY_FILE", path)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.SecretKey) != 32 {
+		t.Fatalf("secret key len = %d", len(cfg.SecretKey))
+	}
+	want, err := hex.DecodeString(testSecretKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(cfg.SecretKey, want) {
+		t.Fatalf("secret key = %x, want %x", cfg.SecretKey, want)
+	}
+}
+
+func TestLoadSecretKeyRejectsMissingOrEmpty(t *testing.T) {
+	t.Run("missing", func(t *testing.T) {
+		setBaseEnv(t)
+		if err := os.Unsetenv("TICKD_SECRET_KEY"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(); err == nil {
+			t.Fatal("expected missing secret key to fail")
+		}
+	})
+	t.Run("empty", func(t *testing.T) {
+		setBaseEnv(t)
+		t.Setenv("TICKD_SECRET_KEY", "")
+		if _, err := Load(); err == nil {
+			t.Fatal("expected empty secret key to fail")
+		}
+	})
+}
+
+func TestLoadSecretKeyRejectsBothEnvAndFile(t *testing.T) {
+	setBaseEnv(t)
+	path := filepath.Join(t.TempDir(), "secret-key")
+	if err := os.WriteFile(path, []byte(testSecretKeyHex+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TICKD_SECRET_KEY_FILE", path)
+	if _, err := Load(); err == nil {
+		t.Fatal("expected secret key env and file together to fail")
+	}
+}
+
+func TestLoadSecretKeyRejectsInvalidFormats(t *testing.T) {
+	cases := map[string]string{
+		"invalid hex":       strings.Repeat("z", 64),
+		"short base64":      base64.StdEncoding.EncodeToString(make([]byte, 31)),
+		"long base64":       base64.StdEncoding.EncodeToString(make([]byte, 33)),
+		"raw wrong length":  "short",
+		"not base64 or hex": strings.Repeat("!", 64),
+	}
+	for name, value := range cases {
+		t.Run(name, func(t *testing.T) {
+			setBaseEnv(t)
+			t.Setenv("TICKD_SECRET_KEY", value)
+			_, err := Load()
+			if err == nil {
+				t.Fatal("expected invalid secret key to fail")
+			}
+			if !strings.Contains(err.Error(), "TICKD_SECRET_KEY must be 32 bytes encoded as 64 hex characters or base64") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestIsLoopbackHost(t *testing.T) {
+	if !IsLoopbackHost("127.0.0.1") {
+		t.Fatal("127.0.0.1 should be loopback")
+	}
+	if !IsLoopbackHost("localhost") {
+		t.Fatal("localhost should be loopback")
+	}
+	if IsLoopbackHost("notify.example.com") {
+		t.Fatal("notify.example.com should not be loopback")
 	}
 }

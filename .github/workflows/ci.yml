@@ -40,6 +40,7 @@ jobs:
           TICKD_WORK_DIR=/tmp/tickd-e2e/work \
           TICKD_CHECKIN_DIR=/tmp/tickd-e2e/checkins \
           TICKD_ADMIN_KEY=01234567890123456789012345678901 \
+          TICKD_SECRET_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff \
           /tmp/tickd-e2e/tickd >/tmp/tickd-e2e/server.log 2>&1 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
@@ -92,6 +93,7 @@ jobs:
           TICKD_ADMIN_PASSWORD=test-admin-password-123 \
           TICKD_OPERATOR_USERNAME=operator \
           TICKD_OPERATOR_PASSWORD=test-operator-password-123 \
+          TICKD_SECRET_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff \
           /tmp/tickd-ui-e2e/tickd >/tmp/tickd-ui-e2e/server.log 2>&1 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT

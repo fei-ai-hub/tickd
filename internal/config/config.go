@@ -1,6 +1,8 @@
 package config
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"math"
@@ -30,6 +32,7 @@ type Config struct {
 	WorkDir    string
 	CheckinDir string
 
+	SecretKey   []byte
 	AdminKey    string
 	OperatorKey string
 
@@ -75,6 +78,18 @@ type Config struct {
 
 // Load reads and validates configuration from the environment.
 func Load() (Config, error) {
+	secretKeyRaw, err := loadSecret("TICKD_SECRET_KEY", "TICKD_SECRET_KEY_FILE")
+	if err != nil {
+		return Config{}, err
+	}
+	if secretKeyRaw == "" {
+		return Config{}, fmt.Errorf("TICKD_SECRET_KEY or TICKD_SECRET_KEY_FILE must be set")
+	}
+	secretKey, err := parseSecretKey(secretKeyRaw)
+	if err != nil {
+		return Config{}, err
+	}
+
 	adminKey, err := loadSecret("TICKD_ADMIN_KEY", "TICKD_ADMIN_KEY_FILE")
 	if err != nil {
 		return Config{}, err
@@ -118,6 +133,7 @@ func Load() (Config, error) {
 		LogDir:                    strings.TrimSpace(getenv("TICKD_LOG_DIR", "./data/logs")),
 		WorkDir:                   strings.TrimSpace(getenv("TICKD_WORK_DIR", "./data/work")),
 		CheckinDir:                strings.TrimSpace(getenv("TICKD_CHECKIN_DIR", "./checkins")),
+		SecretKey:                 secretKey,
 		AdminKey:                  adminKey,
 		OperatorKey:               operatorKey,
 		AdminUsername:             adminUsername,
@@ -199,7 +215,7 @@ func Load() (Config, error) {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 			return Config{}, fmt.Errorf("TICKD_ALERT_WEBHOOK_URL must be an absolute http or https URL without userinfo")
 		}
-		if u.Scheme == "http" && !cfg.AlertAllowInsecureHTTP && !isLoopbackHost(u.Hostname()) {
+		if u.Scheme == "http" && !cfg.AlertAllowInsecureHTTP && !IsLoopbackHost(u.Hostname()) {
 			return Config{}, fmt.Errorf("TICKD_ALERT_WEBHOOK_URL must use https unless TICKD_ALERT_ALLOW_INSECURE_HTTP=true (loopback is allowed)")
 		}
 	}
@@ -305,7 +321,28 @@ func loadPassword(usernameEnv, defaultUsername, passwordEnv, passwordFileEnv str
 	return username, hash, password, nil
 }
 
-func isLoopbackHost(host string) bool {
+func parseSecretKey(raw string) ([]byte, error) {
+	raw = strings.TrimSpace(raw)
+	if len(raw) == 64 {
+		if key, err := hex.DecodeString(raw); err == nil && len(key) == 32 {
+			return key, nil
+		}
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		if key, err := enc.DecodeString(raw); err == nil && len(key) == 32 {
+			return key, nil
+		}
+	}
+	return nil, fmt.Errorf("TICKD_SECRET_KEY must be 32 bytes encoded as 64 hex characters or base64")
+}
+
+// IsLoopbackHost reports whether host is localhost or a loopback IP address.
+func IsLoopbackHost(host string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}
