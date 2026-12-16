@@ -154,7 +154,7 @@ if err != nil { return Config{}, err }
 在 `.github/workflows/ci.yml` 的 `API e2e smoke` 与 `UI e2e` 两次启动 tickd 的环境变量中分别增加：
 
 ```bash
-TICKD_SECRET_KEY=01234567890123456789012345678901 \
+TICKD_SECRET_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff \
 ```
 
 - [ ] **Step 4: 运行测试确认通过**
@@ -611,7 +611,7 @@ Expected: PASS。
 
 - [ ] **Step 4: 运行 UI E2E（按 CI 方式启动临时服务）**
 
-启动临时 tickd（使用临时 `/tmp/tickd-ui-local` 目录，设置 `TICKD_ADMIN_KEY`、`TICKD_ADMIN_PASSWORD`、`TICKD_OPERATOR_PASSWORD`、`TICKD_SECRET_KEY=01234567890123456789012345678901`），执行：
+启动临时 tickd（使用临时 `/tmp/tickd-ui-local` 目录，设置 `TICKD_ADMIN_KEY`、`TICKD_ADMIN_PASSWORD`、`TICKD_OPERATOR_PASSWORD`、`TICKD_SECRET_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff`），执行：
 
 ```bash
 TICKD_UI_URL=http://127.0.0.1:18080 \
