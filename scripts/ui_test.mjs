@@ -187,6 +187,8 @@ try {
   // Create an interval task through the UI.
   await page.click('#new-task-btn');
   await page.locator('#task-form-panel').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#task-alert-enabled').isChecked(), true,
+    'new task form should enable alerts by default');
   await page.fill('#task-name', taskName);
   await page.fill('#task-description', 'created by ui_test.mjs');
   await page.selectOption('#task-schedule-kind', 'interval');
@@ -199,6 +201,7 @@ try {
   const createResponse = await createPromise;
   assert.equal(createResponse.status(), 201, 'task creation should return 201');
   const task = await createResponse.json();
+  assert.equal(task.alert_enabled, true, 'created task should have alerts enabled');
   createdTaskIDs.push(task.id);
   await taskRow(taskName);
 
@@ -206,6 +209,7 @@ try {
   await page.getByRole('button', { name: taskName, exact: true }).click();
   await page.locator('#task-detail').waitFor({ state: 'visible' });
   assert.match(await page.locator('#task-detail-config').textContent(), /ui-e2e-ok/);
+  assert.match(await page.locator('#task-detail-meta').textContent(), /告警: 开启/);
   await mkdir(screenshotDir, { recursive: true });
   await page.screenshot({ path: `${screenshotDir}/task-detail.png`, fullPage: true });
   await page.click('#task-detail-close');
@@ -217,7 +221,10 @@ try {
   await row.getByRole('button', { name: '编辑', exact: true }).click();
   await page.locator('#task-form-panel').waitFor({ state: 'visible' });
   assert.equal(await page.inputValue('#task-name'), taskName);
+  assert.equal(await page.locator('#task-alert-enabled').isChecked(), true,
+    'edit task form should reflect enabled alerts');
   await page.fill('#task-description', 'edited by ui_test.mjs');
+  await page.uncheck('#task-alert-enabled');
   const patchPromise = page.waitForResponse(
     (response) => response.url() === `${base}/api/v1/tasks/${task.id}` && response.request().method() === 'PATCH',
   );
@@ -226,7 +233,16 @@ try {
   assert.equal(patchResponse.status(), 200, 'task update should return 200');
   const patched = await patchResponse.json();
   assert.equal(patched.next_run_at, originalNextRun, 'editing metadata should not move the schedule');
+  assert.equal(patched.alert_enabled, false, 'PATCH should persist alert_enabled=false');
   await page.locator('#task-form-panel').waitFor({ state: 'hidden' });
+
+  // Reopen task detail and verify the alert switch state.
+  row = await taskRow(taskName);
+  await row.getByRole('button', { name: taskName, exact: true }).click();
+  await page.locator('#task-detail').waitFor({ state: 'visible' });
+  assert.match(await page.locator('#task-detail-meta').textContent(), /告警: 关闭/);
+  await page.click('#task-detail-close');
+  await page.locator('#task-detail').waitFor({ state: 'hidden' });
 
   // Pause and resume through the UI.
   row = await taskRow(taskName);
@@ -258,6 +274,9 @@ try {
   assert.equal(finished.status, 'succeeded', `run should succeed, got ${finished.status}`);
 
   await page.locator('#view-runs').waitFor({ state: 'visible' });
+  const runHeaders = (await page.locator('#view-runs thead th').allTextContents()).map((text) => text.trim());
+  assert.deepEqual(runHeaders, ['时间', '任务', '状态', '告警', '触发', '尝试', '耗时', '操作'],
+    `runs table should include the alert column`);
   await page.click('#refresh-runs-btn');
   const runRow = page.locator('#runs-body tr', { hasText: taskName }).first();
   await runRow.waitFor({ state: 'visible' });
@@ -268,6 +287,44 @@ try {
     null,
     { timeout: 10000 },
   );
+
+  // Alert-disabled failing task shows its alert status in the runs table and detail.
+  const alertTaskName = `ui-alert-off-${suffix}`;
+  const alertTaskCreate = await api('POST', '/api/v1/tasks', {
+    name: alertTaskName,
+    type: 'shell',
+    schedule: { kind: 'interval', interval_seconds: 3600 },
+    config: { command: 'exit 1' },
+    alert_enabled: false,
+  });
+  const alertTask = alertTaskCreate.data;
+  assert.equal(alertTask.alert_enabled, false, 'API-created task should have alert_enabled=false');
+  createdTaskIDs.push(alertTask.id);
+  const alertTrigger = await api('POST', `/api/v1/tasks/${alertTask.id}/run`);
+  const alertRun = await waitForRun(alertTrigger.data.run_id);
+  assert.equal(alertRun.status, 'failed', `alert test run should fail, got ${alertRun.status}`);
+  assert.equal(alertRun.alert_status, 'disabled', `alert test run alert_status should be disabled, got ${alertRun.alert_status}`);
+
+  const runsResponse = page.waitForResponse(
+    (response) => {
+      const url = new URL(response.url());
+      return url.pathname === '/api/v1/runs' &&
+        response.request().method() === 'GET' &&
+        !url.searchParams.has('task_id');
+    },
+  );
+  await page.selectOption('#runs-task-filter', '');
+  await runsResponse;
+  const alertRunRow = page.locator('#runs-body tr', { hasText: alertTaskName }).first();
+  await alertRunRow.waitFor({ state: 'visible' });
+  await alertRunRow.locator('.badge.alert-disabled', { hasText: '已关闭' }).waitFor();
+  assert.match(await alertRunRow.textContent(), /已关闭/, 'alert-disabled run row should show 已关闭');
+  await alertRunRow.getByRole('button', { name: '日志', exact: true }).click();
+  await page.locator('#run-detail').waitFor({ state: 'visible' });
+  await page.locator('#run-alert-detail').waitFor({ state: 'visible' });
+  assert.match(await page.locator('#run-alert-list').textContent(), /任务未开启告警/,
+    'run alert detail should explain alerts are disabled');
+  assert.match(await page.locator('#run-detail-meta').textContent(), /告警: 已关闭/);
 
   // Cookie-authenticated writes must require the CSRF token.
   const session = await page.evaluate(async () => {
@@ -315,6 +372,8 @@ try {
   assert.equal((await page.locator('#task-detail-meta').textContent()).trim(), '', 'logout must clear task detail meta');
   assert.equal((await page.locator('#run-log').textContent()).trim(), '', 'logout must clear run log DOM');
   assert.equal((await page.locator('#run-detail-meta').textContent()).trim(), '', 'logout must clear run detail meta');
+  assert.equal(await page.locator('#run-alert-detail').isHidden(), true, 'logout must hide run alert detail');
+  assert.equal((await page.locator('#run-alert-list').textContent()).trim(), '', 'logout must clear run alert list');
 
   // Operator sessions can view and trigger, but not create/edit/delete.
   if (operatorPassword) {

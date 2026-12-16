@@ -62,6 +62,50 @@
     return `${Math.floor(ms / 60000)}m ${Math.round((ms % 60000) / 1000)}s`;
   }
 
+  const ALERT_STATUS_LABELS = {
+    '': '—',
+    disabled: '已关闭',
+    unconfigured: '未配置告警',
+    pending: '发送中',
+    sent: '已发送',
+    partial: '部分失败',
+    failed: '发送失败',
+    dropped: '队列已满丢弃',
+  };
+
+  const ALERT_DELIVERY_STATUS_LABELS = {
+    success: '已发送',
+    failed: '发送失败',
+    dropped: '已丢弃',
+  };
+
+  const ALERT_SUMMARY_NOTES = {
+    disabled: '任务未开启告警',
+    unconfigured: '未配置告警目标',
+    pending: '等待投递',
+    dropped: '队列已满被丢弃',
+    failed: '无目标投递明细',
+  };
+
+  function alertStatusLabel(status) {
+    const key = status || '';
+    return ALERT_STATUS_LABELS[key] || String(status);
+  }
+
+  function alertDeliveryStatusLabel(status) {
+    return ALERT_DELIVERY_STATUS_LABELS[status] || String(status || '—');
+  }
+
+  function alertStatusBadge(status) {
+    if (!status) return el('span', 'muted', '—');
+    const safe = String(status).replace(/[^a-z_]/g, '');
+    return el('span', `badge alert-${safe}`, alertStatusLabel(status));
+  }
+
+  function alertSummaryNote(status) {
+    return ALERT_SUMMARY_NOTES[status] || alertStatusLabel(status);
+  }
+
   function statusBadge(status) {
     const safe = String(status || 'unknown').replace(/[^a-z_]/g, '');
     return el('span', `badge ${safe}`, status);
@@ -159,7 +203,10 @@
     $('run-detail-title').textContent = '运行详情';
     clear($('run-detail-meta'));
     $('run-log').textContent = '';
+    $('run-alert-detail').hidden = true;
+    clear($('run-alert-list'));
     $('task-form').reset();
+    $('task-alert-enabled').checked = true;
     $('task-config').value = '';
     $('task-form-title').textContent = '新建任务';
     $('alert-notify-hub-enabled').checked = false;
@@ -580,6 +627,7 @@
     add('并发策略', task.concurrency_policy);
     add('错过触发', task.misfire_policy);
     add('幂等', task.idempotent ? '是' : '否');
+    add('告警', task.alert_enabled ? '开启' : '关闭');
     add('版本', String(task.revision));
     add('创建时间', fmtDate(task.created_at));
     add('更新时间', fmtDate(task.updated_at));
@@ -618,7 +666,7 @@
   }
 
   async function deleteTask(task) {
-    if (!window.confirm(`确定删除任务「${task.name}」？运行历史和日志会保留。`)) return;
+    if (!window.confirm(`确定删除任务「${task.name}」？运行记录和日志会一并删除。`)) return;
     try {
       await api(`/tasks/${task.id}`, { method: 'DELETE' });
       if (state.editingTaskId === task.id) hideTaskForm();
@@ -690,6 +738,7 @@
     $('task-concurrency').value = task ? task.concurrency_policy : 'forbid';
     $('task-misfire').value = task ? task.misfire_policy : 'skip';
     $('task-idempotent').checked = task ? !!task.idempotent : false;
+    $('task-alert-enabled').checked = task ? task.alert_enabled !== false : true;
     $('task-form-error').hidden = true;
     $('task-form-error').textContent = '';
     syncScheduleFields();
@@ -756,6 +805,7 @@
         concurrency_policy: $('task-concurrency').value,
         misfire_policy: $('task-misfire').value,
         idempotent: $('task-idempotent').checked,
+        alert_enabled: $('task-alert-enabled').checked,
       };
       if (state.editingTaskId) {
         await api(`/tasks/${state.editingTaskId}`, { method: 'PATCH', body: payload });
@@ -806,6 +856,8 @@
       task.appendChild(el('div', 'muted', run.task_type));
       const status = el('td');
       status.appendChild(statusBadge(run.status));
+      const alert = el('td');
+      alert.appendChild(alertStatusBadge(run.alert_status));
       const trigger = el('td', '', run.trigger);
       const attempt = el('td', '', String(run.attempt));
       const duration = el('td', '', fmtDuration(run.duration_ms));
@@ -818,7 +870,7 @@
         cancel.addEventListener('click', () => cancelRun(run.id));
         actions.appendChild(cancel);
       }
-      row.append(time, task, status, trigger, attempt, duration, actions);
+      row.append(time, task, status, alert, trigger, attempt, duration, actions);
       body.appendChild(row);
     }
     $('runs-empty').hidden = runs.length !== 0;
@@ -827,7 +879,13 @@
     $('runs-next').disabled = state.runsPage * PAGE_SIZE >= state.runsTotal;
   }
 
+  function clearRunAlertDetail() {
+    $('run-alert-detail').hidden = true;
+    clear($('run-alert-list'));
+  }
+
   async function showRun(id) {
+    clearRunAlertDetail();
     try {
       const run = await api(`/runs/${id}`);
       state.currentRun = run;
@@ -843,6 +901,7 @@
       };
       add('任务', `${run.task_name}（${run.task_type}）`);
       add('状态', run.status);
+      add('告警', alertStatusLabel(run.alert_status));
       add('触发', run.trigger);
       add('尝试', String(run.attempt));
       add('计划时间', fmtDate(run.scheduled_at));
@@ -853,6 +912,28 @@
       if (run.http_status !== undefined) add('HTTP', String(run.http_status));
       if (run.reason) add('原因', run.reason);
       if (run.error) add('错误', run.error);
+      const alertDetail = $('run-alert-detail');
+      const alertList = $('run-alert-list');
+      clear(alertList);
+      const deliveries = Array.isArray(run.alert_deliveries) ? run.alert_deliveries : [];
+      if (run.alert_status || deliveries.length) {
+        if (deliveries.length) {
+          for (const delivery of deliveries) {
+            const item = el('span');
+            item.appendChild(el('strong', '', `${delivery.target || '—'}: `));
+            item.appendChild(document.createTextNode(alertDeliveryStatusLabel(delivery.status)));
+            if (delivery.status === 'failed' && delivery.error) {
+              item.appendChild(document.createTextNode(`（${delivery.error}）`));
+            }
+            alertList.appendChild(item);
+          }
+        } else {
+          alertList.appendChild(el('span', '', alertSummaryNote(run.alert_status)));
+        }
+        alertDetail.hidden = false;
+      } else {
+        alertDetail.hidden = true;
+      }
       const cancel = $('run-cancel-btn');
       cancel.hidden = !(run.status === 'queued' || run.status === 'running');
       const log = $('run-log');

@@ -225,6 +225,10 @@ tbody tr:hover { background: #fafcff; }
 .badge.failed, .badge.timed_out, .badge.interrupted { color: var(--danger); background: var(--danger-bg); }
 .badge.queued, .badge.running, .badge.paused { color: var(--warn); background: var(--warn-bg); }
 .badge.canceled, .badge.skipped, .badge.disabled { color: var(--muted); background: #f2f4f7; }
+.badge.alert-sent { color: var(--ok); background: var(--ok-bg); }
+.badge.alert-pending { color: var(--warn); background: var(--warn-bg); }
+.badge.alert-failed, .badge.alert-partial, .badge.alert-dropped { color: var(--danger); background: var(--danger-bg); }
+.badge.alert-disabled, .badge.alert-unconfigured { color: var(--muted); background: #f2f4f7; }
 .meta { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: var(--muted); }
 .meta strong { color: var(--text); font-weight: 600; }
 .name-link {

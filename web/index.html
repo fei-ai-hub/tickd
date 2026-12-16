@@ -156,6 +156,9 @@
             <div class="field checkbox">
               <label><input id="task-idempotent" type="checkbox"> 幂等任务（崩溃恢复时允许自动重试）</label>
             </div>
+            <div class="field checkbox">
+              <label><input id="task-alert-enabled" type="checkbox" checked> 失败/中断时发送告警</label>
+            </div>
             <div class="field span-2">
               <label for="task-config">执行配置（JSON）</label>
               <textarea id="task-config" rows="7" spellcheck="false"></textarea>
@@ -297,7 +300,7 @@
           <div class="table-wrap">
             <table>
               <thead>
-                <tr><th>时间</th><th>任务</th><th>状态</th><th>触发</th><th>尝试</th><th>耗时</th><th class="right">操作</th></tr>
+                <tr><th>时间</th><th>任务</th><th>状态</th><th>告警</th><th>触发</th><th>尝试</th><th>耗时</th><th class="right">操作</th></tr>
               </thead>
               <tbody id="runs-body"></tbody>
             </table>
@@ -320,6 +323,10 @@
               <button id="run-cancel-btn" class="danger" type="button" hidden>取消运行</button>
               <button id="run-close-btn" class="ghost" type="button">关闭</button>
             </div>
+          </div>
+          <div id="run-alert-detail" class="detail-block" hidden>
+            <div class="detail-label">告警发送情况</div>
+            <div id="run-alert-list" class="meta"></div>
           </div>
           <pre id="run-log" class="log"></pre>
         </div>
