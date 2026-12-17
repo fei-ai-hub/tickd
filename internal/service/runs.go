@@ -95,7 +95,7 @@ func (s *Service) RecoverInterrupted(ctx context.Context) (int, error) {
 			CreatedAt:            now,
 		}
 	}
-	runs, queuedRetries, err := s.store.RecoverRunningWithRetries(ctx, now, s.cfg.MaxQueue, retryFor)
+	recovered, queuedRetries, err := s.store.RecoverRunningWithRetries(ctx, now, s.cfg.MaxQueue, retryFor)
 	if err != nil {
 		return 0, err
 	}
@@ -103,14 +103,19 @@ func (s *Service) RecoverInterrupted(ctx context.Context) (int, error) {
 		s.logger.Info("scheduled recovery retries", "count", queuedRetries)
 		s.wakeDispatcher()
 	}
-	for i := range runs {
-		run := runs[i]
+	for i := range recovered {
+		run := recovered[i].Run
 		if run.Status == model.RunCanceled || run.CancelRequested {
 			s.logger.Info("recovered canceled run", "run_id", run.ID, "task_id", run.TaskID)
 			continue
 		}
 		s.logger.Warn("recovered run left running by previous process",
 			"run_id", run.ID, "task_id", run.TaskID, "attempt", run.Attempt)
+		if recovered[i].RetryQueued {
+			s.logger.Info("interrupted run retry queued; deferring alert",
+				"run_id", run.ID, "task_id", run.TaskID, "attempt", run.Attempt)
+			continue
+		}
 		if s.cfg.AlertOnInterrupted {
 			alertEnabled := true
 			var snapshot model.RunSnapshot
@@ -123,7 +128,7 @@ func (s *Service) RecoverInterrupted(ctx context.Context) (int, error) {
 			alert.Trigger(ctx, s.store, s.alerts, payload, alertEnabled, s.logger)
 		}
 	}
-	return len(runs), nil
+	return len(recovered), nil
 }
 
 // Purge removes terminal runs and logs beyond retention settings.

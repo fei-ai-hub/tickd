@@ -221,6 +221,59 @@ func TestRecoverInterruptedHonorsTaskAlert(t *testing.T) {
 	}
 }
 
+func TestRecoverInterruptedDefersAlertWhenRetryQueued(t *testing.T) {
+	ctx := context.Background()
+	svc, clk := newTestService(t)
+	svc.cfg.AlertOnInterrupted = true
+
+	maxAttempts := 2
+	idempotent := true
+	input := shellTaskInput()
+	input.Name = "idempotent-interrupted"
+	input.MaxAttempts = &maxAttempts
+	input.Idempotent = &idempotent
+	task, err := svc.CreateTask(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := svc.TriggerTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := svc.store.ClaimNextRun(ctx, clk.T)
+	if err != nil || claimed == nil || claimed.ID != run.ID {
+		t.Fatalf("claim run: claimed=%+v err=%v", claimed, err)
+	}
+	if n, err := svc.RecoverInterrupted(ctx); err != nil || n != 1 {
+		t.Fatalf("recover interrupted with retry: n=%d err=%v", n, err)
+	}
+	first, err := svc.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Status != model.RunInterrupted {
+		t.Fatalf("first status = %q, want interrupted", first.Status)
+	}
+	if first.AlertStatus != model.AlertStatusNone {
+		t.Fatalf("first AlertStatus = %q, want empty while retry queued", first.AlertStatus)
+	}
+
+	retryRun, err := svc.store.ClaimNextRun(ctx, clk.T)
+	if err != nil || retryRun == nil || retryRun.Attempt != 2 {
+		t.Fatalf("claim recovery retry: run=%+v err=%v", retryRun, err)
+	}
+	if n, err := svc.RecoverInterrupted(ctx); err != nil || n != 1 {
+		t.Fatalf("recover interrupted without retries left: n=%d err=%v", n, err)
+	}
+	final, err := svc.GetRun(ctx, retryRun.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.Status != model.RunInterrupted || final.AlertStatus != model.AlertStatusUnconfigured {
+		t.Fatalf("final run = status %q alert %q, want interrupted/unconfigured", final.Status, final.AlertStatus)
+	}
+}
+
 func TestRecoverInterruptedSkipsAlertWhenInterruptedDisabled(t *testing.T) {
 	ctx := context.Background()
 	svc, clk := newTestService(t)

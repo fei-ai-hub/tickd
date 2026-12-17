@@ -522,16 +522,30 @@ func (s *SQLiteStore) RequestCancel(ctx context.Context, runID string, now time.
 	}
 }
 
+// RecoveredRun describes a run recovered from the running state and whether an
+// automatic retry was queued for it.
+type RecoveredRun struct {
+	Run         model.TaskRun
+	RetryQueued bool
+}
+
 // RecoverRunning marks runs left running by a previous process as interrupted.
 func (s *SQLiteStore) RecoverRunning(ctx context.Context, now time.Time) ([]model.TaskRun, error) {
-	runs, _, err := s.RecoverRunningWithRetries(ctx, now, 0, nil)
-	return runs, err
+	recovered, _, err := s.RecoverRunningWithRetries(ctx, now, 0, nil)
+	if err != nil {
+		return nil, err
+	}
+	runs := make([]model.TaskRun, len(recovered))
+	for i := range recovered {
+		runs[i] = recovered[i].Run
+	}
+	return runs, nil
 }
 
 // RecoverRunningWithRetries marks interrupted runs and, when retryFor is
 // provided, creates eligible retry runs in the same transaction.
 func (s *SQLiteStore) RecoverRunningWithRetries(ctx context.Context, now time.Time, maxQueue int,
-	retryFor func(*model.TaskRun, time.Time) *model.TaskRun) ([]model.TaskRun, int, error) {
+	retryFor func(*model.TaskRun, time.Time) *model.TaskRun) ([]RecoveredRun, int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, 0, fmt.Errorf("begin recovery: %w", err)
@@ -587,6 +601,10 @@ func (s *SQLiteStore) RecoverRunningWithRetries(ctx context.Context, now time.Ti
 			runs[i].Reason = "process_restart"
 		}
 	}
+	recovered := make([]RecoveredRun, len(runs))
+	for i := range runs {
+		recovered[i].Run = runs[i]
+	}
 	queuedRetries := 0
 	if retryFor != nil {
 		for i := range runs {
@@ -603,13 +621,14 @@ func (s *SQLiteStore) RecoverRunningWithRetries(ctx context.Context, now time.Ti
 			}
 			if created && status == model.RunQueued {
 				queuedRetries++
+				recovered[i].RetryQueued = true
 			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, 0, fmt.Errorf("commit recovery: %w", err)
 	}
-	return runs, queuedRetries, nil
+	return recovered, queuedRetries, nil
 }
 
 // MarkRunningInterrupted records runs still running at shutdown as interrupted.

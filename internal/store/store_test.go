@@ -157,7 +157,7 @@ func TestRecoverRunningWithRetriesAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(runs) != 1 || runs[0].Status != model.RunInterrupted || queued != 1 {
+	if len(runs) != 1 || runs[0].Run.Status != model.RunInterrupted || !runs[0].RetryQueued || queued != 1 {
 		t.Fatalf("runs=%+v queued=%d", runs, queued)
 	}
 	gotRetry, err := st.GetRun(ctx, retryID)

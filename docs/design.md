@@ -460,6 +460,7 @@ Maintenance 每小时执行一次：
 
 - 运行最终失败（`failed` / `timed_out` 且重试耗尽），事件名 `run_failed`。
 - 运行被标记为 `interrupted`，事件名 `run_interrupted`，同时受全局 `TICKD_ALERT_ON_INTERRUPTED`（默认开启）和任务开关约束。
+- 只有不再有后续重试的终态才发送告警：中间失败或已成功排入自动恢复重试的 `interrupted` 运行不发送告警，等待重试链最终失败时再发送 `run_failed`；重试因队列满或任务状态等原因未能入队时按终态处理。
 - 任务级 `alert_enabled` 默认 `true`；告警事件按运行快照中的 `alert_enabled` 判断，旧快照缺少该字段按 `true` 处理，修改任务开关不影响已生成/运行中的运行。关闭时事件不入队并记录 `disabled`。
 - v0.2 可选：任务连续失败 N 次。
 
