@@ -62,6 +62,8 @@ docker compose pull
 docker compose up -d
 ```
 
+镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/tickd:v0.6.0`，不要使用 `latest` 或省略 tag。升级时只修改 tag，然后执行 `docker compose pull && docker compose up -d`。
+
 `docker compose pull` 失败（401/403、tag 不存在、架构不匹配、网络失败等）时必须停止并原样报告错误，不得改用本地源码构建、其他 registry 或 `latest` 绕过。
 
 **升级提示：** 升级到支持原生 notify-hub 告警的版本前，必须在 `.env` 中配置 `TICKD_SECRET_KEY`，或通过 `TICKD_SECRET_KEY_FILE` / Docker Secret 提供主密钥文件，并同步更新对应 `compose.yaml` 中的 `TICKD_SECRET_KEY` / `TICKD_SECRET_KEY_FILE` 环境变量映射。主密钥缺失或非法时服务会启动失败；主密钥需与数据库备份分开保管，丢失后需在界面重新录入 notify-hub 发送密钥。
@@ -70,32 +72,39 @@ docker compose up -d
 
 ## 镜像发布
 
-GitHub Actions 会在测试通过后自动构建并推送 GHCR 镜像：
+GitHub Actions 的发布流程由稳定版 annotated tag 驱动：
 
-- 默认分支每次推送：只运行 `test` + `ui-e2e` CI 校验，不构建或推送镜像
-- 发布与 `v*` tag 关联的非预发布 GitHub Release：按该 Release 的 tag 构建并发布同名稳定版（例如 `ghcr.io/fei-ai-hub/tickd:v0.6.0`），同时更新 `latest`
-- 单纯推送 `v*` Git tag 不触发 CI 或镜像发布（tag 必须打在已通过默认分支 CI 的提交上）；预发布（prerelease）和草稿（draft）Release 不会发布稳定镜像
-- 不发布 `:main` 开发镜像；稳定版镜像只在发布 GitHub Release 时构建
-- 生产部署只引用固定 `v*` tag，不使用 `main` 或 `latest`；只允许拉取，不允许在部署节点构建
-- 发布 job 使用组织统一 reusable workflow：`fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`，由它完成多架构构建、GHCR 推送和 package 可见性校验
+- 默认分支每次推送和 PR：只运行 `test` + `ui-e2e` CI 校验，不构建或推送镜像
+- 推送稳定版 annotated tag `vX.Y.Z`：触发 `.github/workflows/release.yml`，先校验 tag 存在且为 annotated tag、tag 提交属于默认分支、仓库版本声明与 tag 一致，并等待该提交默认分支 `ci.yml` 的 `test` 和 `ui-e2e` 全部成功（最长等待 30 分钟）
+- 校验通过后幂等确保非 draft、非 prerelease 的 GitHub Release 存在（已有 Release 保留原 notes 和元数据），再由 `publish` job 以 tag ref 调用组织统一 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`，发布同名稳定版 `ghcr.io/fei-ai-hub/tickd:vX.Y.Z` 并更新 `latest`
+- 仅校验 tag 存在不会发布；手动在 GitHub Releases 页面创建 Release 不构成发布依据；预发布（prerelease）和草稿（draft）Release 不会发布稳定镜像
+- 不发布 `:main` 开发镜像；生产部署只引用固定 `v*` tag，不使用 `main` 或 `latest`，且只允许在部署节点拉取，不允许构建
 
-镜像同时支持 `linux/amd64` 和 `linux/arm64`。发布新的稳定版本：
+镜像同时支持 `linux/amd64` 和 `linux/arm64`。发布新的稳定版本（须先取得明确发布指令）：
 
-```bash
-git tag -a v0.6.0 -m "tickd v0.6.0"
-git push origin v0.6.0
-gh release create v0.6.0 --verify-tag --title "tickd v0.6.0" --generate-notes
-```
-
-Release notes 至少列出上一个 release（首次发布时为上一个 tag）到当前 tag 的 commit。`--generate-notes` 会自动生成；发布前也可以用下面的命令核对：
+1. 同步修改 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/design.md` 中的版本声明，并校验：
 
 ```bash
-git log --oneline --reverse v0.5.0..v0.6.0
+python3 scripts/check_release_version.py --version vX.Y.Z
 ```
 
-也可以先在 GitHub Releases 页面选择已有 tag 创建 Release，再点击 Publish release。只有发布 Release 才会触发镜像构建和推送。
+2. 提交并推送版本变更到默认分支，等待该提交 CI 通过；
+3. 在该提交上创建并推送 annotated tag（tag 必须打在已通过默认分支 CI 的版本提交上）：
 
-注意：如果在 GitHub Actions 中用默认的 `GITHUB_TOKEN` 创建 Release，GitHub 不会再用该 `release` 事件触发本 workflow。Release 应由人工在页面或本地 `gh release create` 发布；如果以后要自动创建 Release，需要使用 PAT 或 GitHub App token。
+```bash
+git tag -a vX.Y.Z -m "tickd vX.Y.Z"
+git push origin vX.Y.Z
+```
+
+4. tag 推送后查看 `release` workflow：`verify` 校验通过后由 `release` job 自动创建 Release，再由 `publish` job 发布镜像。默认 Release notes 由 `scripts/generate_release_notes.py` 从上一个 tag 到当前 tag 的全部 commit 生成，格式符合组织模板；已有 Release 不会被重跑覆盖。
+
+若校验失败或需要重跑，可对已有 tag 执行 `gh workflow run release.yml --ref vX.Y.Z`。若希望在 Release 尚未创建前使用人工润色稿，可通过 `workflow_dispatch` 传入 `release_notes`，首行必须是 `## tickd vX.Y.Z`：
+
+```bash
+gh workflow run release.yml --ref vX.Y.Z -f release_notes="$(cat release-notes.md)"
+```
+
+`release` job 使用 `release` GitHub Environment，管理员可在仓库 Settings → Environments 配置 Required reviewers，使校验通过后仍需人工批准才创建 Release 和发布镜像。
 
 拉取镜像：
 
@@ -288,9 +297,15 @@ export TICKD_LOG_FORMAT=text
 go run ./cmd/tickd
 ```
 
-测试与检查：
+测试与检查（也可使用 `Makefile` 快捷命令）：
 
 ```bash
+make check          # gofmt + go vet + go test + checkins 测试
+make test-race      # 竞态检测
+make vulncheck      # govulncheck
+make build          # 输出 bin/tickd
+make release-check  # 校验仓库版本声明与 VERSION 一致
+
 gofmt -l .
 go vet ./...
 go test -race ./...

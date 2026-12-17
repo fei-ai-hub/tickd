@@ -2,11 +2,9 @@ name: ci
 
 on:
   push:
-    # Tag pushes are covered by the CI run of the default-branch commit.
+    # Tag pushes are handled by release.yml; CI runs on the default-branch commit.
     branches: [master]
   pull_request:
-  release:
-    types: [published]
 
 permissions:
   contents: read
@@ -117,20 +115,3 @@ jobs:
           TICKD_OPERATOR_USERNAME=operator \
           TICKD_OPERATOR_PASSWORD=test-operator-password-123 \
           node scripts/ui_test.mjs
-
-  publish:
-    needs: [test, ui-e2e]
-    # 只发布稳定版镜像；master push 只跑 test + ui-e2e。
-    if: >-
-      github.event_name == 'release' &&
-      github.event.action == 'published' &&
-      github.event.release.draft == false &&
-      github.event.release.prerelease == false &&
-      startsWith(github.event.release.tag_name, 'v')
-    permissions:
-      contents: read
-      packages: write
-    uses: fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main
-    with:
-      image_name: tickd
-      visibility: public
