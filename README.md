@@ -2,7 +2,7 @@
 
 单机自托管的定时任务执行系统。通过 API 管理 Shell / HTTP 任务，支持 cron、固定间隔和一次性调度，记录每次运行的日志和结果，失败时可通过通用 Webhook 或经 Web 管理界面配置的 notify-hub 告警。
 
-当前版本：`0.6.1`（内置同源 Web 管理界面；DAG 暂不排期）。
+当前版本：`0.7.0`（内置同源 Web 管理界面；DAG 暂不排期）。
 
 ## 特性
 
@@ -62,7 +62,7 @@ docker compose pull
 docker compose up -d
 ```
 
-镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/tickd:v0.6.1`，不要使用 `latest` 或省略 tag。升级时只修改 tag，然后执行 `docker compose pull && docker compose up -d`。
+镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/tickd:v0.7.0`，不要使用 `latest` 或省略 tag。升级时只修改 tag，然后执行 `docker compose pull && docker compose up -d`。
 
 `docker compose pull` 失败（401/403、tag 不存在、架构不匹配、网络失败等）时必须停止并原样报告错误，不得改用本地源码构建、其他 registry 或 `latest` 绕过。
 
@@ -109,7 +109,7 @@ gh workflow run release.yml --ref vX.Y.Z -f release_notes="$(cat release-notes.m
 拉取镜像：
 
 ```bash
-docker pull ghcr.io/fei-ai-hub/tickd:v0.6.1
+docker pull ghcr.io/fei-ai-hub/tickd:v0.7.0
 docker pull ghcr.io/fei-ai-hub/tickd:latest
 ```
 
@@ -361,4 +361,5 @@ node ui_test.mjs
 - `v0.5.0`：新增 Web UI 配置的 notify-hub 告警集成：发送密钥以 AES-256-GCM 加密存库、`TICKD_SECRET_KEY` 主密钥启动校验、`alert_settings` 迁移与多目标告警投递
 - `v0.6.0`：新增任务级告警开关、运行告警汇总状态与 Webhook/notify-hub 逐目标投递明细；删除任务时同步删除运行记录与日志
 - `v0.6.1`：告警只在重试耗尽后的终态发送；恢复中断时若有自动重试则延迟告警；并发重叠时已排队重试延后执行，避免丢失告警
+- `v0.7.0`：告警设置新增 notify-hub 渠道自动加载与多选下拉框，保留不可用的已保存渠道并防止发送密钥泄露
 - DAG / 任务依赖：暂不排期，若后续确认将使用独立的工作流模型

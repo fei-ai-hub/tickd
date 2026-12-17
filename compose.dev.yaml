@@ -1,9 +1,9 @@
 # 本地开发/源码构建专用。生产部署禁止使用此文件。
 services:
   tickd:
-    image: tickd:0.6.1
+    image: tickd:0.7.0
     build:
       context: .
       dockerfile: Dockerfile
       args:
-        VERSION: "0.6.1"
+        VERSION: "0.7.0"

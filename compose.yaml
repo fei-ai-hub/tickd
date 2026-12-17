@@ -3,7 +3,7 @@ name: tickd
 
 services:
   tickd:
-    image: ghcr.io/fei-ai-hub/tickd:v0.6.1
+    image: ghcr.io/fei-ai-hub/tickd:v0.7.0
     container_name: tickd
     restart: unless-stopped
     init: true
