@@ -3,7 +3,7 @@ name: ci
 on:
   push:
     # Tag pushes are handled by release.yml; CI runs on the default-branch commit.
-    branches: [master]
+    branches: [main]
   pull_request:
 
 permissions:

@@ -1061,7 +1061,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - 应用以非 root 用户运行，`/data` 在镜像内预创建并设置属主。
 - 版本号通过构建参数写入二进制，启动日志可显示。
 - v0.2 起 Web UI 静态资源嵌入二进制，由同一容器同源提供；不新增前端容器，也不依赖外部 CDN。
-- GitHub Actions 采用 tag 驱动发布：默认分支推送和 PR 只运行 `test` + `ui-e2e` CI 校验，不发布 `:main` 开发镜像；推送稳定版 annotated tag `vX.Y.Z` 触发 `release` workflow，校验 tag 存在且为 annotated tag、tag 提交属于默认分支、仓库版本声明一致（`scripts/check_release_version.py`），并等待该提交默认分支 `ci.yml` 的 `test`/`ui-e2e` 全部成功（最长 30 分钟）后，幂等确保非 draft、非 prerelease 的 GitHub Release 存在，再以 tag ref 调用组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/tickd:vX.Y.Z` 和 `latest` 多架构镜像并校验 Public 可见性；仅校验 tag 存在或手动创建 Release 不发布镜像。已有 Release 保留原 notes/元数据，默认 notes 由 `scripts/generate_release_notes.py` 生成。`master` 分支连续推送和 PR 更新会通过 concurrency 取消旧运行，避免重复消耗 Actions。发布使用 `GITHUB_TOKEN` 和 `packages: write`，不依赖额外仓库密钥。
+- GitHub Actions 采用 tag 驱动发布：默认分支推送和 PR 只运行 `test` + `ui-e2e` CI 校验，不发布 `:main` 开发镜像；推送稳定版 annotated tag `vX.Y.Z` 触发 `release` workflow，校验 tag 存在且为 annotated tag、tag 提交属于默认分支、仓库版本声明一致（`scripts/check_release_version.py`），并等待该提交默认分支 `ci.yml` 的 `test`/`ui-e2e` 全部成功（最长 30 分钟）后，幂等确保非 draft、非 prerelease 的 GitHub Release 存在，再以 tag ref 调用组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/tickd:vX.Y.Z` 和 `latest` 多架构镜像并校验 Public 可见性；仅校验 tag 存在或手动创建 Release 不发布镜像。已有 Release 保留原 notes/元数据，默认 notes 由 `scripts/generate_release_notes.py` 生成。`main` 分支连续推送和 PR 更新会通过 concurrency 取消旧运行，避免重复消耗 Actions。发布使用 `GITHUB_TOKEN` 和 `packages: write`，不依赖额外仓库密钥。
 
 ### 12.2 Compose 示例
 

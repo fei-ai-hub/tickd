@@ -41,7 +41,7 @@ def main():
     parser = argparse.ArgumentParser(description="Verify passing CI for a release commit")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--sha", default=os.environ.get("GITHUB_SHA", ""))
-    parser.add_argument("--branch", default="master")
+    parser.add_argument("--branch", default="main")
     parser.add_argument("--workflow", default=".github/workflows/ci.yml")
     parser.add_argument(
         "--required-jobs",
