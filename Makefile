@@ -1,5 +1,5 @@
 APP     := tickd
-VERSION ?= 0.6.0
+VERSION ?= 0.6.1
 GO      ?= go
 PYTHON  ?= python3
 COMPOSE  = docker compose -f compose.yaml -f compose.dev.yaml
