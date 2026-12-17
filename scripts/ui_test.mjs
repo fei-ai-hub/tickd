@@ -37,9 +37,10 @@ const csrfTaskName = `ui-csrf-${suffix}`;
 const createdTaskIDs = [];
 
 const mockNotifyHubRequests = [];
+let mockNotifyHubFail = false;
 const mockNotifyHub = createServer((req, res) => {
   mockNotifyHubRequests.push({ method: req.method, url: req.url, key: req.headers['x-api-key'] });
-  if (req.method === 'GET' && req.url === '/api/v1/send/channels' &&
+  if (!mockNotifyHubFail && req.method === 'GET' && req.url === '/api/v1/send/channels' &&
       req.headers['x-api-key'] === 'nh_send_ui_test_secret') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
@@ -204,6 +205,15 @@ try {
   await page.locator('#alert-notify-hub-key-help').waitFor({ state: 'visible' });
   await page.click('#alert-notify-hub-channels-toggle');
   await page.locator('#alert-notify-hub-channels-dropdown').waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#alert-notify-hub-channels-dropdown').isHidden(), true,
+    'Escape should close the channel dropdown');
+  await page.click('#alert-notify-hub-channels-toggle');
+  await page.click('#view-alerts h1');
+  assert.equal(await page.locator('#alert-notify-hub-channels-dropdown').isHidden(), true,
+    'clicking outside should close the channel dropdown');
+  await page.click('#alert-notify-hub-channels-toggle');
+  await page.locator('#alert-notify-hub-channels-dropdown').waitFor({ state: 'visible' });
   await page.check('#alert-notify-hub-channels-options input[value="ops-mail"]');
   await page.check('#alert-notify-hub-channels-options input[value="ops-webhook"]');
   assert.match(await page.locator('#alert-notify-hub-channels-summary').textContent(), /ops-mail/);
@@ -234,7 +244,7 @@ try {
     notify_hub: {
       enabled: true,
       url: mockNotifyHubURL,
-      channels: ['ops-mail', 'legacy-offline'],
+      channels: ['ch-ui-mail', 'legacy-offline'],
       timeout_seconds: 25,
       send_key: '',
     },
@@ -260,6 +270,34 @@ try {
     await page.locator('#alert-notify-hub-channels-options label', { hasText: 'legacy-offline' }).textContent(),
     /当前不可用/,
   );
+
+  // A failed channel reload keeps the saved selections and shows a sanitized error.
+  mockNotifyHubFail = true;
+  const failReloadPromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/settings/alerts` && response.request().method() === 'GET',
+  );
+  const failChannelsPromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/settings/alerts/notify-hub/channels` && response.request().method() === 'GET',
+  );
+  await page.click('#refresh-alerts-btn');
+  await failReloadPromise;
+  assert.equal((await failChannelsPromise).status(), 502, 'upstream failure should return 502');
+  await page.waitForFunction(
+    () => {
+      const message = document.querySelector('#alert-notify-hub-channels-message');
+      return message && !message.hidden && message.textContent.includes('加载渠道失败');
+    },
+    null,
+    { timeout: 10000 },
+  );
+  const failMessage = await page.locator('#alert-notify-hub-channels-message').textContent();
+  assert.doesNotMatch(failMessage, /nh_send_ui_test_secret/);
+  assert.equal(
+    await page.locator('#alert-notify-hub-channels-options input[type=checkbox]').count(), 2,
+    'saved channels should remain after a failed channel reload',
+  );
+  assert.equal(await page.locator('#alert-notify-hub-channels-options input[value="ch-ui-mail"]').isChecked(), true);
+  assert.equal(await page.locator('#alert-notify-hub-channels-options input[value="legacy-offline"]').isChecked(), true);
 
   const alertCleanup = await api('PUT', '/api/v1/settings/alerts', {
     notify_hub: {

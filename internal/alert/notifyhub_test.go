@@ -670,6 +670,9 @@ func TestListNotifyHubChannelsErrorsAreSanitized(t *testing.T) {
 	}{
 		{name: "http 401", status: http.StatusUnauthorized, body: `{"error":"bad key ` + secret + `"}`, wantErrSub: "HTTP 401"},
 		{name: "invalid json", status: http.StatusOK, body: `not-json`, wantErrSub: "invalid response body"},
+		{name: "missing items", status: http.StatusOK, body: `{}`, wantErrSub: "invalid response body"},
+		{name: "null body", status: http.StatusOK, body: `null`, wantErrSub: "invalid response body"},
+		{name: "null items", status: http.StatusOK, body: `{"items":null}`, wantErrSub: "invalid response body"},
 		{name: "too large", status: http.StatusOK, body: strings.Repeat("x", (1<<20)+1), wantErrSub: "too large"},
 	}
 	for _, tc := range cases {
@@ -687,5 +690,62 @@ func TestListNotifyHubChannelsErrorsAreSanitized(t *testing.T) {
 				t.Fatalf("error leaked secret: %v", err)
 			}
 		})
+	}
+}
+
+func TestListNotifyHubChannelsAcceptsEmptyItems(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer server.Close()
+	channels, err := ListNotifyHubChannels(context.Background(), server.URL, "nh_send_empty_secret", 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if channels == nil || len(channels) != 0 {
+		t.Fatalf("channels = %#v, want non-nil empty slice", channels)
+	}
+}
+
+func TestListNotifyHubChannelsTimesOut(t *testing.T) {
+	const secret = "nh_send_timeout_secret"
+	block := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-block
+	}))
+	defer func() {
+		close(block)
+		server.Close()
+	}()
+	start := time.Now()
+	_, err := ListNotifyHubChannels(context.Background(), server.URL, secret, 50*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("timeout error = %v, want timed out", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("timeout took %s, want under 500ms", elapsed)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("timeout error leaked secret: %v", err)
+	}
+}
+
+func TestListNotifyHubChannelsSanitizesNetworkError(t *testing.T) {
+	const secret = "nh_send_network_secret"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	serverURL := server.URL
+	server.Close()
+	_, err := ListNotifyHubChannels(context.Background(), serverURL, secret, 2*time.Second)
+	if err == nil {
+		t.Fatal("expected network error")
+	}
+	if !strings.Contains(err.Error(), "request failed") {
+		t.Fatalf("network error = %v, want sanitized request failed", err)
+	}
+	for _, leaked := range []string{secret, "127.0.0.1", "connection refused"} {
+		if strings.Contains(err.Error(), leaked) {
+			t.Fatalf("network error leaked %q: %v", leaked, err)
+		}
 	}
 }

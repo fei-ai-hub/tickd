@@ -245,12 +245,12 @@
             </div>
             <div class="field span-2">
               <div class="field-head">
-                <label id="alert-notify-hub-channels-label">渠道</label>
+                <label for="alert-notify-hub-channels-toggle" id="alert-notify-hub-channels-label">渠道</label>
                 <button id="alert-notify-hub-channels-refresh" class="ghost small" type="button">刷新渠道</button>
               </div>
               <div class="multi-select" id="alert-notify-hub-channels">
                 <button id="alert-notify-hub-channels-toggle" class="multi-select-toggle" type="button"
-                  aria-haspopup="listbox" aria-expanded="false"
+                  aria-expanded="false"
                   aria-controls="alert-notify-hub-channels-dropdown"
                   aria-labelledby="alert-notify-hub-channels-label alert-notify-hub-channels-summary">
                   <span id="alert-notify-hub-channels-summary">请选择渠道</span>
@@ -258,8 +258,7 @@
                 </button>
                 <div id="alert-notify-hub-channels-dropdown" class="multi-select-dropdown" hidden>
                   <div id="alert-notify-hub-channels-options" class="multi-select-options"
-                    role="listbox" aria-multiselectable="true"
-                    aria-labelledby="alert-notify-hub-channels-label"></div>
+                    role="group" aria-labelledby="alert-notify-hub-channels-label"></div>
                   <p id="alert-notify-hub-channels-empty" class="multi-select-empty" hidden>暂无可用渠道</p>
                 </div>
               </div>

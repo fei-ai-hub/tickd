@@ -879,3 +879,20 @@ func TestListNotifyHubChannelsErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestNotifyHubChannelListTimeoutCap(t *testing.T) {
+	cases := []struct {
+		seconds int
+		want    time.Duration
+	}{
+		{seconds: 0, want: 25 * time.Second},
+		{seconds: 7, want: 7 * time.Second},
+		{seconds: 25, want: 25 * time.Second},
+		{seconds: 300, want: 25 * time.Second},
+	}
+	for _, tc := range cases {
+		if got := notifyHubChannelListTimeout(tc.seconds); got != tc.want {
+			t.Fatalf("notifyHubChannelListTimeout(%d) = %s, want %s", tc.seconds, got, tc.want)
+		}
+	}
+}

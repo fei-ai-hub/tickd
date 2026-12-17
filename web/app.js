@@ -32,6 +32,7 @@
     alertSelectedChannels: [],
     alertHasSavedKey: false,
     alertSavedURL: '',
+    alertSettingsRequestId: 0,
     alertChannelsRequestId: 0,
   };
 
@@ -226,6 +227,7 @@
     state.alertSelectedChannels = [];
     state.alertHasSavedKey = false;
     state.alertSavedURL = '';
+    state.alertSettingsRequestId += 1;
     state.alertChannelsRequestId += 1;
     clear($('alert-notify-hub-channels-options'));
     $('alert-notify-hub-channels-summary').textContent = '请选择渠道';
@@ -1325,9 +1327,11 @@
   async function loadAlertSettings() {
     setAlertSettingsError('');
     closeAlertChannelDropdown();
+    const requestId = ++state.alertSettingsRequestId;
     state.alertChannelsRequestId += 1;
     try {
       const data = await api('/settings/alerts');
+      if (requestId !== state.alertSettingsRequestId) return;
       const config = (data && data.notify_hub) || {};
       $('alert-notify-hub-enabled').checked = !!config.enabled;
       $('alert-notify-hub-url').value = config.url || '';
@@ -1344,6 +1348,7 @@
       renderAlertChannelOptions();
       await loadAlertChannelList();
     } catch (err) {
+      if (requestId !== state.alertSettingsRequestId) return;
       if (err.message !== 'unauthorized') {
         setAlertSettingsError(err.message);
       }

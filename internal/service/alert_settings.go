@@ -13,11 +13,12 @@ import (
 )
 
 const (
-	defaultNotifyHubTimeoutSeconds = 25
-	minNotifyHubTimeoutSeconds     = 5
-	maxNotifyHubTimeoutSeconds     = 300
-	maxNotifyHubChannelBytes       = 200
-	maxNotifyHubChannels           = 100
+	defaultNotifyHubTimeoutSeconds        = 25
+	minNotifyHubTimeoutSeconds            = 5
+	maxNotifyHubTimeoutSeconds            = 300
+	maxNotifyHubChannelListTimeoutSeconds = 25
+	maxNotifyHubChannelBytes              = 200
+	maxNotifyHubChannels                  = 100
 )
 
 // AlertSettingsView is the redacted alert configuration returned by the API.
@@ -63,18 +64,28 @@ func (s *Service) ListNotifyHubChannels(ctx context.Context) ([]alert.NotifyHubC
 	if normalizedURL == "" || sendKey == "" {
 		return nil, invalid("notify_hub", "save notify_hub url and send key before loading channels")
 	}
-	timeout := settings.NotifyHubTimeoutSeconds
-	if timeout <= 0 {
-		timeout = defaultNotifyHubTimeoutSeconds
-	}
-	channels, err := alert.ListNotifyHubChannels(ctx, normalizedURL, sendKey, time.Duration(timeout)*time.Second)
+	timeout := notifyHubChannelListTimeout(settings.NotifyHubTimeoutSeconds)
+	channels, err := alert.ListNotifyHubChannels(ctx, normalizedURL, sendKey, timeout)
 	if err != nil {
-		return nil, &UpstreamError{Message: "failed to load notify-hub channels: " + err.Error()}
+		return nil, &UpstreamError{Message: err.Error()}
 	}
 	if channels == nil {
 		channels = []alert.NotifyHubChannel{}
 	}
 	return channels, nil
+}
+
+// notifyHubChannelListTimeout caps the synchronous channel-listing request
+// below the HTTP server write timeout so the admin UI receives a sanitized
+// upstream error instead of a dropped connection.
+func notifyHubChannelListTimeout(seconds int) time.Duration {
+	if seconds <= 0 {
+		seconds = defaultNotifyHubTimeoutSeconds
+	}
+	if seconds > maxNotifyHubChannelListTimeoutSeconds {
+		seconds = maxNotifyHubChannelListTimeoutSeconds
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 // AlertSettings returns the stored alert configuration without the send key.

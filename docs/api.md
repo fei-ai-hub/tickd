@@ -70,6 +70,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 | 422 | `invalid_schedule` | cron、时区、run_at 不合法 |
 | 429 | `rate_limited` | 请求或认证失败过多 |
 | 500 | `internal` | 未预期错误 |
+| 502 | `upstream_error` | notify-hub 等上游服务请求失败、超时或响应无效 |
 | 503 | `auth_not_configured` | 未配置 Web UI 用户名/密码 |
 | 503 | `shutting_down` | 进程正在停机 |
 

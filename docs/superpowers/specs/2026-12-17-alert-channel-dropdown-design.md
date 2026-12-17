@@ -25,7 +25,8 @@ GET /api/v1/settings/alerts/notify-hub/channels
 
 - 仅管理员可访问；运维/未认证按既有权限中间件拒绝。
 - 读取已保存的 notify-hub 设置，要求已保存基础地址与发送密钥；缺少时返回 `400 invalid_request`（字段 `notify_hub`）。
-- 校验/规范化基础地址后，由 tickd 后端请求 `<url>/api/v1/send/channels`，携带 `X-API-Key: <解密后的发送密钥>`、`Accept: application/json`，使用已保存的超时时间；不跟随重定向。
+- 校验/规范化基础地址后，由 tickd 后端请求 `<url>/api/v1/send/channels`，携带 `X-API-Key: <解密后的发送密钥>`、`Accept: application/json`；使用已保存的超时时间但单次列表请求最多等待 25 秒（低于 HTTP 写超时）；不跟随重定向。
+- 响应必须包含非 `null` 的 `items` 数组。
 - 成功返回：
 
 ```json

@@ -252,7 +252,7 @@ tickd 可以选择启用原生 notify-hub 告警，与现有环境变量配置�
 - 留空发送密钥或提交 `***` 表示保留已保存的密钥；输入新密钥表示替换。启用 notify-hub 时至少需要一个已保存或新提交的发送密钥。
 - 非 loopback 的 HTTP 基础地址默认拒绝，需显式设置 `TICKD_ALERT_ALLOW_INSECURE_HTTP=true`；基础地址不能包含 userinfo、查询串或 fragment。
 - 生产环境推荐把主密钥放入权限 600 的文件或 Docker Secret，并设置 `TICKD_SECRET_KEY_FILE=/run/secrets/tickd_secret_key`（与 `TICKD_SECRET_KEY` 二选一）。主密钥不要与数据库备份放在一起；丢失主密钥后无法解密已保存的发送密钥，需要重新录入。
-- 渠道下拉列表由 tickd 后端使用已保存并解密的发送密钥请求 notify-hub `GET /api/v1/send/channels` 获取，不把发送密钥返回浏览器；已保存但当前不可用的渠道会保留并标注「当前不可用」，避免保存时静默丢失。渠道列表自动加载失败时会在页面提示，但不会清除已选渠道。
+- 渠道下拉列表由 tickd 后端使用已保存并解密的发送密钥请求 notify-hub `GET /api/v1/send/channels` 获取，不把发送密钥返回浏览器；列表请求最多等待 25 秒（低于 HTTP 写超时；实际告警投递仍使用保存的超时）。已保存但当前不可用的渠道会保留并标注「当前不可用」，避免保存时静默丢失。渠道列表自动加载失败时会在页面提示，但不会清除已选渠道。
 - 告警设置 API 仅管理员可访问：`GET /api/v1/settings/alerts` 读取设置，`PUT /api/v1/settings/alerts` 保存设置，`GET /api/v1/settings/alerts/notify-hub/channels` 使用已保存的 notify-hub 地址和发送密钥拉取可用渠道（未保存配置返回 400，上游失败返回 502 `upstream_error`）；运维角色和未认证请求会被拒绝。
 
 ## 任务告警开关与运行告警状态

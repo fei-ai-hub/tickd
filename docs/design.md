@@ -577,7 +577,7 @@ PUT 请求体字段与 GET 相同（不含 `updated_at`）。`send_key` 省略�
 - 基础地址保存时去掉尾部 `/`，投递时拼接 `/api/v1/notifications`。
 - 审计日志记录设置变更事件、启用状态、渠道数量、是否存在发送密钥、操作者角色和 `request_id`，不记录发送密钥、URL 查询串或配置内容。
 
-渠道列表接口 `GET /api/v1/settings/alerts/notify-hub/channels`（管理员）使用已保存并解密的 notify-hub 基础地址和发送密钥请求 notify-hub `GET /api/v1/send/channels`，请求携带 `X-API-Key`、`Accept: application/json` 和已保存的超时；禁止跟随重定向，响应体上限 1 MiB。成功返回 `{"items":[{"id":"...","name":"...","type":"..."}]}`，不包含渠道配置、发送密钥或基础地址；未保存基础地址或发送密钥返回 `400 invalid_request`（字段 `notify_hub`），上游网络/状态/解析失败返回 `502 upstream_error`，错误文本只包含脱敏分类或状态码。该接口不修改设置和 dispatcher。
+渠道列表接口 `GET /api/v1/settings/alerts/notify-hub/channels`（管理员）使用已保存并解密的 notify-hub 基础地址和发送密钥请求 notify-hub `GET /api/v1/send/channels`，请求携带 `X-API-Key`、`Accept: application/json`；超时使用已保存的 5~300 秒设置但单次列表请求最多等待 25 秒，以保证在 HTTP 服务器 30 秒写超时前返回脱敏错误（实际告警投递仍使用保存的超时）。禁止跟随重定向，响应体上限 1 MiB，响应必须包含非 null 的 `items` 数组。成功返回 `{"items":[{"id":"...","name":"...","type":"..."}]}`，不包含渠道配置、发送密钥或基础地址；未保存基础地址或发送密钥返回 `400 invalid_request`（字段 `notify_hub`），上游网络/状态/解析失败返回 `502 upstream_error`，错误文本只包含脱敏分类（超时/请求失败）或状态码，不包含地址、凭据或响应体。该接口不修改设置和 dispatcher。
 
 Web UI 顶部导航为管理员显示「告警设置」页（运维不可见）：表单包含启用 notify-hub 复选框、基础地址、渠道多选下拉框、刷新渠道按钮、超时和发送密钥 password 输入框。渠道列表在页面打开和保存成功后基于已保存配置自动加载，也可点击「刷新渠道」重新拉取；选项展示渠道名称、类型和 ID，提交值为渠道名称（缺失时退回 ID）。已保存但不在当前可用列表中的渠道仍以选中项保留并标注「当前不可用」。未保存基础地址或发送密钥时在渠道区域提示先保存；加载失败只显示脱敏错误，不清除已选渠道。密钥输入框始终不预填已有值，已保存时显示「已保存；留空保持不变」提示；保存成功或失败后不在页面持久显示，不写入 `localStorage`/`sessionStorage`，DOM 错误中不回显密钥。页面通过 `GET`/`PUT /api/v1/settings/alerts` 与 `GET /api/v1/settings/alerts/notify-hub/channels` 加载和保存，沿用 Cookie 会话 + CSRF。
 

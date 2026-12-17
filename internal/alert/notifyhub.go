@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -170,11 +171,11 @@ func ListNotifyHubChannels(ctx context.Context, baseURL, sendKey string, timeout
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		var uerr *url.Error
-		if errors.As(err, &uerr) && uerr.Err != nil {
-			return nil, fmt.Errorf("list notify-hub channels: %w", uerr.Err)
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			return nil, errors.New("notify-hub channels request timed out")
 		}
-		return nil, errors.New("list notify-hub channels failed")
+		return nil, errors.New("notify-hub channels request failed")
 	}
 	defer resp.Body.Close()
 
@@ -189,13 +190,13 @@ func ListNotifyHubChannels(ctx context.Context, baseURL, sendKey string, timeout
 		return nil, fmt.Errorf("notify-hub returned HTTP %d", resp.StatusCode)
 	}
 	var payload struct {
-		Items []NotifyHubChannel `json:"items"`
+		Items *[]NotifyHubChannel `json:"items"`
 	}
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := json.Unmarshal(body, &payload); err != nil || payload.Items == nil {
 		return nil, errors.New("notify-hub returned invalid response body")
 	}
-	channels := make([]NotifyHubChannel, 0, len(payload.Items))
-	for _, channel := range payload.Items {
+	channels := make([]NotifyHubChannel, 0, len(*payload.Items))
+	for _, channel := range *payload.Items {
 		channel.ID = strings.TrimSpace(channel.ID)
 		channel.Name = strings.TrimSpace(channel.Name)
 		channel.Type = strings.TrimSpace(channel.Type)
