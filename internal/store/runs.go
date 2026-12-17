@@ -378,6 +378,18 @@ func (s *SQLiteStore) ClaimNextRun(ctx context.Context, now time.Time) (*model.T
 				return nil, fmt.Errorf("count running runs: %w", err)
 			}
 			if running > 0 {
+				if run.Trigger == model.TriggerRetry {
+					// Retries carry the only attempt to finish a failed chain; defer
+					// them until the overlapping run finishes instead of dropping
+					// their deferred failure alert.
+					if _, err := tx.ExecContext(ctx, `
+						UPDATE task_runs SET scheduled_at = ?
+						WHERE id = ? AND status = 'queued'`,
+						timeToMillis(now.Add(time.Second)), run.ID); err != nil {
+						return nil, fmt.Errorf("defer overlapping retry: %w", err)
+					}
+					continue
+				}
 				if err := markSkippedTx(ctx, tx, run.ID, "overlap", now); err != nil {
 					return nil, err
 				}

@@ -493,6 +493,68 @@ func TestClaimSkipsOverlap(t *testing.T) {
 	}
 }
 
+func TestClaimDefersOverlappingRetry(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	task := newTestTask(t, now.Add(time.Minute))
+	task.MaxAttempts = 2
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	first := newRun(t, task, now)
+	if err := st.CreateManualRun(ctx, first, 0, 100); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := st.ClaimNextRun(ctx, now)
+	if err != nil || claimed == nil || claimed.ID != first.ID {
+		t.Fatalf("claim first: run=%+v err=%v", claimed, err)
+	}
+	retryAt := now.Add(2 * time.Second)
+	retry := newRun(t, task, retryAt)
+	retry.Trigger = model.TriggerRetry
+	retry.Attempt = 2
+	retry.RetryOfRunID = &first.ID
+	retry.CreatedAt = now
+	status, queued, err := st.FinishRunWithRetry(ctx, first.ID,
+		RunFinish{Status: model.RunFailed, FinishedAt: now, DurationMS: 1}, retry, 100)
+	if err != nil || status != model.RunFailed || !queued {
+		t.Fatalf("finish with retry: status=%s queued=%v err=%v", status, queued, err)
+	}
+
+	blocker := newRun(t, task, now)
+	if err := st.CreateManualRun(ctx, blocker, 0, 100); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err = st.ClaimNextRun(ctx, now)
+	if err != nil || claimed == nil || claimed.ID != blocker.ID {
+		t.Fatalf("claim blocker: run=%+v err=%v", claimed, err)
+	}
+	claimed, err = st.ClaimNextRun(ctx, retryAt)
+	if err != nil || claimed != nil {
+		t.Fatalf("overlapping retry claim should defer and return no run: run=%+v err=%v", claimed, err)
+	}
+	got, err := st.GetRun(ctx, retry.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.RunQueued {
+		t.Fatalf("deferred retry status = %q, want queued", got.Status)
+	}
+	if !got.ScheduledAt.After(retryAt) {
+		t.Fatalf("deferred retry scheduled_at = %v, want after %v", got.ScheduledAt, retryAt)
+	}
+
+	if _, err := st.FinishRun(ctx, blocker.ID,
+		RunFinish{Status: model.RunSucceeded, FinishedAt: retryAt, DurationMS: 1}); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err = st.ClaimNextRun(ctx, got.ScheduledAt)
+	if err != nil || claimed == nil || claimed.ID != retry.ID || claimed.Attempt != 2 {
+		t.Fatalf("claim deferred retry: run=%+v err=%v", claimed, err)
+	}
+}
+
 func TestQueueFullSkipped(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)

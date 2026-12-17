@@ -292,7 +292,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 | `concurrency_policy` | 否 | `forbid` | `forbid` / `allow` |
 | `misfire_policy` | 否 | `skip` | `skip` / `run_once` |
 | `idempotent` | 否 | `false` | 崩溃恢复时是否允许自动重试 |
-| `alert_enabled` | 否 | `true` | 失败/中断时是否发送告警；仅在重试次数耗尽仍未成功（或无后续重试的终态）时触发；关闭后该任务不再触发 `run_failed`（含 `timed_out`）和 `run_interrupted` 告警 |
+| `alert_enabled` | 否 | `true` | 失败/中断时是否发送告警；仅在重试次数耗尽仍未成功（或无后续重试的终态）时触发，等待重试链最终终态后发送 `run_failed` 或 `run_interrupted`；关闭后该任务不再触发这两类告警 |
 
 ### 任务列表
 

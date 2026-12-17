@@ -3,11 +3,36 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"tickd/internal/alert"
+	"tickd/internal/config"
 	"tickd/internal/model"
+	"tickd/internal/runner"
 )
+
+func startTestAlertWebhook(t *testing.T, ctx context.Context, svc *Service) chan alert.Outcome {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	d := alert.New(config.Config{
+		AlertWebhookURL: server.URL,
+		AlertTimeout:    2 * time.Second,
+	}, svc.logger, nil)
+	d.Start(ctx)
+	svc.alerts = d
+	outcomes := make(chan alert.Outcome, 4)
+	d.SetResultHandler(func(outcome alert.Outcome) {
+		svc.RecordAlertOutcome(outcome)
+		outcomes <- outcome
+	})
+	return outcomes
+}
 
 func TestTaskAlertEnabledDefaultsAndUpdate(t *testing.T) {
 	ctx := context.Background()
@@ -271,6 +296,147 @@ func TestRecoverInterruptedDefersAlertWhenRetryQueued(t *testing.T) {
 	}
 	if final.Status != model.RunInterrupted || final.AlertStatus != model.AlertStatusUnconfigured {
 		t.Fatalf("final run = status %q alert %q, want interrupted/unconfigured", final.Status, final.AlertStatus)
+	}
+}
+
+func TestRecoverInterruptedAlertsWhenRetryCannotBeQueued(t *testing.T) {
+	cases := []struct {
+		name       string
+		afterClaim func(t *testing.T, ctx context.Context, svc *Service, taskID string)
+	}{
+		{
+			name: "queue_full",
+			afterClaim: func(t *testing.T, ctx context.Context, svc *Service, taskID string) {
+				svc.cfg.MaxQueue = 0
+			},
+		},
+		{
+			name: "paused",
+			afterClaim: func(t *testing.T, ctx context.Context, svc *Service, taskID string) {
+				if _, err := svc.PauseTask(ctx, taskID); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			svc, clk := newTestService(t)
+			svc.cfg.AlertOnInterrupted = true
+			outcomes := startTestAlertWebhook(t, ctx, svc)
+
+			maxAttempts := 2
+			idempotent := true
+			input := shellTaskInput()
+			input.Name = "recovery-no-retry-" + tc.name
+			input.MaxAttempts = &maxAttempts
+			input.Idempotent = &idempotent
+			task, err := svc.CreateTask(ctx, input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run, err := svc.TriggerTask(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claimed, err := svc.store.ClaimNextRun(ctx, clk.T)
+			if err != nil || claimed == nil || claimed.ID != run.ID {
+				t.Fatalf("claim run: claimed=%+v err=%v", claimed, err)
+			}
+			tc.afterClaim(t, ctx, svc, task.ID)
+			if n, err := svc.RecoverInterrupted(ctx); err != nil || n != 1 {
+				t.Fatalf("recover interrupted: n=%d err=%v", n, err)
+			}
+			select {
+			case outcome := <-outcomes:
+				if outcome.Payload.Event != "run_interrupted" {
+					t.Fatalf("outcome event = %q, want run_interrupted", outcome.Payload.Event)
+				}
+				if outcome.Payload.Run.ID != run.ID || outcome.Payload.Run.Attempt != 1 ||
+					outcome.Payload.Run.Status != string(model.RunInterrupted) {
+					t.Fatalf("outcome run = %+v, want interrupted first attempt %s", outcome.Payload.Run, run.ID)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for recovery interrupted alert")
+			}
+			got, err := svc.GetRun(ctx, run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.AlertStatus != model.AlertStatusSent {
+				t.Fatalf("recovered run AlertStatus = %q, want %q", got.AlertStatus, model.AlertStatusSent)
+			}
+		})
+	}
+}
+
+func TestRecoveredRetryRunsAndAlertsOnFinalFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc, clk := newTestService(t)
+	svc.cfg.MaxWorkers = 1
+	svc.cfg.LogMaxBytes = 1 << 20
+	svc.cfg.AlertOnInterrupted = true
+	outcomes := startTestAlertWebhook(t, ctx, svc)
+
+	maxAttempts := 2
+	idempotent := true
+	input := shellTaskInput()
+	input.Name = "recovery-retry-final-failure"
+	input.Config = json.RawMessage(`{"command":"exit 1"}`)
+	input.MaxAttempts = &maxAttempts
+	input.Idempotent = &idempotent
+	task, err := svc.CreateTask(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := svc.TriggerTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := svc.store.ClaimNextRun(ctx, clk.T)
+	if err != nil || claimed == nil || claimed.ID != run.ID {
+		t.Fatalf("claim run: claimed=%+v err=%v", claimed, err)
+	}
+	if n, err := svc.RecoverInterrupted(ctx); err != nil || n != 1 {
+		t.Fatalf("recover interrupted: n=%d err=%v", n, err)
+	}
+	first, err := svc.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.AlertStatus != model.AlertStatusNone {
+		t.Fatalf("first AlertStatus = %q, want empty while recovery retry queued", first.AlertStatus)
+	}
+
+	r := runner.New(svc.store, svc.cfg, clk, svc.logger, nil, svc.alerts, nil, nil)
+	go r.Run(ctx)
+	var outcome alert.Outcome
+	select {
+	case outcome = <-outcomes:
+		if outcome.Payload.Event != "run_failed" {
+			t.Fatalf("outcome event = %q, want run_failed", outcome.Payload.Event)
+		}
+		if outcome.Payload.Run.ID == run.ID || outcome.Payload.Run.Attempt != 2 {
+			t.Fatalf("outcome run = %+v, want final attempt 2 != %s", outcome.Payload.Run, run.ID)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for recovered retry failure alert")
+	}
+	final, err := svc.GetRun(ctx, outcome.Payload.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.Status != model.RunFailed || final.AlertStatus != model.AlertStatusSent {
+		t.Fatalf("final retry = status %q alert %q, want failed/sent", final.Status, final.AlertStatus)
+	}
+	cancel()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer waitCancel()
+	if !r.Wait(waitCtx) {
+		t.Fatal("runner did not stop")
 	}
 }
 
