@@ -33,6 +33,12 @@ type saveAlertSettingsRequest struct {
 	NotifyHub notifyHubSettingsRequest `json:"notify_hub"`
 }
 
+type notifyHubChannelDTO struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
 func (h *Handlers) getAlertSettings(c *gin.Context) {
 	view, err := h.service.AlertSettings(c.Request.Context())
 	if err != nil {
@@ -67,6 +73,23 @@ func (h *Handlers) saveAlertSettings(c *gin.Context) {
 		"request_id", requestIDFrom(c),
 	)
 	c.JSON(http.StatusOK, alertSettingsToDTO(view))
+}
+
+func (h *Handlers) listNotifyHubChannels(c *gin.Context) {
+	channels, err := h.service.ListNotifyHubChannels(c.Request.Context())
+	if err != nil {
+		h.fail(c, err)
+		return
+	}
+	items := make([]notifyHubChannelDTO, 0, len(channels))
+	for _, channel := range channels {
+		items = append(items, notifyHubChannelDTO{
+			ID:   channel.ID,
+			Name: channel.Name,
+			Type: channel.Type,
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items})
 }
 
 func alertSettingsToDTO(view *service.AlertSettingsView) alertSettingsDTO {

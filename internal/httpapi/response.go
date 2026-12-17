@@ -51,6 +51,11 @@ func (h *Handlers) fail(c *gin.Context, err error) {
 		respondError(c, http.StatusRequestEntityTooLarge, "payload_too_large", "request body is too large")
 		return
 	}
+	var upstream *service.UpstreamError
+	if errors.As(err, &upstream) {
+		respondError(c, http.StatusBadGateway, "upstream_error", upstream.Message)
+		return
+	}
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		respondError(c, http.StatusNotFound, "not_found", "resource not found")

@@ -799,3 +799,83 @@ func TestConfigureAlertsRejectsInvalidStoredSettings(t *testing.T) {
 		})
 	}
 }
+
+func TestListNotifyHubChannelsUsesStoredSettings(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newTestService(t)
+	type captured struct {
+		method string
+		path   string
+		key    string
+	}
+	requests := make(chan captured, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- captured{method: r.Method, path: r.URL.Path, key: r.Header.Get("X-API-Key")}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[{"id":"ch-1","name":" ops-mail ","type":"email"},{"id":"ch-2","name":"ops-webhook","type":"webhook"}]}`))
+	}))
+	defer server.Close()
+
+	if _, err := svc.SaveAlertSettings(ctx, SaveAlertSettingsInput{
+		NotifyHubEnabled:        false,
+		NotifyHubURL:            server.URL + "/",
+		NotifyHubChannels:       []string{},
+		NotifyHubTimeoutSeconds: 7,
+		NotifyHubSendKey:        "nh_send_stored_list_secret",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	channels, err := svc.ListNotifyHubChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []alert.NotifyHubChannel{
+		{ID: "ch-1", Name: "ops-mail", Type: "email"},
+		{ID: "ch-2", Name: "ops-webhook", Type: "webhook"},
+	}
+	if !reflect.DeepEqual(channels, want) {
+		t.Fatalf("channels = %+v, want %+v", channels, want)
+	}
+	req := <-requests
+	if req.method != http.MethodGet || req.path != "/api/v1/send/channels" || req.key != "nh_send_stored_list_secret" {
+		t.Fatalf("request = %+v", req)
+	}
+}
+
+func TestListNotifyHubChannelsErrors(t *testing.T) {
+	ctx := context.Background()
+	t.Run("not configured", func(t *testing.T) {
+		svc, _ := newTestService(t)
+		_, err := svc.ListNotifyHubChannels(ctx)
+		requireInvalidField(t, err, "notify_hub")
+	})
+	t.Run("upstream error sanitized", func(t *testing.T) {
+		const secret = "nh_send_upstream_error_secret"
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`bad key ` + secret))
+		}))
+		defer server.Close()
+		svc, _ := newTestService(t)
+		if _, err := svc.SaveAlertSettings(ctx, SaveAlertSettingsInput{
+			NotifyHubEnabled:        false,
+			NotifyHubURL:            server.URL,
+			NotifyHubChannels:       []string{},
+			NotifyHubTimeoutSeconds: 7,
+			NotifyHubSendKey:        secret,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := svc.ListNotifyHubChannels(ctx)
+		var upstream *UpstreamError
+		if !errors.As(err, &upstream) {
+			t.Fatalf("err = %v (%T), want *UpstreamError", err, err)
+		}
+		if !strings.Contains(err.Error(), "HTTP 401") {
+			t.Fatalf("upstream error = %v, want HTTP 401", err)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("upstream error leaked secret: %v", err)
+		}
+	})
+}

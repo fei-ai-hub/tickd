@@ -2,12 +2,16 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+
+	"tickd/internal/service"
 )
 
 type alertSettingsTestDTO struct {
@@ -338,5 +342,96 @@ func TestAlertSettingsAuditLogRedactsSecrets(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("missing audit log entry in logs: %s", logs)
+	}
+}
+
+func TestAlertSettingsListNotifyHubChannels(t *testing.T) {
+	router, svc := newTestRouter(t)
+	const path = "/api/v1/settings/alerts/notify-hub/channels"
+
+	if rec := doJSON(t, router, http.MethodGet, path, "", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated channels status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(t, router, http.MethodGet, path, testOperatorKey, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("operator channels status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rec := doJSON(t, router, http.MethodGet, path, testAdminKey, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unconfigured channels status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	errResp := decodeErrorResponseBody(t, rec.Body.Bytes())
+	if errResp.Error.Code != "invalid_request" || errResp.Error.Field != "notify_hub" {
+		t.Fatalf("unconfigured channels error = %+v", errResp.Error)
+	}
+
+	const sendKey = "nh_send_http_channels_secret"
+	notifyHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/send/channels" || r.Header.Get("X-API-Key") != sendKey {
+			t.Errorf("unexpected notify-hub request method=%s path=%s key=%q", r.Method, r.URL.Path, r.Header.Get("X-API-Key"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[{"id":"ch-1","name":"ops-mail","type":"email"},{"id":"ch-2","name":"ops-webhook","type":"webhook"}]}`))
+	}))
+	defer notifyHub.Close()
+	ctx := context.Background()
+	if _, err := svc.SaveAlertSettings(ctx, service.SaveAlertSettingsInput{
+		NotifyHubEnabled:        false,
+		NotifyHubURL:            notifyHub.URL,
+		NotifyHubChannels:       []string{},
+		NotifyHubTimeoutSeconds: 25,
+		NotifyHubSendKey:        sendKey,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec = doJSON(t, router, http.MethodGet, path, testAdminKey, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("channels status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), sendKey) || strings.Contains(rec.Body.String(), notifyHub.URL) {
+		t.Fatalf("channels response leaked secret or URL: %s", rec.Body.String())
+	}
+	var got struct {
+		Items []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+			Type string `json:"type"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Items) != 2 || got.Items[0].ID != "ch-1" || got.Items[0].Name != "ops-mail" ||
+		got.Items[0].Type != "email" || got.Items[1].Name != "ops-webhook" {
+		t.Fatalf("channels response = %+v", got.Items)
+	}
+}
+
+func TestAlertSettingsListNotifyHubChannelsUpstreamFailure(t *testing.T) {
+	router, svc := newTestRouter(t)
+	notifyHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("bad key"))
+	}))
+	defer notifyHub.Close()
+	const sendKey = "nh_send_http_upstream_secret"
+	if _, err := svc.SaveAlertSettings(context.Background(), service.SaveAlertSettingsInput{
+		NotifyHubEnabled:        false,
+		NotifyHubURL:            notifyHub.URL,
+		NotifyHubChannels:       []string{},
+		NotifyHubTimeoutSeconds: 25,
+		NotifyHubSendKey:        sendKey,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := doJSON(t, router, http.MethodGet, "/api/v1/settings/alerts/notify-hub/channels", testAdminKey, nil)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("upstream failure status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	errResp := decodeErrorResponseBody(t, rec.Body.Bytes())
+	if errResp.Error.Code != "upstream_error" || !strings.Contains(errResp.Error.Message, "HTTP 401") {
+		t.Fatalf("upstream failure error = %+v", errResp.Error)
+	}
+	if strings.Contains(rec.Body.String(), sendKey) {
+		t.Fatalf("upstream failure leaked send key: %s", rec.Body.String())
 	}
 }

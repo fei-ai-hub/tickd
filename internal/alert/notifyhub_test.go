@@ -601,3 +601,91 @@ func TestNotifyHubRuntimeEnableAndBothTargets(t *testing.T) {
 		}
 	})
 }
+
+func TestListNotifyHubChannels(t *testing.T) {
+	type captured struct {
+		method string
+		path   string
+		key    string
+		accept string
+	}
+	requests := make(chan captured, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- captured{method: r.Method, path: r.URL.Path, key: r.Header.Get("X-API-Key"), accept: r.Header.Get("Accept")}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[{"id":"ch-1","name":"ops-mail","type":"email"},{"id":"ch-2","name":"ops-webhook","type":"webhook"}]}`))
+	}))
+	defer server.Close()
+
+	channels, err := ListNotifyHubChannels(context.Background(), server.URL+"/", "nh_send_channels_secret", 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []NotifyHubChannel{
+		{ID: "ch-1", Name: "ops-mail", Type: "email"},
+		{ID: "ch-2", Name: "ops-webhook", Type: "webhook"},
+	}
+	if !reflect.DeepEqual(channels, want) {
+		t.Fatalf("channels = %+v, want %+v", channels, want)
+	}
+	req := <-requests
+	if req.method != http.MethodGet || req.path != "/api/v1/send/channels" ||
+		req.key != "nh_send_channels_secret" || req.accept != "application/json" {
+		t.Fatalf("request = %+v", req)
+	}
+}
+
+func TestListNotifyHubChannelsDoesNotFollowRedirect(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer target.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/api/v1/send/channels", http.StatusFound)
+	}))
+	defer redirect.Close()
+
+	_, err := ListNotifyHubChannels(context.Background(), redirect.URL, "nh_send_redirect_secret", 2*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "HTTP 302") {
+		t.Fatalf("redirect error = %v, want HTTP 302", err)
+	}
+	if strings.Contains(err.Error(), "nh_send_redirect_secret") {
+		t.Fatalf("redirect error leaked secret: %v", err)
+	}
+	if hits := targetHits.Load(); hits != 0 {
+		t.Fatalf("redirect target hits = %d, want 0", hits)
+	}
+}
+
+func TestListNotifyHubChannelsErrorsAreSanitized(t *testing.T) {
+	const secret = "nh_send_error_secret"
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		wantErrSub string
+	}{
+		{name: "http 401", status: http.StatusUnauthorized, body: `{"error":"bad key ` + secret + `"}`, wantErrSub: "HTTP 401"},
+		{name: "invalid json", status: http.StatusOK, body: `not-json`, wantErrSub: "invalid response body"},
+		{name: "too large", status: http.StatusOK, body: strings.Repeat("x", (1<<20)+1), wantErrSub: "too large"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			_, err := ListNotifyHubChannels(context.Background(), server.URL, secret, 2*time.Second)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("error = %v, want substring %q", err, tc.wantErrSub)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("error leaked secret: %v", err)
+			}
+		})
+	}
+}

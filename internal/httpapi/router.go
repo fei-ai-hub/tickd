@@ -102,6 +102,7 @@ func NewRouter(cfg config.Config, svc *service.Service, credentials *auth.Manage
 	adminAPI.POST("/checkins/:plugin/run", h.runCheckin)
 	adminAPI.GET("/settings/alerts", h.getAlertSettings)
 	adminAPI.PUT("/settings/alerts", h.saveAlertSettings)
+	adminAPI.GET("/settings/alerts/notify-hub/channels", h.listNotifyHubChannels)
 
 	operatorAPI := api.Group("", rateLimit, adminOrOperator)
 	operatorAPI.GET("/tasks", h.listTasks)

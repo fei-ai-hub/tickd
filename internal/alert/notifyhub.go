@@ -20,9 +20,18 @@ const (
 	notifyHubTitleMaxRunes       = 200
 	notifyHubContentMaxRunes     = 100000
 	notifyHubResponseMaxBytes    = 64 << 10
+	notifyHubChannelsMaxBytes    = 1 << 20
 	notifyHubRetryAfterMax       = 30 * time.Second
 	notifyHubIdempotencyKeyLimit = 200
 )
+
+// NotifyHubChannel is one channel returned by notify-hub for the configured
+// send key. It intentionally excludes channel configuration.
+type NotifyHubChannel struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
 
 // NotifyHubConfig configures the notify-hub alert target.
 type NotifyHubConfig struct {
@@ -134,6 +143,68 @@ func truncateRunes(s string, max int) string {
 		return s
 	}
 	return string([]rune(s)[:max])
+}
+
+// ListNotifyHubChannels fetches the enabled channels the given send key may
+// target from notify-hub without following redirects or leaking credentials.
+func ListNotifyHubChannels(ctx context.Context, baseURL, sendKey string, timeout time.Duration) ([]NotifyHubChannel, error) {
+	if timeout <= 0 {
+		timeout = defaultNotifyHubTimeout
+	}
+	endpoint := strings.TrimRight(baseURL, "/") + "/api/v1/send/channels"
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, errors.New("build notify-hub channels request failed")
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "tickd/0.1")
+	req.Header.Set("X-API-Key", sendKey)
+
+	client := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		var uerr *url.Error
+		if errors.As(err, &uerr) && uerr.Err != nil {
+			return nil, fmt.Errorf("list notify-hub channels: %w", uerr.Err)
+		}
+		return nil, errors.New("list notify-hub channels failed")
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, notifyHubChannelsMaxBytes+1))
+	if err != nil {
+		return nil, errors.New("read notify-hub channels response failed")
+	}
+	if len(body) > notifyHubChannelsMaxBytes {
+		return nil, errors.New("notify-hub channels response too large")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("notify-hub returned HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Items []NotifyHubChannel `json:"items"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, errors.New("notify-hub returned invalid response body")
+	}
+	channels := make([]NotifyHubChannel, 0, len(payload.Items))
+	for _, channel := range payload.Items {
+		channel.ID = strings.TrimSpace(channel.ID)
+		channel.Name = strings.TrimSpace(channel.Name)
+		channel.Type = strings.TrimSpace(channel.Type)
+		if channel.ID == "" && channel.Name == "" {
+			continue
+		}
+		channels = append(channels, channel)
+	}
+	return channels, nil
 }
 
 func (d *Dispatcher) deliverNotifyHub(ctx context.Context, payload Payload, cfg NotifyHubConfig) error {

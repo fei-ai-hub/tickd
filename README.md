@@ -183,6 +183,7 @@ HTTP 任务示例：
 | POST/GET/DELETE | `/api/v1/session` | 浏览器用户名/密码登录、查询会话、退出登录 |
 | POST | `/api/v1/session/password` | 登录后修改密码（首次登录强制） |
 | GET/PUT | `/api/v1/settings/alerts` | 读取 / 保存 notify-hub 告警设置（管理员） |
+| GET | `/api/v1/settings/alerts/notify-hub/channels` | 使用已保存配置拉取 notify-hub 可用渠道（管理员） |
 | POST | `/api/v1/tasks` | 创建任务（管理员） |
 | GET | `/api/v1/tasks` | 任务列表 |
 | GET/PATCH/DELETE | `/api/v1/tasks/{id}` | 详情 / 修改 / 软删除并删除运行记录与日志（运行中返回 409） |
@@ -243,7 +244,7 @@ tickd 可以选择启用原生 notify-hub 告警，与现有环境变量配置�
 
 1. 先在 notify-hub 管理台创建通知渠道和发送密钥（tickd 不负责创建或查询渠道）。
 2. 登录 tickd Web 管理界面（管理员账号），打开顶部导航的「告警设置」。
-3. 勾选「启用 notify-hub 告警」，填写 notify-hub 基础地址（例如 `https://notify.pfei.online`）、渠道（逗号分隔的渠道 ID 或名称，至少 1 个、最多 100 个）、请求超时（5~300 秒，默认 25 秒）和发送密钥，保存后立即生效，无需重启。
+3. 填写 notify-hub 基础地址（例如 `https://notify.pfei.online`）、请求超时（5~300 秒，默认 25 秒）和发送密钥并保存后，页面会通过 tickd 后端自动加载当前发送密钥可用的 notify-hub 渠道；在「渠道」多选下拉框中选择渠道（至少 1 个、最多 100 个），勾选「启用 notify-hub 告警」后再次保存即可立即生效，无需重启。首次配置可先保持未启用保存地址和发送密钥，再点击「刷新渠道」并选择渠道。
 
 说明：
 
@@ -251,7 +252,8 @@ tickd 可以选择启用原生 notify-hub 告警，与现有环境变量配置�
 - 留空发送密钥或提交 `***` 表示保留已保存的密钥；输入新密钥表示替换。启用 notify-hub 时至少需要一个已保存或新提交的发送密钥。
 - 非 loopback 的 HTTP 基础地址默认拒绝，需显式设置 `TICKD_ALERT_ALLOW_INSECURE_HTTP=true`；基础地址不能包含 userinfo、查询串或 fragment。
 - 生产环境推荐把主密钥放入权限 600 的文件或 Docker Secret，并设置 `TICKD_SECRET_KEY_FILE=/run/secrets/tickd_secret_key`（与 `TICKD_SECRET_KEY` 二选一）。主密钥不要与数据库备份放在一起；丢失主密钥后无法解密已保存的发送密钥，需要重新录入。
-- 告警设置 API 仅管理员可访问：`GET /api/v1/settings/alerts` 读取设置，`PUT /api/v1/settings/alerts` 保存设置；运维角色和未认证请求会被拒绝。
+- 渠道下拉列表由 tickd 后端使用已保存并解密的发送密钥请求 notify-hub `GET /api/v1/send/channels` 获取，不把发送密钥返回浏览器；已保存但当前不可用的渠道会保留并标注「当前不可用」，避免保存时静默丢失。渠道列表自动加载失败时会在页面提示，但不会清除已选渠道。
+- 告警设置 API 仅管理员可访问：`GET /api/v1/settings/alerts` 读取设置，`PUT /api/v1/settings/alerts` 保存设置，`GET /api/v1/settings/alerts/notify-hub/channels` 使用已保存的 notify-hub 地址和发送密钥拉取可用渠道（未保存配置返回 400，上游失败返回 502 `upstream_error`）；运维角色和未认证请求会被拒绝。
 
 ## 任务告警开关与运行告警状态
 

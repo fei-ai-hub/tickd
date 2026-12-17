@@ -40,6 +40,43 @@ type SaveAlertSettingsInput struct {
 	NotifyHubSendKey        string
 }
 
+// UpstreamError reports a sanitized failure from an external service such as
+// notify-hub. Its message never contains credentials or response bodies.
+type UpstreamError struct {
+	Message string
+}
+
+func (e *UpstreamError) Error() string { return e.Message }
+
+// ListNotifyHubChannels loads the channels available to the stored notify-hub
+// send key without exposing the key or changing stored settings.
+func (s *Service) ListNotifyHubChannels(ctx context.Context) ([]alert.NotifyHubChannel, error) {
+	settings, err := s.store.GetAlertSettings(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load alert settings: %w", err)
+	}
+	normalizedURL, err := normalizeNotifyHubURL(settings.NotifyHubURL, s.cfg.AlertAllowInsecureHTTP)
+	if err != nil {
+		return nil, err
+	}
+	sendKey := strings.TrimSpace(settings.NotifyHubSendKey)
+	if normalizedURL == "" || sendKey == "" {
+		return nil, invalid("notify_hub", "save notify_hub url and send key before loading channels")
+	}
+	timeout := settings.NotifyHubTimeoutSeconds
+	if timeout <= 0 {
+		timeout = defaultNotifyHubTimeoutSeconds
+	}
+	channels, err := alert.ListNotifyHubChannels(ctx, normalizedURL, sendKey, time.Duration(timeout)*time.Second)
+	if err != nil {
+		return nil, &UpstreamError{Message: "failed to load notify-hub channels: " + err.Error()}
+	}
+	if channels == nil {
+		channels = []alert.NotifyHubChannel{}
+	}
+	return channels, nil
+}
+
 // AlertSettings returns the stored alert configuration without the send key.
 func (s *Service) AlertSettings(ctx context.Context) (*AlertSettingsView, error) {
 	settings, err := s.store.GetAlertSettings(ctx)

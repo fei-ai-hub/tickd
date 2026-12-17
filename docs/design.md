@@ -550,6 +550,7 @@ Maintenance 每小时执行一次：
 |---|---|---|
 | GET | `/api/v1/settings/alerts` | 读取 notify-hub 告警设置 |
 | PUT | `/api/v1/settings/alerts` | 校验、保存并立即应用 notify-hub 告警设置 |
+| GET | `/api/v1/settings/alerts/notify-hub/channels` | 使用已保存地址和发送密钥拉取 notify-hub 可用渠道 |
 
 GET 响应（保存后包含 `updated_at`）：
 
@@ -576,7 +577,9 @@ PUT 请求体字段与 GET 相同（不含 `updated_at`）。`send_key` 省略�
 - 基础地址保存时去掉尾部 `/`，投递时拼接 `/api/v1/notifications`。
 - 审计日志记录设置变更事件、启用状态、渠道数量、是否存在发送密钥、操作者角色和 `request_id`，不记录发送密钥、URL 查询串或配置内容。
 
-Web UI 顶部导航为管理员显示「告警设置」页（运维不可见）：表单包含启用 notify-hub 复选框、基础地址、逗号分隔渠道、超时和发送密钥 password 输入框。密钥输入框始终不预填已有值，已保存时显示「已保存；留空保持不变」提示；保存成功或失败后不在页面持久显示，不写入 `localStorage`/`sessionStorage`，DOM 错误中不回显密钥。页面通过 `GET`/`PUT /api/v1/settings/alerts` 加载和保存，沿用 Cookie 会话 + CSRF。
+渠道列表接口 `GET /api/v1/settings/alerts/notify-hub/channels`（管理员）使用已保存并解密的 notify-hub 基础地址和发送密钥请求 notify-hub `GET /api/v1/send/channels`，请求携带 `X-API-Key`、`Accept: application/json` 和已保存的超时；禁止跟随重定向，响应体上限 1 MiB。成功返回 `{"items":[{"id":"...","name":"...","type":"..."}]}`，不包含渠道配置、发送密钥或基础地址；未保存基础地址或发送密钥返回 `400 invalid_request`（字段 `notify_hub`），上游网络/状态/解析失败返回 `502 upstream_error`，错误文本只包含脱敏分类或状态码。该接口不修改设置和 dispatcher。
+
+Web UI 顶部导航为管理员显示「告警设置」页（运维不可见）：表单包含启用 notify-hub 复选框、基础地址、渠道多选下拉框、刷新渠道按钮、超时和发送密钥 password 输入框。渠道列表在页面打开和保存成功后基于已保存配置自动加载，也可点击「刷新渠道」重新拉取；选项展示渠道名称、类型和 ID，提交值为渠道名称（缺失时退回 ID）。已保存但不在当前可用列表中的渠道仍以选中项保留并标注「当前不可用」。未保存基础地址或发送密钥时在渠道区域提示先保存；加载失败只显示脱敏错误，不清除已选渠道。密钥输入框始终不预填已有值，已保存时显示「已保存；留空保持不变」提示；保存成功或失败后不在页面持久显示，不写入 `localStorage`/`sessionStorage`，DOM 错误中不回显密钥。页面通过 `GET`/`PUT /api/v1/settings/alerts` 与 `GET /api/v1/settings/alerts/notify-hub/channels` 加载和保存，沿用 Cookie 会话 + CSRF。
 
 ## 7. 数据模型
 
@@ -880,6 +883,7 @@ Web UI 使用独立的用户名/密码登录：
 | POST/GET/DELETE | `/api/v1/session` | 浏览器会话（v0.2） |
 | POST | `/api/v1/session/password` | 登录后修改密码（首次登录/重置后强制） |
 | GET/PUT | `/api/v1/settings/alerts` | 管理员读取/保存 notify-hub 告警设置（见 6.11） |
+| GET | `/api/v1/settings/alerts/notify-hub/channels` | 管理员使用已保存配置拉取 notify-hub 可用渠道（见 6.11） |
 
 `/metrics` 需要管理员或运维 API Key；如果绑定公网，必须在反向代理层限制。
 

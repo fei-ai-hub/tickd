@@ -28,6 +28,11 @@
     currentRun: null,
     pollHandle: null,
     loading: false,
+    alertChannelOptions: [],
+    alertSelectedChannels: [],
+    alertHasSavedKey: false,
+    alertSavedURL: '',
+    alertChannelsRequestId: 0,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -211,13 +216,21 @@
     $('task-form-title').textContent = '新建任务';
     $('alert-notify-hub-enabled').checked = false;
     $('alert-notify-hub-url').value = '';
-    $('alert-notify-hub-channels').value = '';
     $('alert-notify-hub-timeout').value = '25';
     $('alert-notify-hub-send-key').value = '';
     $('alert-notify-hub-send-key').placeholder = 'nh_send_...';
     $('alert-notify-hub-key-help').hidden = true;
     $('alert-settings-error').hidden = true;
     $('alert-settings-error').textContent = '';
+    state.alertChannelOptions = [];
+    state.alertSelectedChannels = [];
+    state.alertHasSavedKey = false;
+    state.alertSavedURL = '';
+    state.alertChannelsRequestId += 1;
+    clear($('alert-notify-hub-channels-options'));
+    $('alert-notify-hub-channels-summary').textContent = '请选择渠道';
+    closeAlertChannelDropdown();
+    setAlertChannelMessage('', false);
     $('toast').hidden = true;
     window.clearTimeout(toast.timer);
     $('app').hidden = true;
@@ -1181,22 +1194,155 @@
     node.hidden = !message;
   }
 
+  function setAlertChannelMessage(message, isError) {
+    const node = $('alert-notify-hub-channels-message');
+    node.textContent = message || '';
+    node.hidden = !message;
+    node.classList.toggle('error-text', !!isError);
+  }
+
+  function closeAlertChannelDropdown() {
+    const dropdown = $('alert-notify-hub-channels-dropdown');
+    if (dropdown) dropdown.hidden = true;
+    const toggle = $('alert-notify-hub-channels-toggle');
+    if (toggle) toggle.setAttribute('aria-expanded', 'false');
+  }
+
+  function alertChannelValue(channel) {
+    return String((channel && (channel.name || channel.id)) || '').trim();
+  }
+
+  function updateAlertChannelSummary() {
+    const selected = state.alertSelectedChannels;
+    const summary = $('alert-notify-hub-channels-summary');
+    if (!selected.length) {
+      summary.textContent = '请选择渠道';
+    } else if (selected.length <= 2) {
+      summary.textContent = selected.join('、');
+    } else {
+      summary.textContent = `${selected.slice(0, 2).join('、')} 等 ${selected.length} 个`;
+    }
+  }
+
+  function renderAlertChannelOptions() {
+    const container = $('alert-notify-hub-channels-options');
+    clear(container);
+
+    const options = [];
+    const seen = new Set();
+    for (const channel of state.alertChannelOptions) {
+      const value = alertChannelValue(channel);
+      if (!value) continue;
+      const key = value.toLowerCase();
+      if (seen.has(key)) continue;
+      const meta = [channel.type || '', channel.id ? `ID: ${channel.id}` : '']
+        .filter(Boolean)
+        .join(' · ');
+      options.push({ value, meta, unavailable: false });
+      seen.add(key);
+    }
+
+    const canonicalSelected = [];
+    const selectedKeys = new Set();
+    for (const raw of state.alertSelectedChannels) {
+      const trimmed = String(raw || '').trim();
+      if (!trimmed) continue;
+      const low = trimmed.toLowerCase();
+      let matched = '';
+      for (const channel of state.alertChannelOptions) {
+        const value = alertChannelValue(channel);
+        if (!value) continue;
+        const id = String(channel.id || '').trim().toLowerCase();
+        if (low === value.toLowerCase() || (id && low === id)) {
+          matched = value;
+          break;
+        }
+      }
+      const finalValue = matched || trimmed;
+      const key = finalValue.toLowerCase();
+      if (selectedKeys.has(key)) continue;
+      selectedKeys.add(key);
+      canonicalSelected.push(finalValue);
+      if (!matched && !seen.has(key)) {
+        options.push({ value: finalValue, meta: '当前不可用', unavailable: true });
+        seen.add(key);
+      }
+    }
+    state.alertSelectedChannels = canonicalSelected;
+
+    for (const option of options) {
+      const label = el('label', 'multi-select-option');
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.value = option.value;
+      checkbox.setAttribute('value', option.value);
+      checkbox.checked = selectedKeys.has(option.value.toLowerCase());
+      checkbox.addEventListener('change', () => {
+        const key = option.value.toLowerCase();
+        const next = state.alertSelectedChannels.filter((value) => value.toLowerCase() !== key);
+        if (checkbox.checked) next.push(option.value);
+        state.alertSelectedChannels = next;
+        updateAlertChannelSummary();
+      });
+      const text = el('span', 'multi-select-option-text');
+      text.appendChild(el('span', '', option.value));
+      if (option.meta) text.appendChild(el('span', 'multi-select-option-meta', option.meta));
+      label.append(checkbox, text);
+      container.appendChild(label);
+    }
+    $('alert-notify-hub-channels-empty').hidden = options.length > 0;
+    updateAlertChannelSummary();
+  }
+
+  async function loadAlertChannelList() {
+    closeAlertChannelDropdown();
+    const requestId = ++state.alertChannelsRequestId;
+    if (!state.alertHasSavedKey || !state.alertSavedURL) {
+      state.alertChannelOptions = [];
+      renderAlertChannelOptions();
+      setAlertChannelMessage('保存 notify-hub 地址和发送密钥后可加载渠道列表', false);
+      return;
+    }
+    setAlertChannelMessage('正在加载渠道…', false);
+    try {
+      const data = await api('/settings/alerts/notify-hub/channels');
+      if (requestId !== state.alertChannelsRequestId) return;
+      state.alertChannelOptions = Array.isArray(data && data.items) ? data.items : [];
+      renderAlertChannelOptions();
+      if (!state.alertChannelOptions.length) {
+        setAlertChannelMessage('notify-hub 未返回可用渠道', false);
+      } else {
+        setAlertChannelMessage('', false);
+      }
+    } catch (err) {
+      if (requestId !== state.alertChannelsRequestId || err.message === 'unauthorized') return;
+      state.alertChannelOptions = [];
+      renderAlertChannelOptions();
+      setAlertChannelMessage(`加载渠道失败：${err.message}`, true);
+    }
+  }
+
   async function loadAlertSettings() {
     setAlertSettingsError('');
+    closeAlertChannelDropdown();
+    state.alertChannelsRequestId += 1;
     try {
       const data = await api('/settings/alerts');
       const config = (data && data.notify_hub) || {};
       $('alert-notify-hub-enabled').checked = !!config.enabled;
       $('alert-notify-hub-url').value = config.url || '';
-      $('alert-notify-hub-channels').value = Array.isArray(config.channels)
-        ? config.channels.join(', ')
-        : '';
       $('alert-notify-hub-timeout').value = config.timeout_seconds || 25;
       const keyInput = $('alert-notify-hub-send-key');
       keyInput.value = '';
       const saved = config.send_key === '***';
       keyInput.placeholder = saved ? '已保存，留空保持不变' : 'nh_send_...';
       $('alert-notify-hub-key-help').hidden = !saved;
+      state.alertHasSavedKey = saved;
+      state.alertSavedURL = config.url || '';
+      state.alertChannelOptions = [];
+      state.alertSelectedChannels = Array.isArray(config.channels) ? config.channels.slice() : [];
+      renderAlertChannelOptions();
+      await loadAlertChannelList();
     } catch (err) {
       if (err.message !== 'unauthorized') {
         setAlertSettingsError(err.message);
@@ -1208,10 +1354,16 @@
     event.preventDefault();
     if (!isAdmin()) return;
     setAlertSettingsError('');
-    const channels = $('alert-notify-hub-channels').value
-      .split(',')
-      .map((item) => item.trim())
-      .filter(Boolean);
+    const channels = [];
+    const seenChannels = new Set();
+    for (const raw of state.alertSelectedChannels) {
+      const value = String(raw || '').trim();
+      if (!value) continue;
+      const key = value.toLowerCase();
+      if (seenChannels.has(key)) continue;
+      seenChannels.add(key);
+      channels.push(value);
+    }
     const body = {
       notify_hub: {
         enabled: $('alert-notify-hub-enabled').checked,
@@ -1250,6 +1402,23 @@
     }));
     $('refresh-alerts-btn').addEventListener('click', () => loadAlertSettings());
     $('alert-settings-form').addEventListener('submit', submitAlertSettings);
+    $('alert-notify-hub-channels-toggle').addEventListener('click', (event) => {
+      event.stopPropagation();
+      const dropdown = $('alert-notify-hub-channels-dropdown');
+      const willOpen = dropdown.hidden;
+      dropdown.hidden = !willOpen;
+      $('alert-notify-hub-channels-toggle').setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+    });
+    $('alert-notify-hub-channels-refresh').addEventListener('click', () => {
+      loadAlertChannelList();
+    });
+    document.addEventListener('click', (event) => {
+      const picker = $('alert-notify-hub-channels');
+      if (picker && !picker.contains(event.target)) closeAlertChannelDropdown();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') closeAlertChannelDropdown();
+    });
     $('refresh-tasks-btn').addEventListener('click', () => loadTasks().catch((err) => {
       if (err.message !== 'unauthorized') toast(err.message, true);
     }));
