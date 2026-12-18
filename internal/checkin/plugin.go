@@ -30,6 +30,10 @@ const (
 	maxDescriptionBytes   = 4096
 	maxFieldHelpBytes     = 2048
 	maxArgBytes           = 1024
+	maxFieldDefaultBytes  = 4096
+	maxFieldOptions       = 100
+	maxOptionValueBytes   = 512
+	maxOptionLabelBytes   = 512
 )
 
 var (
@@ -38,16 +42,24 @@ var (
 	tokenPattern    = regexp.MustCompile(`^[A-Za-z0-9_./-]+$`)
 )
 
+// Option is one selectable value for a select field.
+type Option struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+}
+
 // Field describes one custom input rendered by the check-in page.
 type Field struct {
-	Key         string `json:"key"`
-	Label       string `json:"label"`
-	Type        string `json:"type,omitempty"`
-	Placeholder string `json:"placeholder,omitempty"`
-	Help        string `json:"help,omitempty"`
-	Required    bool   `json:"required,omitempty"`
-	Secret      bool   `json:"secret,omitempty"`
-	File        bool   `json:"file,omitempty"`
+	Key         string   `json:"key"`
+	Label       string   `json:"label"`
+	Type        string   `json:"type,omitempty"`
+	Placeholder string   `json:"placeholder,omitempty"`
+	Help        string   `json:"help,omitempty"`
+	Required    bool     `json:"required,omitempty"`
+	Secret      bool     `json:"secret,omitempty"`
+	File        bool     `json:"file,omitempty"`
+	Default     string   `json:"default,omitempty"`
+	Options     []Option `json:"options,omitempty"`
 }
 
 // Schedule is the default cron schedule for a plugin.
@@ -251,12 +263,73 @@ func validate(pluginDir, dirName string, plugin *Plugin) error {
 			field.Type = "text"
 		}
 		switch field.Type {
-		case "text", "password", "textarea":
+		case "text", "password", "textarea", "select", "checkbox":
 		default:
-			return fmt.Errorf("fields[%d].type must be text, password or textarea", i)
+			return fmt.Errorf("fields[%d].type must be text, password, textarea, select or checkbox", i)
 		}
 		if field.File && !field.Secret {
 			return fmt.Errorf("fields[%d].file requires secret: true", i)
+		}
+		if field.Secret && (field.Type == "select" || field.Type == "checkbox") {
+			return fmt.Errorf("fields[%d].secret is only supported for text, password or textarea", i)
+		}
+		field.Default = strings.TrimSpace(field.Default)
+		if field.Secret && field.Default != "" {
+			return fmt.Errorf("fields[%d].default is not allowed for secret fields", i)
+		}
+		if len(field.Default) > maxFieldDefaultBytes {
+			return fmt.Errorf("fields[%d].default must not exceed %d bytes", i, maxFieldDefaultBytes)
+		}
+		if strings.ContainsRune(field.Default, 0) {
+			return fmt.Errorf("fields[%d].default contains a NUL byte", i)
+		}
+		if field.Type == "select" {
+			if len(field.Options) == 0 {
+				return fmt.Errorf("fields[%d].options is required for select fields", i)
+			}
+			if len(field.Options) > maxFieldOptions {
+				return fmt.Errorf("fields[%d].options must not exceed %d entries", i, maxFieldOptions)
+			}
+			seenOptions := make(map[string]struct{}, len(field.Options))
+			for j := range field.Options {
+				option := &field.Options[j]
+				option.Value = strings.TrimSpace(option.Value)
+				option.Label = strings.TrimSpace(option.Label)
+				if option.Value == "" {
+					return fmt.Errorf("fields[%d].options[%d].value is required", i, j)
+				}
+				if option.Label == "" {
+					return fmt.Errorf("fields[%d].options[%d].label is required", i, j)
+				}
+				if len([]byte(option.Value)) > maxOptionValueBytes {
+					return fmt.Errorf("fields[%d].options[%d].value must not exceed %d bytes", i, j, maxOptionValueBytes)
+				}
+				if len([]byte(option.Label)) > maxOptionLabelBytes {
+					return fmt.Errorf("fields[%d].options[%d].label must not exceed %d bytes", i, j, maxOptionLabelBytes)
+				}
+				if strings.ContainsRune(option.Value, 0) || strings.ContainsRune(option.Label, 0) {
+					return fmt.Errorf("fields[%d].options[%d] contains a NUL byte", i, j)
+				}
+				if _, exists := seenOptions[option.Value]; exists {
+					return fmt.Errorf("fields[%d].options[%d].value %q is duplicated", i, j, option.Value)
+				}
+				seenOptions[option.Value] = struct{}{}
+			}
+			if field.Default != "" {
+				if _, ok := seenOptions[field.Default]; !ok {
+					return fmt.Errorf("fields[%d].default must match an option value", i)
+				}
+			}
+		} else {
+			if len(field.Options) > 0 {
+				return fmt.Errorf("fields[%d].options is only supported for select fields", i)
+			}
+			if field.Type == "checkbox" && field.Default != "" {
+				field.Default = strings.ToLower(field.Default)
+				if field.Default != "true" && field.Default != "false" {
+					return fmt.Errorf("fields[%d].default for checkbox must be true or false", i)
+				}
+			}
 		}
 		if len(field.Help) > maxFieldHelpBytes {
 			return fmt.Errorf("fields[%d].help must not exceed %d bytes", i, maxFieldHelpBytes)

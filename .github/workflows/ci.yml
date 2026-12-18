@@ -88,6 +88,7 @@ jobs:
           set -euo pipefail
           rm -rf /tmp/tickd-ui-e2e
           mkdir -p /tmp/tickd-ui-e2e/logs /tmp/tickd-ui-e2e/work /tmp/tickd-ui-e2e/checkins
+          cp -R scripts/fixtures/checkins/* /tmp/tickd-ui-e2e/checkins/
           go build -o /tmp/tickd-ui-e2e/tickd ./cmd/tickd
           TICKD_HTTP_ADDR=127.0.0.1:18080 \
           TICKD_DB_PATH=/tmp/tickd-ui-e2e/tickd.db \

@@ -309,6 +309,47 @@ try {
     },
   });
   assert.equal(alertCleanup.status, 200, 'alert settings cleanup should return 200');
+
+  // Check-in typed fields: select/checkbox/text defaults and save values.
+  const checkinsLoadPromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/checkins` && response.request().method() === 'GET',
+  );
+  await page.click('#tab-checkins');
+  await page.locator('#view-checkins').waitFor({ state: 'visible' });
+  const checkinsLoad = await checkinsLoadPromise;
+  assert.equal(checkinsLoad.status(), 200, 'checkins list should return 200');
+  const checkinData = await checkinsLoad.json();
+  if (checkinData.items.some((plugin) => plugin.id === 'ui-fixture')) {
+    const fixture = page.locator('.checkin-card', { hasText: 'UI Fixture' });
+    await fixture.waitFor({ state: 'visible' });
+    assert.equal(await fixture.locator('#checkin-ui-fixture-MODE').inputValue(), 'a',
+      'select should use manifest default');
+    assert.equal(await fixture.locator('#checkin-ui-fixture-ENABLED').isChecked(), true,
+      'checkbox should use manifest default');
+    assert.equal(await fixture.locator('#checkin-ui-fixture-NOTE').inputValue(), 'default-note',
+      'text should use manifest default');
+    await fixture.locator('#checkin-ui-fixture-MODE').selectOption('b');
+    await fixture.locator('#checkin-ui-fixture-ENABLED').uncheck();
+    await fixture.locator('#checkin-ui-fixture-NOTE').fill('updated-note');
+    const checkinSavePromise = page.waitForResponse(
+      (response) => response.url() === `${base}/api/v1/checkins/ui-fixture` && response.request().method() === 'PUT',
+    );
+    const checkinReloadPromise = page.waitForResponse(
+      (response) => response.url() === `${base}/api/v1/checkins` && response.request().method() === 'GET',
+    );
+    await fixture.locator('button[type=submit]').click();
+    const checkinSaveResponse = await checkinSavePromise;
+    assert.equal(checkinSaveResponse.status(), 200, 'checkin save should return 200');
+    const savedFixture = await checkinSaveResponse.json();
+    assert.equal(savedFixture.values.MODE, 'b');
+    assert.equal(savedFixture.values.ENABLED, 'false');
+    assert.equal(savedFixture.values.NOTE, 'updated-note');
+    assert.ok(savedFixture.task_id, 'checkin save should create a task');
+    await checkinReloadPromise;
+    const checkinCleanup = await api('DELETE', `/api/v1/tasks/${savedFixture.task_id}`);
+    assert.equal(checkinCleanup.status, 204, 'checkin task cleanup should return 204');
+  }
+
   await page.click('#tab-tasks');
   await page.locator('#view-tasks').waitFor({ state: 'visible' });
 

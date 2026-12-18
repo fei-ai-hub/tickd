@@ -8,15 +8,22 @@ import (
 	"tickd/internal/service"
 )
 
+type checkinFieldOptionDTO struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+}
+
 type checkinFieldDTO struct {
-	Key         string `json:"key"`
-	Label       string `json:"label"`
-	Type        string `json:"type"`
-	Placeholder string `json:"placeholder,omitempty"`
-	Help        string `json:"help,omitempty"`
-	Required    bool   `json:"required"`
-	Secret      bool   `json:"secret"`
-	File        bool   `json:"file,omitempty"`
+	Key         string                  `json:"key"`
+	Label       string                  `json:"label"`
+	Type        string                  `json:"type"`
+	Placeholder string                  `json:"placeholder,omitempty"`
+	Help        string                  `json:"help,omitempty"`
+	Required    bool                    `json:"required"`
+	Secret      bool                    `json:"secret"`
+	File        bool                    `json:"file,omitempty"`
+	Default     string                  `json:"default,omitempty"`
+	Options     []checkinFieldOptionDTO `json:"options,omitempty"`
 }
 
 type checkinScheduleDTO struct {
@@ -123,6 +130,10 @@ func checkinToDTO(view service.CheckinView) checkinDTO {
 		Values: view.Values,
 	}
 	for _, field := range view.Fields {
+		options := make([]checkinFieldOptionDTO, 0, len(field.Options))
+		for _, option := range field.Options {
+			options = append(options, checkinFieldOptionDTO{Value: option.Value, Label: option.Label})
+		}
 		dto.Fields = append(dto.Fields, checkinFieldDTO{
 			Key:         field.Key,
 			Label:       field.Label,
@@ -132,6 +143,8 @@ func checkinToDTO(view service.CheckinView) checkinDTO {
 			Required:    field.Required,
 			Secret:      field.Secret,
 			File:        field.File,
+			Default:     field.Default,
+			Options:     options,
 		})
 	}
 	if view.LastRun != nil {

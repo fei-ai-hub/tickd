@@ -58,7 +58,7 @@ checkins/
 }
 ```
 
-`fields[].key` 会作为任务环境变量传给插件；`secret: true` 的字段在 Web UI/API 中脱敏。`file: true`（必须同时 `secret: true`）会把值写入 `TICKD_CHECKIN_DIR/.secrets/<plugin>/` 下以 `<key>.` 为前缀的唯一文件，只把 `<KEY>_FILE` 路径传给任务，避免明文进入任务配置和运行快照。删除签到任务不会自动删除对应 secret 文件；不再使用时手动删除 `.secrets/<plugin>/`。`TICKD_CHECKIN_DIR` 默认 `./checkins`，生产 Compose 使用 `/data/jobs/checkins`。插件目录是宿主机可信文件，不会通过 API 上传。
+`fields[].key` 会作为任务环境变量传给插件；支持 `text`、`password`、`textarea`、`select`（含 `options`/`default`）和 `checkbox`（`default` 为 `true`/`false`）；`secret: true` 的字段在 Web UI/API 中脱敏。`file: true`（必须同时 `secret: true`）会把值写入 `TICKD_CHECKIN_DIR/.secrets/<plugin>/` 下以 `<key>.` 为前缀的唯一文件，只把 `<KEY>_FILE` 路径传给任务，避免明文进入任务配置和运行快照。删除签到任务不会自动删除对应 secret 文件；不再使用时手动删除 `.secrets/<plugin>/`。`TICKD_CHECKIN_DIR` 默认 `./checkins`，生产 Compose 使用 `/data/jobs/checkins`。插件目录是宿主机可信文件，不会通过 API 上传。
 
 ## 部署到 tickd
 

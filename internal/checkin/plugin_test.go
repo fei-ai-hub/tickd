@@ -193,3 +193,101 @@ func TestRepositoryV2exPlugin(t *testing.T) {
 		t.Fatal("empty command")
 	}
 }
+
+func TestLoadTypedFields(t *testing.T) {
+	root := t.TempDir()
+	writePlugin(t, root, "typed", `{
+		"id": "typed", "name": "Typed", "entry": "checkin.py",
+		"schedule": {"cron": "0 9 * * *"},
+		"fields": [
+			{
+				"key": "MODE", "label": "Mode", "type": "select", "default": "a",
+				"options": [
+					{"value": "a", "label": "Option A"},
+					{"value": "b", "label": "Option B"}
+				]
+			},
+			{"key": "ENABLED", "label": "Enabled", "type": "checkbox", "default": "TRUE"},
+			{"key": "NOTE", "label": "Note", "default": "hello"}
+		]
+	}`)
+	plugins, err := Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plugins) != 1 || len(plugins[0].Fields) != 3 {
+		t.Fatalf("plugins = %+v", plugins)
+	}
+	fields := plugins[0].Fields
+	if fields[0].Type != "select" || fields[0].Default != "a" || len(fields[0].Options) != 2 ||
+		fields[0].Options[0].Value != "a" || fields[0].Options[0].Label != "Option A" ||
+		fields[0].Options[1].Value != "b" {
+		t.Fatalf("select field = %+v", fields[0])
+	}
+	if fields[1].Type != "checkbox" || fields[1].Default != "true" || len(fields[1].Options) != 0 {
+		t.Fatalf("checkbox field = %+v", fields[1])
+	}
+	if fields[2].Type != "text" || fields[2].Default != "hello" {
+		t.Fatalf("text field = %+v", fields[2])
+	}
+}
+
+func TestRejectsInvalidTypedFields(t *testing.T) {
+	cases := []struct {
+		name   string
+		fields string
+	}{
+		{name: "select without options", fields: `[{"key":"MODE","label":"Mode","type":"select"}]`},
+		{name: "select duplicate option", fields: `[{"key":"MODE","label":"Mode","type":"select","options":[{"value":"a","label":"A"},{"value":"a","label":"A2"}]}]`},
+		{name: "select empty option value", fields: `[{"key":"MODE","label":"Mode","type":"select","options":[{"value":" ","label":"A"}]}]`},
+		{name: "select empty option label", fields: `[{"key":"MODE","label":"Mode","type":"select","options":[{"value":"a","label":" "}]}]`},
+		{name: "select default not in options", fields: `[{"key":"MODE","label":"Mode","type":"select","default":"c","options":[{"value":"a","label":"A"}]}]`},
+		{name: "options on text", fields: `[{"key":"MODE","label":"Mode","options":[{"value":"a","label":"A"}]}]`},
+		{name: "checkbox options", fields: `[{"key":"FLAG","label":"Flag","type":"checkbox","options":[{"value":"true","label":"Yes"}]}]`},
+		{name: "checkbox invalid default", fields: `[{"key":"FLAG","label":"Flag","type":"checkbox","default":"yes"}]`},
+		{name: "secret select rejected", fields: `[{"key":"MODE","label":"Mode","type":"select","secret":true,"options":[{"value":"a","label":"A"}]}]`},
+		{name: "secret checkbox rejected", fields: `[{"key":"FLAG","label":"Flag","type":"checkbox","secret":true}]`},
+		{name: "secret default rejected", fields: `[{"key":"TOKEN","label":"Token","type":"password","secret":true,"default":"x"}]`},
+		{name: "default with nul", fields: `[{"key":"NOTE","label":"Note","default":"a\u0000b"}]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writePlugin(t, root, "bad", `{
+				"id": "bad", "name": "Bad", "entry": "checkin.py",
+				"schedule": {"cron": "0 9 * * *"},
+				"fields": `+tc.fields+`
+			}`)
+			if _, err := Load(root); err == nil {
+				t.Fatal("expected manifest validation error")
+			}
+		})
+	}
+}
+
+func TestRepositoryNodeSeekPluginTypedFields(t *testing.T) {
+	plugins, err := Load("../../checkins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plugin, ok := Find(plugins, "nodeseek")
+	if !ok {
+		t.Fatal("nodeseek plugin not found")
+	}
+	var random *Field
+	for i := range plugin.Fields {
+		if plugin.Fields[i].Key == "NODESEEK_RANDOM" {
+			random = &plugin.Fields[i]
+			break
+		}
+	}
+	if random == nil {
+		t.Fatal("NODESEEK_RANDOM field not found")
+	}
+	if random.Type != "select" || random.Default != "true" || len(random.Options) != 2 {
+		t.Fatalf("NODESEEK_RANDOM = %+v", *random)
+	}
+	if random.Options[0].Value != "true" || random.Options[1].Value != "false" {
+		t.Fatalf("NODESEEK_RANDOM options = %+v", random.Options)
+	}
+}

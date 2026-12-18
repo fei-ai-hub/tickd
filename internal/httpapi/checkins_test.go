@@ -154,3 +154,76 @@ func TestCheckinEndpoints(t *testing.T) {
 		t.Fatalf("operator run status = %d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestCheckinTypedFieldDTOAndValidation(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "typed")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "checkin.py"), []byte("print('{}')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+		"id": "typed", "name": "Typed", "entry": "checkin.py", "timeout_seconds": 10,
+		"schedule": {"cron": "0 9 * * *"},
+		"fields": [
+			{
+				"key": "MODE", "label": "Mode", "type": "select", "default": "a",
+				"options": [{"value": "a", "label": "A"}, {"value": "b", "label": "B"}]
+			},
+			{"key": "ENABLED", "label": "Enabled", "type": "checkbox", "default": "true"}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	router, _ := newTestRouter(t, func(cfg *config.Config) {
+		cfg.CheckinDir = root
+	})
+	rec := doJSON(t, router, http.MethodGet, "/api/v1/checkins", testAdminKey, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Items []struct {
+			ID     string `json:"id"`
+			Fields []struct {
+				Key     string `json:"key"`
+				Type    string `json:"type"`
+				Default string `json:"default"`
+				Options []struct {
+					Value string `json:"value"`
+					Label string `json:"label"`
+				} `json:"options"`
+			} `json:"fields"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Items) != 1 || payload.Items[0].ID != "typed" || len(payload.Items[0].Fields) != 2 {
+		t.Fatalf("payload = %+v", payload)
+	}
+	mode := payload.Items[0].Fields[0]
+	if mode.Type != "select" || mode.Default != "a" || len(mode.Options) != 2 ||
+		mode.Options[0].Value != "a" || mode.Options[0].Label != "A" ||
+		mode.Options[1].Value != "b" || mode.Options[1].Label != "B" {
+		t.Fatalf("mode field = %+v", mode)
+	}
+	flag := payload.Items[0].Fields[1]
+	if flag.Type != "checkbox" || flag.Default != "true" || len(flag.Options) != 0 {
+		t.Fatalf("checkbox field = %+v", flag)
+	}
+
+	rec = doJSON(t, router, http.MethodPut, "/api/v1/checkins/typed", testAdminKey, map[string]any{
+		"values": map[string]string{"MODE": "invalid", "ENABLED": "false"},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid select status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	errResp := decodeErrorResponseBody(t, rec.Body.Bytes())
+	if errResp.Error.Code != "invalid_request" || errResp.Error.Field != "values.MODE" {
+		t.Fatalf("invalid select error = %+v", errResp.Error)
+	}
+}

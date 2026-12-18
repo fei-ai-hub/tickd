@@ -165,7 +165,12 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 ```
 
 - `fields[].key` 会作为 Shell 任务的环境变量名传给插件，不能以 `TICKD_` 开头。
-- `type` 支持 `text`、`password`、`textarea`。
+- `type` 支持 `text`、`password`、`textarea`、`select`、`checkbox`：
+  - `select` 声明 `options: [{"value":"...","label":"..."}]`（1~100 项，value 不重复）和可选 `default`；保存值必须是允许项之一。
+  - `checkbox` 可选 `default: "true"|"false"`（默认 `"false"`）；UI 提交 `"true"`/`"false"`，保存为小写字符串。
+  - 非 secret/file 字段可声明 `default`；字段为空时使用默认值，`required` 最终仍不能为空（checkbox 必填要求为 `"true"`）。
+  - `options` 仅用于 `select`；`secret` 仅适用于 `text`/`password`/`textarea`，secret 字段禁止 `default`；非法 manifest 会被列入 `warnings`。
+- 签到字段 DTO 返回 `default` 和 `options`（仅 select 返回 options）；保存非法枚举或布尔值返回 `400 invalid_request`，字段路径为 `values.<key>`。
 - `secret: true` 的字段在 API 响应中替换为 `***`；保存时发送空字符串或 `***` 会保留已保存的值。
 - `file: true`（必须同时 `secret: true`）表示值写入 `TICKD_CHECKIN_DIR/.secrets/<plugin>/` 下以 `<key>.` 为前缀的唯一文件（目录 `0700`、文件 `0600`），任务环境变量为 `<key>_FILE` 路径，不把明文写入任务配置或运行快照。V2EX、NodeSeek 脚本分别通过 `V2EX_COOKIE_FILE`、`NODESEEK_COOKIE_FILE` 读取。
 - 保存插件配置会在 tickd 中创建或更新名为 `checkin-<id>` 的 Shell 任务，并通过 `checkin_sites` 映射表按任务 ID 关联插件；任务重命名不会导致签到页失联。调度来自插件 manifest，任务之后也可在任务页面查看和管理。

@@ -1,0 +1,34 @@
+{
+  "id": "ui-fixture",
+  "name": "UI Fixture",
+  "description": "UI E2E typed fields fixture",
+  "entry": "checkin.py",
+  "interpreter": "python3",
+  "args": ["--json"],
+  "timeout_seconds": 10,
+  "schedule": {"cron": "0 9 * * *", "timezone": "UTC"},
+  "fields": [
+    {
+      "key": "MODE",
+      "label": "Mode",
+      "type": "select",
+      "default": "a",
+      "options": [
+        {"value": "a", "label": "Option A"},
+        {"value": "b", "label": "Option B"}
+      ]
+    },
+    {
+      "key": "ENABLED",
+      "label": "Enabled",
+      "type": "checkbox",
+      "default": "true"
+    },
+    {
+      "key": "NOTE",
+      "label": "Note",
+      "type": "text",
+      "default": "default-note"
+    }
+  ]
+}

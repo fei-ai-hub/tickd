@@ -204,6 +204,7 @@ tbody tr:hover { background: #fafcff; }
 .checkin-form { display: flex; flex-direction: column; gap: 14px; padding: 16px 18px; }
 .checkin-fields { display: grid; gap: 12px; }
 .checkin-form textarea { min-height: 88px; }
+.checkin-form input[type="checkbox"].checkin-checkbox { width: auto; margin-top: 2px; }
 .checkin-help { color: var(--muted); font-size: 12px; margin-top: 4px; }
 .checkin-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .checkin-status { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }

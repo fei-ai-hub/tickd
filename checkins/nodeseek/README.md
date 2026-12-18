@@ -87,7 +87,8 @@ TICKD_CHECKIN_DIR=/data/jobs/checkins
 登录 Web UI → **签到** → NodeSeek：
 
 1. 在 `NodeSeek Cookie` 输入框粘贴完整 Cookie。
-2. `随机奖励` 留空即可使用随机奖励；填 `false` 使用固定 5 鸡腿。
+2. 在「签到奖励」下拉框选择 `随机奖励（默认）` 或 `固定 5 鸡腿`。
+3. 可选填写 `User-Agent`；留空使用内置 Chrome UA。
 3. `User-Agent` 留空使用内置 Chrome UA；如果遇到 `high risk action`，可填入复制 Cookie 的浏览器 User-Agent。
 4. 点击“保存并启用”。
 5. 页面会创建/更新 `checkin-nodeseek` 任务，调度来自 `plugin.json`：

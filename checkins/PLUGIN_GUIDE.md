@@ -91,12 +91,22 @@ checkins/<id>/
 |---|---|
 | `key` | 合法环境变量名 `[A-Za-z_][A-Za-z0-9_]*`，不能以 `TICKD_` 开头，不能重复 |
 | `label` | 必填 |
-| `type` | 只支持 `text`、`password`、`textarea`；默认 `text` |
+| `type` | 支持 `text`、`password`、`textarea`、`select`、`checkbox`；默认 `text` |
+| `options` | 仅 `select` 支持；1~100 项，每项 `value`/`label` 必填且 `value` 不重复，各 ≤512 字节 |
+| `default` | 可选默认值；≤4096 字节，不能含 NUL；`secret`/`file` 字段禁止设置 |
 | `help` | ≤2048 字节 |
 | `placeholder` | ≤512 字节 |
-| `secret` | `true` 时 UI/API 显示 `***` |
+| `secret` | `true` 时 UI/API 显示 `***`；仅支持 `text`/`password`/`textarea` |
 | `file` | 必须同时 `secret: true` |
-| `required` | 必填字段不能为空 |
+| `required` | 必填字段不能为空；`checkbox` 必填表示必须为 `true` |
+
+类型与默认值规则：
+
+- `select`：`options` 至少 1 项；`default` 若提供必须等于某个 `option.value`；保存值必须属于 `options`（空值使用 `default`）
+- `checkbox`：`default` 若提供只能是 `"true"` 或 `"false"`，省略时默认 `"false"`；UI 提交 `"true"`/`"false"`，保存时统一为小写字符串并写入环境变量
+- `text`/`password`/`textarea`：保存值为空时使用 `default`
+- 旧插件不写 `type`/`default`/`options` 时行为不变，默认 `type` 为 `text`
+- Web UI 按字段类型自动渲染原生 `<select>` / 复选框 / 文本输入，后端仍执行最终校验；非法值返回 `400 invalid_request`（字段 `values.<key>`）。
 
 manifest 必须是单个 JSON 对象，使用严格 JSON 解码，**不允许未知字段**。多写一个未知字段会导致整个插件被跳过，并在 API 的 `warnings` 中返回错误。
 
@@ -105,7 +115,7 @@ manifest 必须是单个 JSON 对象，使用严格 JSON 解码，**不允许未
 - `secret: true`：页面和 API 显示 `***`；再次保存时发送空字符串或 `***` 会保留原值。
 - `file: true`（必须同时 `secret: true`）：值写入 `TICKD_CHECKIN_DIR/.secrets/<plugin>/` 下以 `<key>.` 为前缀的唯一文件（目录 `0700`、文件 `0600`）；任务环境变量 `<KEY>_FILE` 指向实际文件。重新保存会生成新文件，任务更新成功后再删除旧文件。
 - **Cookie、Token 等凭据一律使用 `secret: true` + `file: true`**。只写 `secret: true` 虽然 API 会脱敏，但明文仍会进入任务配置和运行快照。
-- 非敏感字段（例如 `EXAMPLE_RANDOM`）会作为普通环境变量写入任务配置；留空不会写入，重新保存时会被移除。
+- 非敏感字段（例如 `EXAMPLE_RANDOM`）会作为普通环境变量写入任务配置；留空时按 `default` 回填，没有默认值且非必填时不会写入，重新保存时会被移除。
 - `***` 的保留语义只对 `secret` 字段有效；普通字段填 `***` 会按字面值保存。
 - 删除签到任务不会自动删除 `.secrets/<plugin>/`；不再使用时手动删除。
 - secret 文件内容不会自动追加换行；脚本读取后应 `strip()`。

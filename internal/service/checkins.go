@@ -16,6 +16,12 @@ import (
 	"tickd/internal/store"
 )
 
+// CheckinFieldOption is one selectable option for a select field.
+type CheckinFieldOption struct {
+	Value string
+	Label string
+}
+
 // CheckinField is one custom input exposed by a check-in plugin.
 type CheckinField struct {
 	Key         string
@@ -26,6 +32,8 @@ type CheckinField struct {
 	Required    bool
 	Secret      bool
 	File        bool
+	Default     string
+	Options     []CheckinFieldOption
 }
 
 // CheckinSchedule is the effective schedule of a check-in task.
@@ -210,8 +218,47 @@ func (s *Service) SaveCheckin(ctx context.Context, pluginID string, input Checki
 		if field.Secret && (value == "" || value == "***") {
 			value = existingEnv[field.Key]
 		}
-		if field.Required && value == "" {
-			return nil, invalid("values."+field.Key, field.Label+" is required")
+		switch field.Type {
+		case "checkbox":
+			if value == "" {
+				value = field.Default
+			}
+			if value == "" {
+				value = "false"
+			}
+			value = strings.ToLower(value)
+			if value != "true" && value != "false" {
+				return nil, invalid("values."+field.Key, field.Label+" must be true or false")
+			}
+			if field.Required && value != "true" {
+				return nil, invalid("values."+field.Key, field.Label+" is required")
+			}
+		case "select":
+			if value == "" {
+				value = field.Default
+			}
+			if value != "" {
+				valid := false
+				for _, option := range field.Options {
+					if option.Value == value {
+						valid = true
+						break
+					}
+				}
+				if !valid {
+					return nil, invalid("values."+field.Key, field.Label+" must be one of the allowed options")
+				}
+			}
+			if field.Required && value == "" {
+				return nil, invalid("values."+field.Key, field.Label+" is required")
+			}
+		default:
+			if value == "" {
+				value = field.Default
+			}
+			if field.Required && value == "" {
+				return nil, invalid("values."+field.Key, field.Label+" is required")
+			}
 		}
 		if value != "" {
 			env[field.Key] = value
@@ -352,6 +399,10 @@ func (s *Service) checkinView(ctx context.Context, plugin checkin.Plugin, task *
 		},
 	}
 	for _, field := range plugin.Fields {
+		options := make([]CheckinFieldOption, 0, len(field.Options))
+		for _, option := range field.Options {
+			options = append(options, CheckinFieldOption{Value: option.Value, Label: option.Label})
+		}
 		view.Fields = append(view.Fields, CheckinField{
 			Key:         field.Key,
 			Label:       field.Label,
@@ -361,6 +412,8 @@ func (s *Service) checkinView(ctx context.Context, plugin checkin.Plugin, task *
 			Required:    field.Required,
 			Secret:      field.Secret,
 			File:        field.File,
+			Default:     field.Default,
+			Options:     options,
 		})
 	}
 	if task == nil {

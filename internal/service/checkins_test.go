@@ -432,3 +432,141 @@ func TestCheckinViewUsesTaskSchedule(t *testing.T) {
 		t.Fatalf("task schedule = %+v", task)
 	}
 }
+
+func writeTypedCheckinPlugin(t *testing.T, root string) {
+	t.Helper()
+	dir := filepath.Join(root, "typed")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "checkin.py"), []byte("print('{}')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+		"id": "typed",
+		"name": "Typed Check",
+		"description": "typed fields test",
+		"entry": "checkin.py",
+		"timeout_seconds": 10,
+		"schedule": {"cron": "0 9 * * *", "timezone": "UTC"},
+		"fields": [
+			{
+				"key": "MODE", "label": "Mode", "type": "select", "default": "a",
+				"options": [
+					{"value": "a", "label": "A"},
+					{"value": "b", "label": "B"}
+				]
+			},
+			{"key": "ENABLED", "label": "Enabled", "type": "checkbox", "default": "true"},
+			{"key": "NOTE", "label": "Note", "default": "hello"},
+			{
+				"key": "OPTIONAL_MODE", "label": "Optional mode", "type": "select",
+				"options": [
+					{"value": "x", "label": "X"},
+					{"value": "y", "label": "Y"}
+				]
+			}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCheckinTypedFieldsCatalogAndSave(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newTestService(t)
+	root := t.TempDir()
+	writeTypedCheckinPlugin(t, root)
+	svc.cfg.CheckinDir = root
+
+	views, warnings, err := svc.CheckinCatalog(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(warnings) != 0 || len(views) != 1 || len(views[0].Fields) != 4 {
+		t.Fatalf("catalog = %+v warnings=%v", views, warnings)
+	}
+	fields := views[0].Fields
+	if fields[0].Type != "select" || fields[0].Default != "a" || len(fields[0].Options) != 2 ||
+		fields[0].Options[0].Value != "a" || fields[0].Options[1].Label != "B" {
+		t.Fatalf("select field = %+v", fields[0])
+	}
+	if fields[1].Type != "checkbox" || fields[1].Default != "true" {
+		t.Fatalf("checkbox field = %+v", fields[1])
+	}
+	if fields[2].Default != "hello" {
+		t.Fatalf("text field = %+v", fields[2])
+	}
+	if fields[3].Default != "" || len(fields[3].Options) != 2 {
+		t.Fatalf("optional select field = %+v", fields[3])
+	}
+
+	view, err := svc.SaveCheckin(ctx, "typed", CheckinSaveInput{Values: map[string]string{
+		"MODE":          "b",
+		"ENABLED":       "false",
+		"NOTE":          "custom",
+		"OPTIONAL_MODE": "x",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Values["MODE"] != "b" || view.Values["ENABLED"] != "false" ||
+		view.Values["NOTE"] != "custom" || view.Values["OPTIONAL_MODE"] != "x" {
+		t.Fatalf("saved values = %+v", view.Values)
+	}
+	env := checkinTaskEnv(t, svc, view.TaskID)
+	if env["MODE"] != "b" || env["ENABLED"] != "false" || env["NOTE"] != "custom" || env["OPTIONAL_MODE"] != "x" {
+		t.Fatalf("saved env = %+v", env)
+	}
+
+	// Empty/missing values fall back to manifest defaults.
+	view, err = svc.SaveCheckin(ctx, "typed", CheckinSaveInput{Values: map[string]string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env = checkinTaskEnv(t, svc, view.TaskID)
+	if env["MODE"] != "a" || env["ENABLED"] != "true" || env["NOTE"] != "hello" {
+		t.Fatalf("default env = %+v", env)
+	}
+	if _, ok := env["OPTIONAL_MODE"]; ok {
+		t.Fatalf("optional select without default should stay empty: %+v", env)
+	}
+}
+
+func checkinTaskEnv(t *testing.T, svc *Service, taskID string) map[string]string {
+	t.Helper()
+	task, err := svc.GetTask(context.Background(), taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := executor.ParseConfig(task.Type, task.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parsed.(executor.ShellConfig).Env
+}
+
+func TestCheckinTypedFieldValidation(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newTestService(t)
+	root := t.TempDir()
+	writeTypedCheckinPlugin(t, root)
+	svc.cfg.CheckinDir = root
+
+	_, err := svc.SaveCheckin(ctx, "typed", CheckinSaveInput{Values: map[string]string{
+		"MODE": "invalid",
+	}})
+	requireInvalidField(t, err, "values.MODE")
+	_, err = svc.SaveCheckin(ctx, "typed", CheckinSaveInput{Values: map[string]string{
+		"ENABLED": "yes",
+	}})
+	requireInvalidField(t, err, "values.ENABLED")
+	views, _, err := svc.CheckinCatalog(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(views) != 1 || views[0].Configured {
+		t.Fatalf("invalid save should not configure plugin: %+v", views)
+	}
+}

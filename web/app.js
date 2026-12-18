@@ -1094,23 +1094,51 @@
       wrap.appendChild(label);
 
       const savedSecret = !!field.secret && plugin.values && plugin.values[field.key] === '***';
+      const savedValue = !savedSecret && plugin.values && Object.prototype.hasOwnProperty.call(plugin.values, field.key)
+        ? String(plugin.values[field.key] ?? '')
+        : '';
+      const defaultValue = field.default || '';
       let input;
-      if (field.type === 'textarea') {
+      if (field.type === 'select') {
+        input = document.createElement('select');
+        if (!defaultValue) {
+          input.appendChild(new Option(field.required ? '请选择' : '未选择', ''));
+        }
+        for (const option of field.options || []) {
+          input.appendChild(new Option(option.label || option.value, option.value));
+        }
+        input.value = savedValue || defaultValue;
+        if (savedValue && input.value !== savedValue) {
+          input.appendChild(new Option(`${savedValue}（当前不可用）`, savedValue));
+          input.value = savedValue;
+        }
+        input.required = !!field.required && !savedSecret;
+        input.disabled = false;
+      } else if (field.type === 'checkbox') {
+        input = document.createElement('input');
+        input.type = 'checkbox';
+        input.className = 'checkin-checkbox';
+        const effective = savedValue !== '' ? savedValue : (defaultValue || 'false');
+        input.checked = effective.toLowerCase() === 'true';
+        input.required = !!field.required;
+      } else if (field.type === 'textarea') {
         input = document.createElement('textarea');
         input.rows = 3;
         input.spellcheck = false;
-        input.value = savedSecret ? '' : (plugin.values && plugin.values[field.key] || '');
+        input.value = savedSecret ? '' : (savedValue !== '' ? savedValue : defaultValue);
         input.placeholder = savedSecret ? '已保存，留空保持不变' : (field.placeholder || '');
       } else {
         input = document.createElement('input');
         input.type = field.secret || field.type === 'password' ? 'password' : 'text';
-        input.value = savedSecret ? '' : (plugin.values && plugin.values[field.key] || '');
-        input.placeholder = savedSecret ? '已保存，留空保持不变' : (field.placeholder || '');
+        input.value = savedSecret ? '' : (savedValue !== '' ? savedValue : defaultValue);
+        input.placeholder = savedSecret ? '已保存，留空保持不变' : (field.placeholder || (savedSecret ? '' : defaultValue));
         input.autocomplete = field.secret ? 'new-password' : 'off';
       }
       input.id = id;
       input.name = field.key;
-      input.required = !!field.required && !savedSecret;
+      if (field.type !== 'select' && field.type !== 'checkbox') {
+        input.required = !!field.required && !savedSecret;
+      }
       wrap.appendChild(input);
       if (field.help) wrap.appendChild(el('div', 'checkin-help', field.help));
       if (savedSecret) wrap.appendChild(el('div', 'checkin-help', '已保存；留空保持不变。'));
@@ -1147,7 +1175,13 @@
       const values = {};
       for (const field of plugin.fields || []) {
         const node = form.elements.namedItem(field.key);
-        values[field.key] = node ? node.value : '';
+        if (!node) {
+          values[field.key] = '';
+        } else if (field.type === 'checkbox') {
+          values[field.key] = node.checked ? 'true' : 'false';
+        } else {
+          values[field.key] = node.value;
+        }
       }
       save.disabled = true;
       try {
