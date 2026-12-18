@@ -63,3 +63,40 @@ func TestDeleteTaskCleansAutoWorkdirButKeepsExplicitWorkdir(t *testing.T) {
 		t.Fatalf("explicit custom workdir was removed: %v", err)
 	}
 }
+
+func TestDeleteTaskPreservesExplicitWorkdirNestedUnderAutoDir(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newTestService(t)
+	input := shellTaskInput()
+	input.Name = "nested-custom-workdir-task"
+	task, err := svc.CreateTask(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	autoDir, err := executor.TaskWorkdir(svc.cfg.WorkDir, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nestedDir := filepath.Join(autoDir, "explicit", "nested")
+	if err := os.MkdirAll(nestedDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	nestedFile := filepath.Join(nestedDir, "keep.txt")
+	if err := os.WriteFile(nestedFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(executor.ShellConfig{Command: "true", Workdir: nestedDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawConfig := json.RawMessage(raw)
+	if _, err := svc.UpdateTask(ctx, task.ID, UpdateTaskInput{Config: &rawConfig}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DeleteTask(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(nestedFile); err != nil {
+		t.Fatalf("explicit workdir nested under auto dir was removed: %v", err)
+	}
+}

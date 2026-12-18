@@ -73,6 +73,31 @@ func TestShellExecutorDefaultWorkdirIsPerTask(t *testing.T) {
 	}
 }
 
+func TestShellExecutorExplicitWorkdirOverride(t *testing.T) {
+	root := t.TempDir()
+	exec := &ShellExecutor{WorkdirRoot: root}
+	custom := filepath.Join(root, "custom", "nested")
+	snap := snapshotFor(t, model.TaskTypeShell, ShellConfig{
+		Command: "pwd; printf custom > marker.txt",
+		Workdir: custom,
+	})
+	snap.TaskID = "task-explicit"
+	var log bytes.Buffer
+	result := exec.Execute(context.Background(), snap, &log)
+	if result.Err != nil {
+		t.Fatalf("execute: %v (log=%q)", result.Err, log.String())
+	}
+	if !strings.Contains(log.String(), "workdir="+custom) || !strings.Contains(log.String(), custom+"\n") {
+		t.Fatalf("log = %q, want explicit workdir %q", log.String(), custom)
+	}
+	if _, err := os.Stat(filepath.Join(custom, "marker.txt")); err != nil {
+		t.Fatalf("marker not in explicit workdir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "tasks", snap.TaskID)); !os.IsNotExist(err) {
+		t.Fatalf("default task workdir should not be used: err=%v", err)
+	}
+}
+
 func TestShellExecutorLegacyRootWorkdirUsesTaskDir(t *testing.T) {
 	root := t.TempDir()
 	exec := &ShellExecutor{WorkdirRoot: root}

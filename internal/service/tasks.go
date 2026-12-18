@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -215,6 +216,10 @@ func (s *Service) ListTasks(ctx context.Context, filter store.TaskFilter) (store
 
 // DeleteTask soft-deletes a task and cancels its queued runs.
 func (s *Service) DeleteTask(ctx context.Context, id string) error {
+	current, err := s.store.GetTask(ctx, id)
+	if err != nil {
+		return err
+	}
 	now := s.clock.Now().UTC()
 	paths, err := s.store.SoftDeleteTask(ctx, id, now)
 	if err != nil {
@@ -225,14 +230,53 @@ func (s *Service) DeleteTask(ctx context.Context, id string) error {
 			s.logger.Warn("remove run log", "path", path, "error", err)
 		}
 	}
-	if workdir, err := executor.TaskWorkdir(s.cfg.WorkDir, id); err != nil {
-		s.logger.Warn("resolve task workdir for cleanup", "task_id", id, "error", err)
-	} else if err := os.RemoveAll(workdir); err != nil {
-		s.logger.Warn("remove task workdir", "task_id", id, "workdir", workdir, "error", err)
+	if current.Type == model.TaskTypeShell {
+		if workdir, err := executor.TaskWorkdir(s.cfg.WorkDir, id); err != nil {
+			s.logger.Warn("resolve task workdir for cleanup", "task_id", id, "error", err)
+		} else if !s.canCleanAutoWorkdir(current, workdir) {
+			s.logger.Info("skip removing task workdir with explicit custom config",
+				"task_id", id, "workdir", workdir)
+		} else if err := os.RemoveAll(workdir); err != nil {
+			s.logger.Warn("remove task workdir", "task_id", id, "workdir", workdir, "error", err)
+		}
 	}
 	s.logger.Info("task deleted", "task_id", id, "removed_logs", len(paths))
 	s.wakeDispatcher()
 	return nil
+}
+
+// canCleanAutoWorkdir reports whether the task's auto workdir is not covered
+// by an explicit custom workdir override. It defaults to false when config
+// cannot be safely inspected so deletion never removes unknown custom data.
+func (s *Service) canCleanAutoWorkdir(task *model.Task, autoDir string) bool {
+	if task == nil || task.Type != model.TaskTypeShell {
+		return false
+	}
+	parsed, err := executor.ParseConfig(task.Type, task.Config)
+	if err != nil {
+		s.logger.Warn("parse task config for workdir cleanup", "task_id", task.ID, "error", err)
+		return false
+	}
+	shell, ok := parsed.(executor.ShellConfig)
+	if !ok {
+		return false
+	}
+	root := filepath.Clean(s.cfg.WorkDir)
+	if shell.Workdir == "" || filepath.Clean(shell.Workdir) == root {
+		return true
+	}
+	custom := filepath.Clean(shell.Workdir)
+	if !filepath.IsAbs(custom) {
+		return false
+	}
+	rel, err := filepath.Rel(autoDir, custom)
+	if err != nil {
+		return false
+	}
+	if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+		return false
+	}
+	return true
 }
 
 // PauseTask stops future scheduled runs and skips queued runs.

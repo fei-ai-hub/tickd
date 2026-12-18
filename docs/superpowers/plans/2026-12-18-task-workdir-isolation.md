@@ -1,6 +1,6 @@
 # 任务级独立工作目录 Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** 每个 Shell 任务默认使用 `<TICKD_WORK_DIR>/tasks/<task-id>` 独立持久工作目录。
 
@@ -37,10 +37,10 @@
 - `TaskWorkdir(workdirRoot, taskID string) (string, error)`
 - `resolveShellWorkdir(workdirRoot string, snapshot model.RunSnapshot, cfg ShellConfig) (string, error)`
 
-- [ ] Write failing executor tests for different-task isolation, same-task persistence, legacy root mapping, explicit subdir, unsafe TaskID.
-- [ ] Run `go test ./internal/executor -run TestShellExecutor.*Workdir -count=1` and observe RED.
-- [ ] Implement `TaskWorkdir` and `resolveShellWorkdir`; use in `ShellExecutor.Execute`.
-- [ ] Re-run targeted tests GREEN.
+- [x] Write failing executor tests for different-task isolation, same-task persistence, legacy root mapping, explicit subdir, unsafe TaskID.
+- [x] Run `go test ./internal/executor -run TestShellExecutor.*Workdir -count=1` and observe RED.
+- [x] Implement `TaskWorkdir` and `resolveShellWorkdir`; use in `ShellExecutor.Execute`.
+- [x] Re-run targeted tests GREEN.
 
 ### Task 2: Checkin 生成器与删除任务清理
 
@@ -50,11 +50,11 @@
 - Test: `internal/service/checkins_test.go`
 - Test: `internal/service/service_test.go` or new `internal/service/workdir_test.go`
 
-- [ ] Add failing test asserting generated checkin shell config has empty `workdir`.
-- [ ] Change checkin config generation to omit `workdir`.
-- [ ] Add failing test that deleting task removes auto task workdir but preserves explicit custom dir.
-- [ ] Update `DeleteTask` to remove auto workdir with warning on failure.
-- [ ] Run targeted service tests GREEN.
+- [x] Add failing test asserting generated checkin shell config has empty `workdir`.
+- [x] Change checkin config generation to omit `workdir`.
+- [x] Add failing test that deleting task removes auto task workdir but preserves explicit custom dir.
+- [x] Update `DeleteTask` to remove auto workdir with warning on failure.
+- [x] Run targeted service tests GREEN.
 
 ### Task 3: Docs and full verification
 
@@ -63,6 +63,6 @@
 - Modify: `docs/api.md`
 - Modify: `docs/design.md`
 
-- [ ] Document default `<TICKD_WORK_DIR>/tasks/<task-id>`, legacy root mapping, explicit subdir override, deletion cleanup, checkin behavior.
-- [ ] Run `make check`, `make test-race`, `make test-e2e`, `python3 scripts/check_release_version.py --version v0.7.0`, `git diff --check`.
-- [ ] Commit, request code review, merge to `main`, push, verify CI.
+- [x] Document default `<TICKD_WORK_DIR>/tasks/<task-id>`, legacy root mapping, explicit subdir override, deletion cleanup, checkin behavior.
+- [x] Run `make check`, `make test-race`, `make test-e2e`, `python3 scripts/check_release_version.py --version v0.7.0`, `git diff --check`.
+- [x] Commit, request code review, merge to `main`, push, verify CI.
