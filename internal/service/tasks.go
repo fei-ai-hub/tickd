@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -223,6 +224,11 @@ func (s *Service) DeleteTask(ctx context.Context, id string) error {
 		if err := logfile.Remove(s.cfg.LogDir, path); err != nil {
 			s.logger.Warn("remove run log", "path", path, "error", err)
 		}
+	}
+	if workdir, err := executor.TaskWorkdir(s.cfg.WorkDir, id); err != nil {
+		s.logger.Warn("resolve task workdir for cleanup", "task_id", id, "error", err)
+	} else if err := os.RemoveAll(workdir); err != nil {
+		s.logger.Warn("remove task workdir", "task_id", id, "workdir", workdir, "error", err)
 	}
 	s.logger.Info("task deleted", "task_id", id, "removed_logs", len(paths))
 	s.wakeDispatcher()

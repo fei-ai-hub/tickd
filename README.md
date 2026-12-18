@@ -228,6 +228,7 @@ API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权�
 | `TICKD_DEFAULT_TIMEOUT` | `300s` | 默认单次超时 |
 | `TICKD_MAX_TIMEOUT` | `3600s` | 单次超时硬上限 |
 | `TICKD_HTTP_ADDR` | `127.0.0.1:8080` | HTTP 监听地址；Compose 内为 `:8080` |
+| `TICKD_WORK_DIR` | `./data/work` | 任务工作目录根；每个 Shell 任务默认使用 `<TICKD_WORK_DIR>/tasks/<task_id>`（Compose 使用 `/data/work`） |
 | `TICKD_CHECKIN_DIR` | `./checkins` | 签到插件目录；Compose 内为 `/data/jobs/checkins` |
 | `TICKD_RETENTION_DAYS` | `30` | 运行记录保留天数；`0` 仅按每任务上限清理 |
 | `TICKD_ALERT_WEBHOOK_URL` | 空 | 通用告警 Webhook；非 loopback 地址默认必须使用 HTTPS；notify-hub 在 Web UI「告警设置」中配置 |
@@ -237,6 +238,8 @@ API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权�
 | `TICKD_AUTH_FAILURE_LIMIT` | `10` | 每 IP 每分钟认证失败上限 |
 
 完整列表和语义见设计文档。Web UI 环境密码只作为初始/重置密码；不设置某个角色的密码会禁用该角色的密码登录（API Key 不受影响）。
+
+Shell 任务默认在独立持久目录 `<TICKD_WORK_DIR>/tasks/<task_id>` 执行，同一任务的所有运行和重试共享该目录，不同任务互相隔离；目录不存在时自动创建。任务配置显式把 `workdir` 设为 `TICKD_WORK_DIR` 根目录时按任务默认目录处理（兼容旧配置），显式指向根目录内其他子目录时按自定义目录执行。删除任务会同时删除其自动分配的任务工作目录，显式自定义子目录保留。
 
 ## 配置 notify-hub 告警
 

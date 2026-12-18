@@ -199,6 +199,36 @@ func ensureWithin(root, path string) error {
 	return nil
 }
 
+// TaskWorkdir returns the default persistent working directory for a task.
+func TaskWorkdir(workdirRoot, taskID string) (string, error) {
+	if taskID == "" || taskID == "." || taskID == ".." || strings.ContainsAny(taskID, `/\`) {
+		return "", fmt.Errorf("invalid task id %q for workdir", taskID)
+	}
+	root := filepath.Clean(workdirRoot)
+	workdir := filepath.Join(root, "tasks", taskID)
+	if err := ensureWithin(root, workdir); err != nil {
+		return "", err
+	}
+	return workdir, nil
+}
+
+// resolveShellWorkdir selects a task-specific default for empty or legacy root
+// workdirs, while preserving explicit subdirectories inside the workdir root.
+func resolveShellWorkdir(workdirRoot string, snapshot model.RunSnapshot, cfg ShellConfig) (string, error) {
+	root := filepath.Clean(workdirRoot)
+	if cfg.Workdir != "" && filepath.Clean(cfg.Workdir) != root {
+		workdir := filepath.Clean(cfg.Workdir)
+		if !filepath.IsAbs(workdir) {
+			return "", fmt.Errorf("workdir must be an absolute path")
+		}
+		if err := ensureWithin(root, workdir); err != nil {
+			return "", err
+		}
+		return workdir, nil
+	}
+	return TaskWorkdir(root, snapshot.TaskID)
+}
+
 func decodeStrict(raw json.RawMessage, dst any) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()

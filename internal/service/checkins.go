@@ -241,7 +241,6 @@ func (s *Service) SaveCheckin(ctx context.Context, pluginID string, input Checki
 
 	configJSON, err := json.Marshal(executor.ShellConfig{
 		Command: plugin.Command(),
-		Workdir: s.cfg.WorkDir,
 		Shell:   "/bin/sh",
 		Env:     env,
 	})

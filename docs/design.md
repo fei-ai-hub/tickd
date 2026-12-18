@@ -330,7 +330,6 @@ for {
 ```json
 {
   "command": "./backup.sh --full",
-  "workdir": "/data/work",
   "env": {
     "MODE": "full",
     "API_TOKEN": "${ENV:BACKUP_API_TOKEN}"
@@ -343,7 +342,7 @@ for {
 
 - 使用 `<shell> -lc <command>` 执行，默认 `/bin/sh`，可配置为 `/bin/bash`。
 - 合并任务 env 与进程 env；任务 env 优先。
-- 工作目录默认 `/data/work`，必须位于 `TICKD_WORK_DIR` 之下；不存在的子目录在执行前自动创建。`TICKD_WORK_DIR` 本身由服务启动时创建。
+- 工作目录：每个任务默认使用独立持久目录 `<TICKD_WORK_DIR>/tasks/<task-id>`，同一任务的所有运行和重试共享该目录，不同任务互相隔离；目录不存在时在执行前自动创建（权限 0750）。`config.workdir` 为空或规范化为 `TICKD_WORK_DIR` 根目录时使用任务默认目录（兼容旧任务的 `/data/work` 配置）；显式指定根目录内其他子目录时按该子目录执行，调用方需自行避免多个任务共用。工作目录必须位于 `TICKD_WORK_DIR` 下，且任务 ID 不允许为空、`.`、`..` 或包含路径分隔符。`TICKD_WORK_DIR` 本身由服务启动时创建。
 - 使用独立进程组：`SysProcAttr.Setpgid = true`。
 - 超时或取消时先向整个进程组发送 `SIGTERM`，宽限 5 秒后发送 `SIGKILL`。
 - stdout 和 stderr 合并写入运行日志文件。
@@ -450,7 +449,7 @@ Maintenance 每小时执行一次：
 - 先删除数据库记录，再删除日志文件；文件删除失败由孤儿清理兜底。
 - 启动时做一次孤儿日志清理。
 - 清理操作记录日志和指标，单次删除分批进行，避免长事务阻塞调度。
-- 删除任务时在同一事务中删除该任务的全部 `task_runs` 记录并清理 `checkin_sites` 映射，事务提交后删除对应日志文件；存在 `running` 运行时返回 `409 conflict`，不修改任务、运行记录或日志。
+- 删除任务时在同一事务中删除该任务的全部 `task_runs` 记录并清理 `checkin_sites` 映射，事务提交后删除对应日志文件和自动任务工作目录 `<TICKD_WORK_DIR>/tasks/<task-id>`（显式自定义子目录不自动删除）；存在 `running` 运行时返回 `409 conflict`，不修改任务、运行记录或日志。
 
 ### 6.11 Webhook 与 notify-hub 告警
 
@@ -834,7 +833,6 @@ Web UI 使用独立的用户名/密码登录：
   },
   "config": {
     "command": "./backup.sh --full",
-    "workdir": "/data/work",
     "env": {
       "MODE": "full"
     }
@@ -928,7 +926,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 | `TICKD_HTTP_ADDR` | `127.0.0.1:8080` | HTTP 监听地址；Compose/Dockerfile 显式设为 `:8080` |
 | `TICKD_DB_PATH` | `./data/tickd.db` | SQLite 路径（Compose 使用 `/data/tickd.db`） |
 | `TICKD_LOG_DIR` | `./data/logs` | 运行日志目录（Compose 使用 `/data/logs`） |
-| `TICKD_WORK_DIR` | `./data/work` | 任务工作目录根，也是默认工作目录（Compose 使用 `/data/work`） |
+| `TICKD_WORK_DIR` | `./data/work` | 任务工作目录根；每个 Shell 任务默认使用 `<TICKD_WORK_DIR>/tasks/<task-id>`（Compose 使用 `/data/work`） |
 | `TICKD_CHECKIN_DIR` | `./checkins` | 签到插件目录，每个站点一个子目录（Compose 使用 `/data/jobs/checkins`） |
 | `TICKD_SECRET_KEY` | 与 `_FILE` 二选一且必填 | 32 字节主密钥（64 位十六进制或标准/base64url/raw base64 编码），用于加密存储 notify-hub 发送密钥；启动后从进程环境清除，不写入数据库、日志或 compose；升级到该功能前必须配置 |
 | `TICKD_SECRET_KEY_FILE` | 与 `TICKD_SECRET_KEY` 二选一且必填 | 主密钥文件，推荐 Docker Secret 或 600 权限文件；与数据库备份分开保管，丢失后需重新录入发送密钥 |

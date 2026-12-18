@@ -85,6 +85,9 @@ func TestCheckinCatalogSaveAndMaskSecret(t *testing.T) {
 	if !strings.Contains(shell.Command, "checkin.py") || !strings.Contains(shell.Command, "--json") {
 		t.Fatalf("command = %q", shell.Command)
 	}
+	if shell.Workdir != "" {
+		t.Fatalf("checkin task workdir = %q, want default per-task directory", shell.Workdir)
+	}
 	if task.Idempotent != true || task.ConcurrencyPolicy != model.ConcurrencyForbid {
 		t.Fatalf("task defaults = %+v", task)
 	}

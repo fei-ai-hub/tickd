@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +24,93 @@ func snapshotFor(t *testing.T, taskType model.TaskType, cfg any) model.RunSnapsh
 	if err != nil {
 		t.Fatal(err)
 	}
-	return model.RunSnapshot{TaskType: taskType, Config: data, TimeoutSeconds: 5, MaxAttempts: 1}
+	return model.RunSnapshot{
+		TaskID: "task-test", TaskType: taskType, Config: data, TimeoutSeconds: 5, MaxAttempts: 1,
+	}
+}
+
+func TestShellExecutorDefaultWorkdirIsPerTask(t *testing.T) {
+	root := t.TempDir()
+	exec := &ShellExecutor{WorkdirRoot: root}
+
+	run := func(taskID, command string) string {
+		t.Helper()
+		snap := snapshotFor(t, model.TaskTypeShell, ShellConfig{Command: command})
+		snap.TaskID = taskID
+		var log bytes.Buffer
+		result := exec.Execute(context.Background(), snap, &log)
+		if result.Err != nil {
+			t.Fatalf("execute %s: %v (log=%q)", taskID, result.Err, log.String())
+		}
+		return log.String()
+	}
+
+	logA := run("task-a", "pwd; printf task-a > marker.txt")
+	logB := run("task-b", "pwd; test ! -e marker.txt && printf task-b > marker.txt")
+	wantA := filepath.Join(root, "tasks", "task-a")
+	wantB := filepath.Join(root, "tasks", "task-b")
+	if !strings.Contains(logA, "workdir="+wantA) || !strings.Contains(logA, wantA+"\n") {
+		t.Fatalf("task A log = %q, want workdir and pwd %q", logA, wantA)
+	}
+	if !strings.Contains(logB, "workdir="+wantB) || !strings.Contains(logB, wantB+"\n") {
+		t.Fatalf("task B log = %q, want workdir and pwd %q", logB, wantB)
+	}
+	contentA, err := os.ReadFile(filepath.Join(wantA, "marker.txt"))
+	if err != nil || string(contentA) != "task-a" {
+		t.Fatalf("task A marker = %q err=%v", contentA, err)
+	}
+	contentB, err := os.ReadFile(filepath.Join(wantB, "marker.txt"))
+	if err != nil || string(contentB) != "task-b" {
+		t.Fatalf("task B marker = %q err=%v", contentB, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "marker.txt")); !os.IsNotExist(err) {
+		t.Fatalf("task wrote marker into shared root: err=%v", err)
+	}
+
+	logA2 := run("task-a", "cat marker.txt")
+	if !strings.Contains(logA2, "task-a") {
+		t.Fatalf("same task did not keep workdir contents across runs: %q", logA2)
+	}
+}
+
+func TestShellExecutorLegacyRootWorkdirUsesTaskDir(t *testing.T) {
+	root := t.TempDir()
+	exec := &ShellExecutor{WorkdirRoot: root}
+	snap := snapshotFor(t, model.TaskTypeShell, ShellConfig{
+		Command: "pwd; printf legacy > marker.txt",
+		Workdir: root + string(os.PathSeparator),
+	})
+	snap.TaskID = "task-legacy"
+	var log bytes.Buffer
+	result := exec.Execute(context.Background(), snap, &log)
+	if result.Err != nil {
+		t.Fatalf("execute: %v (log=%q)", result.Err, log.String())
+	}
+	want := filepath.Join(root, "tasks", "task-legacy")
+	if !strings.Contains(log.String(), "workdir="+want) || !strings.Contains(log.String(), want+"\n") {
+		t.Fatalf("log = %q, want task dir %q", log.String(), want)
+	}
+	if _, err := os.Stat(filepath.Join(want, "marker.txt")); err != nil {
+		t.Fatalf("marker not in task dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "marker.txt")); !os.IsNotExist(err) {
+		t.Fatalf("legacy root workdir still wrote shared marker: err=%v", err)
+	}
+}
+
+func TestShellExecutorRejectsInvalidTaskIDForDefaultWorkdir(t *testing.T) {
+	root := t.TempDir()
+	exec := &ShellExecutor{WorkdirRoot: root}
+	for _, taskID := range []string{"", ".", "..", "../escape", "a/b", `a\b`} {
+		t.Run(fmt.Sprintf("%q", taskID), func(t *testing.T) {
+			snap := snapshotFor(t, model.TaskTypeShell, ShellConfig{Command: "true"})
+			snap.TaskID = taskID
+			result := exec.Execute(context.Background(), snap, &bytes.Buffer{})
+			if result.Err == nil || !strings.Contains(result.Err.Error(), "task id") {
+				t.Fatalf("task id %q error = %v, want invalid task id", taskID, result.Err)
+			}
+		})
+	}
 }
 
 func TestShellExecutorSuccessAndEnv(t *testing.T) {

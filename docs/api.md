@@ -264,7 +264,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
   "description": "每日全量备份",
   "type": "shell",
   "schedule": {"kind": "cron", "cron": "0 3 * * *", "timezone": "Asia/Shanghai"},
-  "config": {"command": "./backup.sh --full", "workdir": "/data/work/backup"},
+  "config": {"command": "./backup.sh --full"},
   "timeout_seconds": 1800,
   "max_attempts": 3,
   "retry_backoff_seconds": 60,
@@ -331,7 +331,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 
 `DELETE /api/v1/tasks/{id}`（管理员）
 
-删除任务并同时删除该任务的全部运行记录、运行告警明细和日志文件，返回 `204`。若存在运行中的运行，返回 `409 conflict`，任务、运行记录与日志保持不变，需先取消运行或等待结束后再删除；任务删除后按任务查询运行记录不再返回历史记录。
+删除任务并同时删除该任务的全部运行记录、运行告警明细、日志文件和自动任务工作目录 `<TICKD_WORK_DIR>/tasks/<task-id>`（显式自定义 `workdir` 子目录不删除），返回 `204`。若存在运行中的运行，返回 `409 conflict`，任务、运行记录与日志保持不变，需先取消运行或等待结束后再删除；任务删除后按任务查询运行记录不再返回历史记录。
 
 ### 暂停 / 恢复
 
@@ -357,14 +357,13 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 ```json
 {
   "command": "./backup.sh --full",
-  "workdir": "/data/work/backup",
   "env": {"MODE": "full", "TOKEN": "${ENV:BACKUP_TOKEN}"},
   "shell": "/bin/sh"
 }
 ```
 
 - `command` 必填，通过 `<shell> -lc <command>` 执行。
-- `workdir` 必须在 `TICKD_WORK_DIR` 下；不存在时自动创建。
+- `workdir` 可选：默认使用任务独立持久目录 `<TICKD_WORK_DIR>/tasks/<task_id>`，同一任务所有运行/重试共享该目录，不同任务互相隔离；显式设置为 `TICKD_WORK_DIR` 根目录时按默认任务目录处理（兼容旧任务），设置为根目录内其他子目录时按显式自定义目录执行（调用方自行避免多任务共用）；目录不存在时自动创建。
 - `shell` 默认 `/bin/sh`。
 - 支持 `${ENV:NAME}` 引用进程环境变量；缺失会直接失败。`TICKD_` 前缀为系统保留，不能用于任务环境变量或引用。
 

@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
@@ -54,11 +53,8 @@ func (e *ShellExecutor) Execute(ctx context.Context, snapshot model.RunSnapshot,
 		}
 	}
 
-	workdir := filepath.Clean(e.WorkdirRoot)
-	if cfg.Workdir != "" {
-		workdir = filepath.Clean(cfg.Workdir)
-	}
-	if err := ensureWithin(e.WorkdirRoot, workdir); err != nil {
+	workdir, err := resolveShellWorkdir(e.WorkdirRoot, snapshot, cfg)
+	if err != nil {
 		return Result{Err: err}
 	}
 	if err := os.MkdirAll(workdir, 0o750); err != nil {
