@@ -1127,7 +1127,21 @@ services:
       start_period: 5s
 ```
 
-### 12.3 运维要点
+### 12.3 数据目录布局
+
+容器内 `/data` 为持久化 bind mount，默认挂载宿主机 `<data>/`：
+
+| 路径 | 作用 |
+| --- | --- |
+| `/data/tickd.db`、`tickd.db-wal`、`tickd.db-shm`、`tickd.db.lock` | SQLite 数据库、WAL/SHM 文件和单实例文件锁，由 tickd 自动维护 |
+| `/data/logs/YYYY/MM/DD/<run-id>.log` | 运行日志，受 `TICKD_RETENTION_DAYS` / `TICKD_MAX_RUNS_PER_TASK` 清理；任务删除同步删除 |
+| `/data/work/` | `TICKD_WORK_DIR` 根目录；Shell 任务默认使用 `/data/work/tasks/<task-id>/`，自动目录随任务删除清理，显式自定义子目录保留 |
+| `/data/jobs/` | 部署方维护的任务脚本、源码、配置和状态（签到插件及 secret、任务源码仓库、任务 env/state 等绝对路径数据）；tickd 不自动管理，删除任务不删除，可能含敏感凭据 |
+| `/data/backups/` | 可选的人工升级前数据库快照目录；tickd 不读写/清理，不能替代外部备份 |
+
+所有 `/data` 目录都在同一挂载内，Shell 任务共享容器 UID 10001；不要把无关高敏感凭据放入任务可读目录。
+
+### 12.4 运维要点
 
 - 备份：停止写入或使用 SQLite 在线备份 API；至少定期备份 `/data/tickd.db`。主密钥必须与数据库备份分开保管。
 - 升级：先看迁移是否向后兼容，滚动升级不适用于单实例，直接停机升级。升级到支持 notify-hub 告警的版本前，先在环境变量或密钥文件中配置 `TICKD_SECRET_KEY` / `TICKD_SECRET_KEY_FILE`，并同步更新对应 `compose.yaml` 映射；缺失或非法主密钥会导致启动失败。主密钥丢失后需在界面重新录入 notify-hub 发送密钥。

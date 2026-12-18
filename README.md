@@ -66,6 +66,18 @@ docker compose up -d
 
 `docker compose pull` 失败（401/403、tag 不存在、架构不匹配、网络失败等）时必须停止并原样报告错误，不得改用本地源码构建、其他 registry 或 `latest` 绕过。
 
+容器内 `/data` 是持久化 bind mount，目录布局：
+
+| 路径 | 环境变量 / 来源 | 作用 |
+| --- | --- | --- |
+| `/data/tickd.db`、`-wal`、`-shm`、`.lock` | `TICKD_DB_PATH` | SQLite 数据库、WAL/SHM 和单实例锁，tickd 自动维护 |
+| `/data/logs/YYYY/MM/DD/<run-id>.log` | `TICKD_LOG_DIR` | 运行日志，按保留策略清理，删除任务时同步删除 |
+| `/data/work/` | `TICKD_WORK_DIR` | 任务工作目录根；Shell 任务默认使用 `/data/work/tasks/<task_id>/`，删除任务清理自动目录，显式自定义子目录保留 |
+| `/data/jobs/` | 任务绝对路径 / `TICKD_CHECKIN_DIR` | 部署方维护的任务脚本、源码、配置和状态数据（如签到插件、`digest-source`、`digest-watchdog`、`ipage-visit`）；tickd 不自动创建/迁移/清理，删除任务不删除 |
+| `/data/backups/` | 无（可选） | 人工保留的升级前数据库快照；tickd 不读写也不清理 |
+
+`/data/jobs` 下可能包含敏感文件（签到 `.secrets`、任务 `env` 等），容器内 Shell 任务均以同一 UID 运行，应按高敏感目录管理。
+
 **升级提示：** 升级到支持原生 notify-hub 告警的版本前，必须在 `.env` 中配置 `TICKD_SECRET_KEY`，或通过 `TICKD_SECRET_KEY_FILE` / Docker Secret 提供主密钥文件，并同步更新对应 `compose.yaml` 中的 `TICKD_SECRET_KEY` / `TICKD_SECRET_KEY_FILE` 环境变量映射。主密钥缺失或非法时服务会启动失败；主密钥需与数据库备份分开保管，丢失后需在界面重新录入 notify-hub 发送密钥。
 
 `compose.yaml` 默认只把端口绑定到 `127.0.0.1`。需要从其他机器访问时，可在 `.env` 中设置 `TICKD_BIND_ADDR` 为具体网卡地址（例如 `10.10.10.6`）或 `0.0.0.0`，并确保网络环境可信；公网访问仍必须在前置 TLS 反向代理后面。
