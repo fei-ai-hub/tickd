@@ -61,9 +61,13 @@ checkins/<id>/
     {
       "key": "EXAMPLE_RANDOM",
       "label": "随机奖励",
-      "type": "text",
-      "placeholder": "true（默认） / false",
-      "help": "留空使用默认值；填 false 使用固定奖励。",
+      "type": "select",
+      "options": [
+        {"value": "true", "label": "随机奖励（默认）"},
+        {"value": "false", "label": "固定奖励"}
+      ],
+      "default": "true",
+      "help": "选择随机或固定奖励。",
       "required": false
     }
   ]

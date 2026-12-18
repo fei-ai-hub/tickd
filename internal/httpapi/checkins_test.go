@@ -215,6 +215,20 @@ func TestCheckinTypedFieldDTOAndValidation(t *testing.T) {
 	if flag.Type != "checkbox" || flag.Default != "true" || len(flag.Options) != 0 {
 		t.Fatalf("checkbox field = %+v", flag)
 	}
+	var rawPayload struct {
+		Items []struct {
+			Fields []map[string]json.RawMessage `json:"fields"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &rawPayload); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := rawPayload.Items[0].Fields[0]["options"]; !ok {
+		t.Fatal("select field DTO must include options")
+	}
+	if _, ok := rawPayload.Items[0].Fields[1]["options"]; ok {
+		t.Fatal("checkbox field DTO must omit options")
+	}
 
 	rec = doJSON(t, router, http.MethodPut, "/api/v1/checkins/typed", testAdminKey, map[string]any{
 		"values": map[string]string{"MODE": "invalid", "ENABLED": "false"},

@@ -115,4 +115,5 @@ jobs:
           TICKD_ADMIN_PASSWORD=test-admin-password-123 \
           TICKD_OPERATOR_USERNAME=operator \
           TICKD_OPERATOR_PASSWORD=test-operator-password-123 \
+          TICKD_UI_EXPECT_CHECKIN_FIXTURE=1 \
           node scripts/ui_test.mjs

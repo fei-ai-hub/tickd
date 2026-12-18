@@ -570,3 +570,64 @@ func TestCheckinTypedFieldValidation(t *testing.T) {
 		t.Fatalf("invalid save should not configure plugin: %+v", views)
 	}
 }
+
+func writeRequiredTypedCheckinPlugin(t *testing.T, root string) {
+	t.Helper()
+	dir := filepath.Join(root, "required-typed")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "checkin.py"), []byte("print('{}')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+		"id": "required-typed",
+		"name": "Required Typed Check",
+		"entry": "checkin.py",
+		"timeout_seconds": 10,
+		"schedule": {"cron": "0 9 * * *", "timezone": "UTC"},
+		"fields": [
+			{"key": "REQ_FLAG", "label": "Required flag", "type": "checkbox", "required": true},
+			{
+				"key": "REQ_MODE", "label": "Required mode", "type": "select", "required": true,
+				"options": [{"value": "a", "label": "A"}, {"value": "b", "label": "B"}]
+			},
+			{"key": "OPT_FLAG", "label": "Optional flag", "type": "checkbox"}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCheckinTypedRequiredAndCheckboxDefaults(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newTestService(t)
+	root := t.TempDir()
+	writeRequiredTypedCheckinPlugin(t, root)
+	svc.cfg.CheckinDir = root
+
+	_, err := svc.SaveCheckin(ctx, "required-typed", CheckinSaveInput{Values: map[string]string{}})
+	requireInvalidField(t, err, "values.REQ_FLAG")
+	_, err = svc.SaveCheckin(ctx, "required-typed", CheckinSaveInput{Values: map[string]string{
+		"REQ_FLAG": "false",
+		"REQ_MODE": "a",
+	}})
+	requireInvalidField(t, err, "values.REQ_FLAG")
+	_, err = svc.SaveCheckin(ctx, "required-typed", CheckinSaveInput{Values: map[string]string{
+		"REQ_FLAG": "true",
+	}})
+	requireInvalidField(t, err, "values.REQ_MODE")
+
+	view, err := svc.SaveCheckin(ctx, "required-typed", CheckinSaveInput{Values: map[string]string{
+		"REQ_FLAG": "TRUE",
+		"REQ_MODE": "b",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := checkinTaskEnv(t, svc, view.TaskID)
+	if env["REQ_FLAG"] != "true" || env["REQ_MODE"] != "b" || env["OPT_FLAG"] != "false" {
+		t.Fatalf("required typed env = %+v", env)
+	}
+}

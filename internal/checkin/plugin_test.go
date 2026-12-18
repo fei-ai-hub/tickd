@@ -243,12 +243,20 @@ func TestRejectsInvalidTypedFields(t *testing.T) {
 		{name: "select empty option label", fields: `[{"key":"MODE","label":"Mode","type":"select","options":[{"value":"a","label":" "}]}]`},
 		{name: "select default not in options", fields: `[{"key":"MODE","label":"Mode","type":"select","default":"c","options":[{"value":"a","label":"A"}]}]`},
 		{name: "options on text", fields: `[{"key":"MODE","label":"Mode","options":[{"value":"a","label":"A"}]}]`},
+		{name: "empty options on text", fields: `[{"key":"MODE","label":"Mode","options":[]}]`},
 		{name: "checkbox options", fields: `[{"key":"FLAG","label":"Flag","type":"checkbox","options":[{"value":"true","label":"Yes"}]}]`},
+		{name: "empty options on checkbox", fields: `[{"key":"FLAG","label":"Flag","type":"checkbox","options":[]}]`},
 		{name: "checkbox invalid default", fields: `[{"key":"FLAG","label":"Flag","type":"checkbox","default":"yes"}]`},
 		{name: "secret select rejected", fields: `[{"key":"MODE","label":"Mode","type":"select","secret":true,"options":[{"value":"a","label":"A"}]}]`},
 		{name: "secret checkbox rejected", fields: `[{"key":"FLAG","label":"Flag","type":"checkbox","secret":true}]`},
 		{name: "secret default rejected", fields: `[{"key":"TOKEN","label":"Token","type":"password","secret":true,"default":"x"}]`},
+		{name: "secret whitespace default rejected", fields: `[{"key":"TOKEN","label":"Token","type":"password","secret":true,"default":"   "}]`},
 		{name: "default with nul", fields: `[{"key":"NOTE","label":"Note","default":"a\u0000b"}]`},
+		{name: "default too long", fields: `[{"key":"NOTE","label":"Note","default":"` + strings.Repeat("a", maxFieldDefaultBytes+1) + `"}]`},
+		{name: "option value too long", fields: `[{"key":"MODE","label":"Mode","type":"select","options":[{"value":"` + strings.Repeat("a", maxOptionValueBytes+1) + `","label":"A"}]}]`},
+		{name: "option label too long", fields: `[{"key":"MODE","label":"Mode","type":"select","options":[{"value":"a","label":"` + strings.Repeat("a", maxOptionLabelBytes+1) + `"}]}]`},
+		{name: "option label with nul", fields: `[{"key":"MODE","label":"Mode","type":"select","options":[{"value":"a","label":"a\u0000b"}]}]`},
+		{name: "option value with nul", fields: `[{"key":"MODE","label":"Mode","type":"select","options":[{"value":"a\u0000b","label":"A"}]}]`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

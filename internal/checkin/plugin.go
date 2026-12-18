@@ -273,10 +273,10 @@ func validate(pluginDir, dirName string, plugin *Plugin) error {
 		if field.Secret && (field.Type == "select" || field.Type == "checkbox") {
 			return fmt.Errorf("fields[%d].secret is only supported for text, password or textarea", i)
 		}
-		field.Default = strings.TrimSpace(field.Default)
 		if field.Secret && field.Default != "" {
 			return fmt.Errorf("fields[%d].default is not allowed for secret fields", i)
 		}
+		field.Default = strings.TrimSpace(field.Default)
 		if len(field.Default) > maxFieldDefaultBytes {
 			return fmt.Errorf("fields[%d].default must not exceed %d bytes", i, maxFieldDefaultBytes)
 		}
@@ -321,7 +321,7 @@ func validate(pluginDir, dirName string, plugin *Plugin) error {
 				}
 			}
 		} else {
-			if len(field.Options) > 0 {
+			if field.Options != nil {
 				return fmt.Errorf("fields[%d].options is only supported for select fields", i)
 			}
 			if field.Type == "checkbox" && field.Default != "" {

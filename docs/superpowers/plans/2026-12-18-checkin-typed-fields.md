@@ -1,6 +1,6 @@
 # 签到插件字段类型扩展 Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** 通过插件 manifest 声明 `select`/`checkbox`/`default`/`options`，让额外参数获得正确控件、默认值和后端校验。
 
@@ -33,11 +33,11 @@
 - Test: `internal/checkin/plugin_test.go`
 - Modify: `checkins/nodeseek/plugin.json`
 
-- [ ] Write failing manifest tests for select/options/default, checkbox/default, invalid options/defaults and NodeSeek typed fields.
-- [ ] Run targeted tests RED.
-- [ ] Implement `Option`, `Default`, validation rules.
-- [ ] Update NodeSeek manifest `NODESEEK_RANDOM` to `select` with options/default.
-- [ ] Run tests GREEN.
+- [x] Write failing manifest tests for select/options/default, checkbox/default, invalid options/defaults and NodeSeek typed fields.
+- [x] Run targeted tests RED.
+- [x] Implement `Option`, `Default`, validation rules.
+- [x] Update NodeSeek manifest `NODESEEK_RANDOM` to `select` with options/default.
+- [x] Run tests GREEN.
 
 ### Task 2: Service 保存/视图规范化与校验
 
@@ -45,10 +45,10 @@
 - Modify: `internal/service/checkins.go`
 - Test: `internal/service/checkins_test.go`
 
-- [ ] Write failing tests for default application, checkbox normalization/validation, select option validation, view field metadata.
-- [ ] Run targeted tests RED.
-- [ ] Implement field metadata in `CheckinField`/view and normalization/validation in `SaveCheckin`.
-- [ ] Run targeted tests GREEN.
+- [x] Write failing tests for default application, checkbox normalization/validation, select option validation, view field metadata.
+- [x] Run targeted tests RED.
+- [x] Implement field metadata in `CheckinField`/view and normalization/validation in `SaveCheckin`.
+- [x] Run targeted tests GREEN.
 
 ### Task 3: HTTP DTO 与 Web UI
 
@@ -58,17 +58,17 @@
 - Modify: `web/app.js`, `web/style.css`, `scripts/ui_test.mjs`
 - Add CI fixture under `scripts/fixtures/checkins/ui-fixture/` and update `.github/workflows/ci.yml` if needed.
 
-- [ ] Write failing HTTP test for `default`/`options` DTO + validation error.
-- [ ] Run RED, implement DTO, run GREEN.
-- [ ] Implement select/checkbox/default rendering/submission in UI.
-- [ ] Add UI E2E fixture test select/checkbox defaults/save; run locally if available / rely CI.
-- [ ] JS syntax check.
+- [x] Write failing HTTP test for `default`/`options` DTO + validation error.
+- [x] Run RED, implement DTO, run GREEN.
+- [x] Implement select/checkbox/default rendering/submission in UI.
+- [x] Add UI E2E fixture test select/checkbox defaults/save; run locally if available / rely CI.
+- [x] JS syntax check.
 
 ### Task 4: Docs and full verification
 
 **Files:**
 - Modify: `checkins/PLUGIN_GUIDE.md`, `docs/api.md`, `docs/design.md`, `checkins/nodeseek/README.md`, maybe `checkins/README.md`
 
-- [ ] Document field types/options/default and NodeSeek UI.
-- [ ] Run `make check`, `make test-race`, `make test-e2e`, `python3 scripts/check_release_version.py --version v0.8.0`, `git diff --check`.
-- [ ] Commit, request review, merge to `main`, push, verify CI.
+- [x] Document field types/options/default and NodeSeek UI.
+- [x] Run `make check`, `make test-race`, `make test-e2e`, `python3 scripts/check_release_version.py --version v0.8.0`, `git diff --check`.
+- [x] Commit, request review, merge to `main`, push, verify CI.

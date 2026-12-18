@@ -319,7 +319,13 @@ try {
   const checkinsLoad = await checkinsLoadPromise;
   assert.equal(checkinsLoad.status(), 200, 'checkins list should return 200');
   const checkinData = await checkinsLoad.json();
-  if (checkinData.items.some((plugin) => plugin.id === 'ui-fixture')) {
+  const fixtureWarnings = (checkinData.warnings || []).filter((warning) => String(warning).startsWith('ui-fixture:'));
+  assert.deepEqual(fixtureWarnings, [], `ui-fixture should load without warnings: ${fixtureWarnings.join('; ')}`);
+  const hasFixture = checkinData.items.some((plugin) => plugin.id === 'ui-fixture');
+  if (process.env.TICKD_UI_EXPECT_CHECKIN_FIXTURE === '1') {
+    assert.equal(hasFixture, true, 'ui-fixture plugin must be discovered when expected');
+  }
+  if (hasFixture) {
     const fixture = page.locator('.checkin-card', { hasText: 'UI Fixture' });
     await fixture.waitFor({ state: 'visible' });
     assert.equal(await fixture.locator('#checkin-ui-fixture-MODE').inputValue(), 'a',
@@ -345,8 +351,11 @@ try {
     assert.equal(savedFixture.values.ENABLED, 'false');
     assert.equal(savedFixture.values.NOTE, 'updated-note');
     assert.ok(savedFixture.task_id, 'checkin save should create a task');
+    createdTaskIDs.push(savedFixture.task_id);
     await checkinReloadPromise;
     const checkinCleanup = await api('DELETE', `/api/v1/tasks/${savedFixture.task_id}`);
+    const checkinCleanupIndex = createdTaskIDs.indexOf(savedFixture.task_id);
+    if (checkinCleanupIndex >= 0) createdTaskIDs.splice(checkinCleanupIndex, 1);
     assert.equal(checkinCleanup.status, 204, 'checkin task cleanup should return 204');
   }
 
