@@ -83,35 +83,39 @@ docker compose up -d
 
 `compose.yaml` 默认只把端口绑定到 `127.0.0.1`。需要从其他机器访问时，可在 `.env` 中设置 `TICKD_BIND_ADDR` 为具体网卡地址（例如 `10.10.10.6`）或 `0.0.0.0`，并确保网络环境可信；公网访问仍必须在前置 TLS 反向代理后面。
 
+## 分支与合并
+
+- `main` 受分支保护：禁止直接 push，禁止 force push 和删除；所有改动必须通过 PR 合入，管理员同样受保护。
+- PR 必须通过 `test`、`ui-e2e`，分支必须基于最新 `main`，并取得 1 次人工 Approve；仓库只允许 Rebase and merge（可启用 auto-merge 在满足条件后自动合并）。
+- Agent 和普通贡献者不得自行批准或合并 PR；由维护者或授权的 bot 按分支保护规则合入。
+- 普通 PR 合并且 CI 通过只表示代码合入，不会创建 tag、GitHub Release 或镜像。
+- 只有收到明确发布指令后创建的“发布 PR”合并才触发发布自动化。发布 PR 必须同时满足：带 `release` 标签、分支名为 `release/vX.Y.Z`、标题为 `chore(release): vX.Y.Z`。
+
 ## 镜像发布
 
-GitHub Actions 的发布流程由稳定版 annotated tag 驱动：
+GitHub Actions 的发布流程由特殊发布 PR 和稳定版 annotated tag 驱动：
 
-- 默认分支每次推送和 PR：只运行 `test` + `ui-e2e` CI 校验，不构建或推送镜像
-- 推送稳定版 annotated tag `vX.Y.Z`：触发 `.github/workflows/release.yml`，先校验 tag 存在且为 annotated tag、tag 提交属于默认分支、仓库版本声明与 tag 一致，并等待该提交默认分支 `ci.yml` 的 `test` 和 `ui-e2e` 全部成功（最长等待 30 分钟）
+- 默认分支每次 PR/push：只运行 `test` + `ui-e2e` CI 校验，不构建或推送镜像
+- 特殊发布 PR（`release` 标签、`release/vX.Y.Z` 分支、`chore(release): vX.Y.Z` 标题）合并后，`.github/workflows/auto-tag.yml` 校验发布 PR 元数据、版本声明，并等待该合并提交的 `main` CI 中 `test` 和 `ui-e2e` 全部成功（最长等待 30 分钟），随后自动创建并推送 annotated tag `vX.Y.Z`
+- 由于 Actions 默认 `GITHUB_TOKEN` 创建 tag 不会触发 tag push workflow，`auto-tag` 在创建 tag 后显式调用 `release.yml`（ref 为该 tag）进入发布校验；普通分支推送或普通 PR 合并不会触发该流程
+- `.github/workflows/release.yml` 校验 tag 存在且为 annotated tag、tag 提交属于默认分支、仓库版本声明与 tag 一致、该提交 `ci.yml` 的 `test`/`ui-e2e` 成功（最长等待 30 分钟）
 - 校验通过后幂等确保非 draft、非 prerelease 的 GitHub Release 存在（已有 Release 保留原 notes 和元数据），再由 `publish` job 以 tag ref 调用组织统一 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`，发布同名稳定版 `ghcr.io/fei-ai-hub/tickd:vX.Y.Z` 并更新 `latest`
 - 仅校验 tag 存在不会发布；手动在 GitHub Releases 页面创建 Release 不构成发布依据；预发布（prerelease）和草稿（draft）Release 不会发布稳定镜像
 - 不发布 `:main` 开发镜像；生产部署只引用固定 `v*` tag，不使用 `main` 或 `latest`，且只允许在部署节点拉取，不允许构建
 
 镜像同时支持 `linux/amd64` 和 `linux/arm64`。发布新的稳定版本（须先取得明确发布指令）：
 
-1. 同步修改 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/design.md` 中的版本声明，并校验：
+1. 收到明确发布指令后，同步修改 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/design.md` 中的版本声明，并校验：
 
 ```bash
 python3 scripts/check_release_version.py --version vX.Y.Z
 ```
 
-2. 提交并推送版本变更到默认分支，等待该提交 CI 通过；
-3. 在该提交上创建并推送 annotated tag（tag 必须打在已通过默认分支 CI 的版本提交上）：
+2. 从最新 `main` 切出 `release/vX.Y.Z` 分支提交版本变更，推送分支并创建带 `release` 标签、标题为 `chore(release): vX.Y.Z` 的 PR；不能直接推送 `main`；
+3. 等待 PR CI（`test`、`ui-e2e`）和审查通过后，由维护者或授权 bot 合并发布 PR；合并前不得自行合并或打 tag；
+4. 发布 PR 合并后，等待合并提交的 `main` CI 通过；`auto-tag` workflow 会自动创建 annotated tag 并触发 `release` workflow；查看 `release` workflow 的 `verify`、`release`、`publish` job：`verify` 校验通过后由 `release` job 自动创建 Release，再由 `publish` job 发布镜像。默认 Release notes 由 `scripts/generate_release_notes.py` 从上一个 tag 到当前 tag 的全部 commit 生成，格式符合组织模板；已有 Release 不会被重跑覆盖。
 
-```bash
-git tag -a vX.Y.Z -m "tickd vX.Y.Z"
-git push origin vX.Y.Z
-```
-
-4. tag 推送后查看 `release` workflow：`verify` 校验通过后由 `release` job 自动创建 Release，再由 `publish` job 发布镜像。默认 Release notes 由 `scripts/generate_release_notes.py` 从上一个 tag 到当前 tag 的全部 commit 生成，格式符合组织模板；已有 Release 不会被重跑覆盖。
-
-若校验失败或需要重跑，可对已有 tag 执行 `gh workflow run release.yml --ref vX.Y.Z`。若希望在 Release 尚未创建前使用人工润色稿，可通过 `workflow_dispatch` 传入 `release_notes`，首行必须是 `## tickd vX.Y.Z`：
+tag 由 `auto-tag` 正常自动创建；如自动流程失败或需要重跑，可在明确发布指令后对已有 tag 或故障分支按组织发布规约人工处理。若要在 tag 上重跑 `release` workflow，可执行 `gh workflow run release.yml --ref vX.Y.Z`。若希望在 Release 尚未创建前使用人工润色稿，可通过 `workflow_dispatch` 传入 `release_notes`，首行必须是 `## tickd vX.Y.Z`：
 
 ```bash
 gh workflow run release.yml --ref vX.Y.Z -f release_notes="$(cat release-notes.md)"
@@ -332,7 +336,7 @@ go run ./cmd/tickd
 测试与检查（也可使用 `Makefile` 快捷命令）：
 
 ```bash
-make check          # gofmt + go vet + go test + checkins 测试
+make check          # gofmt + go vet + go test + checkins/scripts 测试
 make test-race      # 竞态检测
 make vulncheck      # govulncheck
 make build          # 输出 bin/tickd

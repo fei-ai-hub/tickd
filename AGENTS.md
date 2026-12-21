@@ -13,13 +13,13 @@
 - 单机自托管定时任务执行系统：支持 Shell / HTTP 任务、5 字段 cron / interval / once 调度、超时重试、并发控制、运行历史与日志、通用 Webhook 与 notify-hub 告警，内置同源 Web 管理界面。
 - 入口：`cmd/tickd`；业务代码：`internal/`；Web UI：`web/`；签到插件：`checkins/`；设计文档：`docs/design.md`；接口文档：`docs/api.md`。
 - 版本：`v0.9.0`（应用版本 `0.9.0`）。应用版本号由 `Dockerfile` / `Makefile` / Compose build arg `VERSION` 注入，镜像 tag 为 `ghcr.io/fei-ai-hub/tickd:vX.Y.Z`。
-- 默认分支为 `main`；发布 workflow 使用 `github.event.repository.default_branch` 获取默认分支，CI 的 push 触发分支为 `main`。
+- 默认分支为 `main`，受分支保护：禁止直接 push、force push 或删除，所有改动必须通过 PR 合入。
 
 ## 开发命令
 
 ```bash
 make build          # 输出 bin/tickd
-make check          # gofmt + go vet + go test + checkins 测试
+make check          # gofmt + go vet + go test + checkins/scripts 测试
 make test-race      # 竞态检测
 make vulncheck      # govulncheck
 make checkins-test  # 签到脚本编译与单元测试
@@ -42,12 +42,20 @@ make release-check  # 校验仓库版本声明与 VERSION/tag 一致
 - 升级默认必须保留现有数据库和数据目录内容；只有用户明确指示“不保留数据”时，才可重建、清空或丢弃现有数据。
 - 升级前备份数据目录并记录备份路径；回滚只切回旧镜像，涉及不兼容迁移时同时恢复升级前数据备份。
 
+## 分支与合并约定
+
+- 从 `main` 切出 `feat/...`、`fix/...`、`ci/...`、`docs/...` 分支，推送后开 PR；不得直接向 `main` 推送，也不得 force push 或删除 `main`。
+- PR 必须通过必需检查 `test`、`ui-e2e`，分支必须基于最新 `main`，并取得 1 次人工 Approve；仓库只允许 Rebase and merge。
+- Agent 不得自行批准或合并 PR，除非用户明确授权并符合分支保护规则；普通 PR 合并后只运行 `main` CI，不创建 tag、GitHub Release 或镜像。
+- 只有特殊发布 PR 被合并且合并提交的 `main` CI 成功后，才允许进入自动打 tag 和发布流程。发布 PR 必须同时满足：带 `release` 标签、分支为 `release/vX.Y.Z`、标题为 `chore(release): vX.Y.Z`。
+- 发布 PR 仅在收到用户/维护者明确发布指令后创建和合并；不得由普通版本号变更或普通 PR 触发发布。
+
 ## 发布与安全约定
 
-- 发布使用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`。默认分支 push/PR 只运行 CI 测试（`test`/`ui-e2e`，本项目未启用 `:main` 开发镜像，不发布镜像）；稳定版发布采用 tag 驱动：维护者先提交版本号变更并推送默认分支，等待/通过 CI 后创建 annotated tag `vX.Y.Z` 并推送；tag push（或对已有 tag 手动 `workflow_dispatch --ref vX.Y.Z` 重跑）触发 `release` workflow，校验 tag 存在且为稳定版 annotated tag、指向默认分支提交、仓库版本声明与 tag 一致、该提交 `ci.yml` push 运行中 `test`/`ui-e2e` 全部成功（未完成时最多等待 30 分钟）后，幂等确保非 draft、非 prerelease 的 GitHub Release 存在，并直接以 tag ref 调用组织 reusable workflow 发布 `vX.Y.Z` + `latest` 多架构镜像并校验 package Public；仅校验 tag 存在不够。
-- **禁止自动发布 Release**：未收到用户/维护者明确发布指令前，不得创建或推送 `vX.Y.Z` tag，不得创建或发布 GitHub Release，也不得自动执行发布版本号升级提交；完成开发/修复后应停在默认分支并等待指令。
+- 发布使用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`。默认分支 push/PR 只运行 CI 测试（`test`/`ui-e2e`，本项目未启用 `:main` 开发镜像，不发布镜像）；稳定版发布采用 tag 驱动：收到明确发布指令后提交版本号变更并发起特殊发布 PR（`release` 标签、`release/vX.Y.Z`、`chore(release): vX.Y.Z`），PR 由人工/授权 bot 合并且该合并提交 `main` CI 成功后，`auto-tag` workflow 校验发布 PR 元数据、版本声明和 CI，自动创建 annotated tag `vX.Y.Z`，再显式触发 `release` workflow（`workflow_dispatch --ref vX.Y.Z`，tag push 仍兼容）；`release` workflow 校验 tag 存在且为稳定版 annotated tag、指向默认分支提交、仓库版本声明与 tag 一致、该提交 `ci.yml` push 运行中 `test`/`ui-e2e` 全部成功（未完成时最多等待 30 分钟）后，幂等确保非 draft、非 prerelease 的 GitHub Release 存在，并直接以 tag ref 调用组织 reusable workflow 发布 `vX.Y.Z` + `latest` 多架构镜像并校验 package Public；仅校验 tag 存在不够。
+- **禁止自动发布 Release**：未收到用户/维护者明确发布指令前，不得创建或合并发布 PR、不得创建或推送 `vX.Y.Z` tag、不得创建或发布 GitHub Release，也不得自动执行版本号升级提交；完成开发/修复后应停在 PR/默认分支并等待指令。收到明确指令后，发布 PR 合并 + main CI 成功触发的自动 tag 与 Release/镜像是授权的发布流程；普通 PR 合并、普通 push 或 `auto-tag` 条件不满足时不得创建 tag。
 - 版本号和发布节奏遵循组织发布规约：使用语义化版本 `vMAJOR.MINOR.PATCH`（0.x 阶段 bug/安全/依赖修复为 PATCH，新功能/API/配置为 MINOR，行为变化、DB migration 或配置/API 不兼容为 MINOR）；纯文档、测试、CI 或无行为变化的内部重构不发版。预发布使用 `vX.Y.Z-rc.N` 并标记 prerelease，不更新 `latest`、不部署生产；已发布 tag 不可移动、删除或重打，发错版本用下一个 PATCH 修正。
 - 版本号变更必须同步更新 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/design.md` 等声明，并通过 `python3 scripts/check_release_version.py --version vX.Y.Z` 校验。
-- Release notes 按 `docs/release-notes-template.md` 编写：标题 `tickd vX.Y.Z`、分类小节、上一个 Release/tag 到当前 tag 的全部 commit（7 位短 SHA）、完整对比链接和镜像地址；tag push 触发时由 `scripts/generate_release_notes.py` 自动生成，已有 Release 不会被覆盖；可在 Release 尚未创建时用 `workflow_dispatch --ref vX.Y.Z` 传入自定义 `release_notes`。`release` job 使用 `release` GitHub Environment 便于管理员配置 required reviewers。
+- Release notes 按 `docs/release-notes-template.md` 编写：标题 `tickd vX.Y.Z`、分类小节、上一个 Release/tag 到当前 tag 的全部 commit（7 位短 SHA）、完整对比链接和镜像地址；tag push 或 `auto-tag` 触发 `release` workflow 时由 `scripts/generate_release_notes.py` 自动生成，已有 Release 不会被覆盖；可在 Release 尚未创建时用 `workflow_dispatch --ref vX.Y.Z` 传入自定义 `release_notes`。`release` job 使用 `release` GitHub Environment 便于管理员配置 required reviewers。
 - 管理员密钥、Web UI 密码和 `TICKD_SECRET_KEY` 必须按高敏感凭据保管，不写入日志、数据库明文、Compose 或 Git；改动鉴权、限流、SSRF、加密存储、告警或任务删除逻辑时同步更新测试和文档。
 - 不修改已发布 tag；不对共享分支 force push；不跳过 CI 直接合并。
