@@ -1,0 +1,164 @@
+name: bump-version
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Stable release version (vMAJOR.MINOR.PATCH), e.g. v0.10.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bump-version-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  bump-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Require main branch and valid unused version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::bump-version workflow must run from main, got ${GITHUB_REF}"
+            exit 1
+          fi
+          if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must be a stable semver vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${VERSION}" >/dev/null 2>&1; then
+            echo "::error::tag ${VERSION} already exists"
+            exit 1
+          fi
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${VERSION}" >/dev/null 2>&1; then
+            echo "::error::release ${VERSION} already exists"
+            exit 1
+          fi
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/release/${VERSION}" >/dev/null 2>&1; then
+            echo "::error::branch release/${VERSION} already exists"
+            exit 1
+          fi
+          open_prs=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "${GITHUB_REPOSITORY%/*}:release/${VERSION}" --state open --json number --jq 'length')
+          if [ "$open_prs" != "0" ]; then
+            echo "::error::an open pull request already exists for release/${VERSION}"
+            exit 1
+          fi
+
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3.5.0
+        with:
+          app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          owner: fei-ai-hub
+          repositories: tickd
+
+      - name: Checkout main
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Update and validate version declarations
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/bump_version.py --version "$VERSION"
+          python3 scripts/check_release_version.py --version "$VERSION"
+          git diff --check
+          python3 - <<'PY'
+          import subprocess
+          import sys
+
+          allowed = {
+              "README.md",
+              "AGENTS.md",
+              "Dockerfile",
+              "Makefile",
+              "compose.yaml",
+              "compose.dev.yaml",
+              "docs/design.md",
+          }
+          changed = set(
+              subprocess.check_output(["git", "diff", "--name-only"], text=True).splitlines()
+          )
+          if not changed:
+              sys.exit("bump_version.py did not change any files")
+          unexpected = sorted(changed - allowed)
+          if unexpected:
+              sys.exit("unexpected files changed: " + ", ".join(unexpected))
+          print("changed files:", ", ".join(sorted(changed)))
+          PY
+
+      - name: Commit and push release branch
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "opencode"
+          git config user.email "371774805+wangdali-agent-bot[bot]@users.noreply.github.com"
+          git switch -c "release/${VERSION}"
+          git add README.md AGENTS.md Dockerfile Makefile compose.yaml compose.dev.yaml docs/design.md
+          git commit -m "chore(release): ${VERSION}"
+          git push origin "release/${VERSION}"
+
+      - name: Create release PR and label
+        env:
+          APP_GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          body=$(cat <<EOF
+          ## 版本发布
+
+          - 版本：\`${VERSION}\`
+          - 由手动触发 \`bump-version\` workflow 自动更新所有版本声明，并通过 \`scripts/check_release_version.py\` 校验。
+          - 需要人工审查、Approve 并使用 Rebase and merge 合并；合并后由自动打 tag 流程继续发布。
+          EOF
+          )
+          GH_TOKEN="$APP_GH_TOKEN" gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base main \
+            --head "release/${VERSION}" \
+            --title "chore(release): ${VERSION}" \
+            --body "$body"
+          pr_url=$(GH_TOKEN="$APP_GH_TOKEN" gh pr view "release/${VERSION}" --repo "$GITHUB_REPOSITORY" --json url --jq '.url')
+          labelled=0
+          for attempt in 1 2 3 4 5; do
+            if gh pr edit "$pr_url" --repo "$GITHUB_REPOSITORY" --add-label release && \
+              gh pr view "$pr_url" --repo "$GITHUB_REPOSITORY" --json labels --jq '.labels[].name' | grep -qx release; then
+              labelled=1
+              break
+            fi
+            if [ "$attempt" = "5" ]; then
+              break
+            fi
+            sleep 2
+          done
+          if [ "$labelled" != "1" ]; then
+            echo "::error::failed to add release label to $pr_url"
+            exit 1
+          fi
+          {
+            echo "### Release PR created"
+            echo ""
+            echo "- Version: \`${VERSION}\`"
+            echo "- PR: ${pr_url}"
+            echo "- Next: review, approve, and merge with Rebase and merge"
+          } >> "$GITHUB_STEP_SUMMARY"
