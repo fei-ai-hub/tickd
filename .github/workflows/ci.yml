@@ -18,20 +18,16 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
+  lint:
+    name: lint
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7.1.0
         with:
           go-version: "1.27.5"
           cache: true
-      - name: Cache govulncheck
-        uses: actions/cache@v6.1.0
-        with:
-          path: ~/go/bin/govulncheck
-          key: govulncheck-${{ runner.os }}-v1.11.0
       - name: release PR metadata
         if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'release')
         env:
@@ -46,14 +42,36 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - name: vet
         run: go vet ./...
-      - name: test
-        run: go test -race ./...
       - name: check-in scripts
         run: |
           python3 -m py_compile checkins/*/checkin.py
           python3 -m unittest discover -s checkins -p 'test_*.py'
       - name: release scripts
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
+
+  unit:
+    name: unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache: true
+      - name: test
+        run: go test -race ./...
+
+  api_e2e:
+    name: api-e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache: true
       - name: API e2e smoke
         run: |
           set -euo pipefail
@@ -78,6 +96,22 @@ jobs:
           TICKD_BASE_URL=http://127.0.0.1:18080 \
           TICKD_ADMIN_KEY=01234567890123456789012345678901 \
           python3 scripts/e2e_test.py
+
+  security:
+    name: security
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache: true
+      - name: Cache govulncheck
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/go/bin/govulncheck
+          key: govulncheck-${{ runner.os }}-v1.11.0
       - name: govulncheck
         run: |
           set -euo pipefail
@@ -86,6 +120,13 @@ jobs:
             go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           fi
           "$govulncheck_bin" ./...
+
+  docker_build:
+    name: docker-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4.4.1
       - name: docker build
@@ -96,6 +137,30 @@ jobs:
           tags: tickd:ci
           cache-from: type=gha,scope=tickd-docker
           cache-to: type=gha,mode=max,scope=tickd-docker
+
+  test:
+    name: test
+    needs: [lint, unit, api_e2e, security, docker_build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify parallel test jobs
+        env:
+          LINT_RESULT: ${{ needs.lint.result }}
+          UNIT_RESULT: ${{ needs.unit.result }}
+          API_E2E_RESULT: ${{ needs.api_e2e.result }}
+          SECURITY_RESULT: ${{ needs.security.result }}
+          DOCKER_BUILD_RESULT: ${{ needs.docker_build.result }}
+        run: |
+          set -euo pipefail
+          for result in "$LINT_RESULT" "$UNIT_RESULT" "$API_E2E_RESULT" "$SECURITY_RESULT" "$DOCKER_BUILD_RESULT"; do
+            if [ "$result" != "success" ]; then
+              echo "::error::parallel test job did not succeed: ${result}"
+              exit 1
+            fi
+          done
+          echo "All parallel test jobs succeeded"
 
   ui-e2e:
     runs-on: ubuntu-latest
