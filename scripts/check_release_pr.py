@@ -63,14 +63,15 @@ def validate_release_pr(event, base_branch="main", require_merged=False):
         )
 
     merge_sha = pr.get("merge_commit_sha")
-    if isinstance(merge_sha, str) and merge_sha and not COMMIT_SHA_RE.fullmatch(merge_sha):
-        raise ValueError("pull_request.merge_commit_sha must be a full git commit SHA")
+    if merge_sha is not None:
+        if not isinstance(merge_sha, str) or not COMMIT_SHA_RE.fullmatch(merge_sha):
+            raise ValueError("pull_request.merge_commit_sha must be a full git commit SHA or null")
     if require_merged:
         if pr.get("merged") is not True:
             raise ValueError("release PR is not merged")
     elif pr.get("merged") is True:
         raise ValueError("release PR metadata check must run before the PR is merged")
-    return version, merge_sha or None
+    return version, merge_sha
 
 
 def main():
