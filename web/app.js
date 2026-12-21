@@ -12,9 +12,13 @@
     mustChangePassword: false,
     passwordMode: '',
     tasks: [],
+    taskGroups: [],
+    taskGroupsLoaded: false,
     taskOptions: [],
     tasksPage: 1,
     tasksTotal: 0,
+    tasksGroup: '',
+    editingGroupId: null,
     runsPage: 1,
     runsTotal: 0,
     runsTask: '',
@@ -176,6 +180,10 @@
     state.editingTaskId = null;
     state.detailTask = null;
     state.tasks = [];
+    state.taskGroups = [];
+    state.taskGroupsLoaded = false;
+    state.tasksGroup = '';
+    state.editingGroupId = null;
     state.taskOptions = [];
     state.tasksPage = 1;
     state.tasksTotal = 0;
@@ -187,8 +195,21 @@
     state.checkinsLoaded = false;
     state.checkinsLoading = false;
     clear($('tasks-body'));
+    clear($('task-groups-list'));
+    clear($('tasks-group-filter'));
+    clear($('task-group-select'));
     clear($('runs-body'));
     clear($('checkins-list'));
+    $('task-groups-panel').hidden = true;
+    $('task-groups-manage-btn').hidden = true;
+    $('task-groups-manage-btn').setAttribute('aria-expanded', 'false');
+    $('task-group-form').reset();
+    $('task-group-name').value = '';
+    $('task-group-description').value = '';
+    $('task-group-error').hidden = true;
+    $('task-group-error').textContent = '';
+    $('task-group-submit').textContent = '添加';
+    $('task-group-edit-cancel').hidden = true;
     $('checkins-error').hidden = true;
     $('checkins-error').textContent = '';
     $('checkins-empty').hidden = true;
@@ -456,10 +477,12 @@
 
   function applyRole() {
     $('new-task-btn').hidden = !isAdmin();
+    $('task-groups-manage-btn').hidden = !isAdmin();
     $('tab-checkins').hidden = !isAdmin();
     $('tab-alerts').hidden = !isAdmin();
     if (!isAdmin()) {
       $('task-form-panel').hidden = true;
+      closeTaskGroupsPanel();
     }
   }
 
@@ -525,10 +548,116 @@
     }
   }
 
+  function taskGroupLabel(task) {
+    return task && task.group_name ? task.group_name : '未分组';
+  }
+
+  function renderTaskGroupOptions() {
+    const filter = $('tasks-group-filter');
+    filter.style.width = 'auto';
+    clear(filter);
+    filter.appendChild(new Option('全部任务组', ''));
+    filter.appendChild(new Option('未分组', 'none'));
+    for (const group of state.taskGroups) {
+      filter.appendChild(new Option(group.name, group.id));
+    }
+    filter.value = state.tasksGroup;
+    if (filter.value !== state.tasksGroup) {
+      state.tasksGroup = '';
+      state.tasksPage = 1;
+      filter.value = '';
+    }
+
+    const select = $('task-group-select');
+    const current = select.value;
+    clear(select);
+    select.appendChild(new Option('未分组', ''));
+    for (const group of state.taskGroups) {
+      select.appendChild(new Option(group.name, group.id));
+    }
+    select.value = current;
+    if (select.value !== current) select.value = '';
+  }
+
+  function renderTaskGroups() {
+    renderTaskGroupOptions();
+    const list = $('task-groups-list');
+    clear(list);
+    if (!state.taskGroups.length) {
+      list.appendChild(el('p', 'empty', '还没有任务组。'));
+    }
+    for (const group of state.taskGroups) {
+      const item = el('div', 'task-group-item panel-head');
+      item.setAttribute('data-group-id', group.id);
+      const info = el('div');
+      info.appendChild(el('strong', '', group.name));
+      info.appendChild(el('div', 'muted', group.description || '无描述'));
+      info.appendChild(el('div', 'muted', `${group.task_count} 个任务`));
+      const actions = el('div', 'actions');
+      const edit = el('button', 'small ghost task-group-edit', '编辑');
+      edit.type = 'button';
+      edit.addEventListener('click', () => startEditTaskGroup(group));
+      const del = el('button', 'small danger task-group-delete', '删除');
+      del.type = 'button';
+      del.addEventListener('click', () => deleteTaskGroup(group));
+      actions.append(edit, del);
+      item.append(info, actions);
+      list.appendChild(item);
+    }
+    syncTaskDetailGroup();
+  }
+
+  function syncTaskDetailGroup() {
+    if (!state.detailTask) return;
+    const detail = state.detailTask;
+    let changed = false;
+    if (detail.group_id) {
+      const group = state.taskGroups.find((item) => item.id === detail.group_id);
+      if (!group) {
+        detail.group_id = null;
+        if (detail.group_name) {
+          detail.group_name = '';
+          changed = true;
+        }
+      } else if (detail.group_name !== group.name) {
+        detail.group_name = group.name;
+        changed = true;
+      }
+    } else if (detail.group_name) {
+      detail.group_name = '';
+      changed = true;
+    }
+    if (changed) renderTaskDetail(detail);
+  }
+
+  async function loadTaskGroups() {
+    const data = await api('/task-groups');
+    state.taskGroups = Array.isArray(data && data.items) ? data.items : [];
+    state.taskGroupsLoaded = true;
+    if (state.tasksGroup && state.tasksGroup !== 'none' &&
+      !state.taskGroups.some((group) => group.id === state.tasksGroup)) {
+      state.tasksGroup = '';
+      state.tasksPage = 1;
+    }
+    renderTaskGroups();
+    return state.taskGroups;
+  }
+
+  async function ensureTaskGroups() {
+    if (!state.taskGroupsLoaded) {
+      await loadTaskGroups();
+    }
+  }
+
   async function loadTasks(page = state.tasksPage) {
     state.loading = true;
     try {
-      const data = await api(`/tasks?page=${page}&page_size=${PAGE_SIZE}`);
+      await ensureTaskGroups();
+      let path = `/tasks?page=${page}&page_size=${PAGE_SIZE}`;
+      if (state.tasksGroup) {
+        path += `&group_id=${encodeURIComponent(state.tasksGroup)}`;
+      }
+      const data = await api(path);
       state.tasksPage = data.page || page;
       state.tasksTotal = data.total || 0;
       state.tasks = data.items || [];
@@ -556,6 +685,7 @@
       if (task.description) {
         name.appendChild(el('div', 'muted', task.description));
       }
+      const group = el('td', '', taskGroupLabel(task));
       const type = el('td', '', task.type);
       const schedule = el('td', '', scheduleText(task.schedule));
       const status = el('td');
@@ -585,7 +715,7 @@
         showView('runs');
       });
       actions.appendChild(history);
-      row.append(name, type, schedule, status, next, actions);
+      row.append(name, group, type, schedule, status, next, actions);
       body.appendChild(row);
     }
     $('tasks-empty').hidden = state.tasks.length !== 0;
@@ -599,6 +729,11 @@
         hideTaskDetail();
       } else if (current.revision !== state.detailTask.revision) {
         showTaskDetail(current);
+      } else if (current.group_id !== state.detailTask.group_id ||
+        (current.group_name || '') !== (state.detailTask.group_name || '')) {
+        state.detailTask.group_id = current.group_id || null;
+        state.detailTask.group_name = current.group_name || '';
+        renderTaskDetail(state.detailTask);
       }
     }
   }
@@ -633,6 +768,7 @@
     };
     add('状态', taskState(task));
     add('类型', task.type);
+    add('任务组', taskGroupLabel(task));
     add('调度', scheduleText(task.schedule));
     add('下次运行', task.enabled ? fmtDate(task.next_run_at) : '—');
     add('超时', `${task.timeout_seconds}s`);
@@ -687,7 +823,86 @@
       if (state.editingTaskId === task.id) hideTaskForm();
       if (state.detailTask && state.detailTask.id === task.id) hideTaskDetail();
       toast('任务已删除');
-      await Promise.all([loadTasks(), loadRuns(), refreshTaskOptions()]);
+      await Promise.all([loadTasks(), loadRuns(), refreshTaskOptions(), loadTaskGroups()]);
+    } catch (err) {
+      if (err.message !== 'unauthorized') toast(err.message, true);
+    }
+  }
+
+  function setTaskGroupError(message) {
+    const node = $('task-group-error');
+    node.textContent = message || '';
+    node.hidden = !message;
+  }
+
+  function resetTaskGroupForm() {
+    state.editingGroupId = null;
+    $('task-group-form').reset();
+    $('task-group-name').value = '';
+    $('task-group-description').value = '';
+    $('task-group-submit').textContent = '添加';
+    $('task-group-edit-cancel').hidden = true;
+    setTaskGroupError('');
+  }
+
+  function closeTaskGroupsPanel() {
+    $('task-groups-panel').hidden = true;
+    $('task-groups-manage-btn').setAttribute('aria-expanded', 'false');
+    resetTaskGroupForm();
+  }
+
+  function startEditTaskGroup(group) {
+    if (!isAdmin()) return;
+    state.editingGroupId = group.id;
+    $('task-group-name').value = group.name;
+    $('task-group-description').value = group.description || '';
+    $('task-group-submit').textContent = '保存修改';
+    $('task-group-edit-cancel').hidden = false;
+    setTaskGroupError('');
+    $('task-group-name').focus();
+  }
+
+  async function submitTaskGroup(event) {
+    event.preventDefault();
+    if (!isAdmin()) return;
+    setTaskGroupError('');
+    const name = $('task-group-name').value.trim();
+    const description = $('task-group-description').value.trim();
+    try {
+      if (!name) throw new Error('任务组名称不能为空');
+      const editingId = state.editingGroupId;
+      if (editingId) {
+        await api(`/task-groups/${encodeURIComponent(editingId)}`, {
+          method: 'PATCH',
+          body: { name, description },
+        });
+        toast('任务组已更新');
+      } else {
+        await api('/task-groups', {
+          method: 'POST',
+          body: { name, description },
+        });
+        toast('任务组已创建');
+      }
+      resetTaskGroupForm();
+      await Promise.all([loadTaskGroups(), loadTasks(), refreshTaskOptions()]);
+    } catch (err) {
+      if (err.message === 'unauthorized') return;
+      setTaskGroupError(err.message);
+    }
+  }
+
+  async function deleteTaskGroup(group) {
+    if (!isAdmin()) return;
+    const count = Number.isFinite(group.task_count) ? group.task_count : 0;
+    const message = `确定删除任务组「${group.name}」？组内 ${count} 个任务将变为未分组，不会删除任务。`;
+    if (!window.confirm(message)) return;
+    try {
+      await api(`/task-groups/${encodeURIComponent(group.id)}`, { method: 'DELETE' });
+      if (state.editingGroupId === group.id) resetTaskGroupForm();
+      toast('任务组已删除');
+      await loadTaskGroups();
+      await Promise.all([loadTasks(), refreshTaskOptions()]);
     } catch (err) {
       if (err.message !== 'unauthorized') toast(err.message, true);
     }
@@ -733,11 +948,23 @@
         return;
       }
     }
+    if (!state.taskGroupsLoaded) {
+      try {
+        await loadTaskGroups();
+      } catch (err) {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+        return;
+      }
+    }
     state.editingTaskId = task ? task.id : null;
     hideTaskDetail();
     $('task-form-title').textContent = task ? `编辑任务：${task.name}` : '新建任务';
     $('task-name').value = task ? task.name : '';
     $('task-description').value = task ? task.description || '' : '';
+    const groupSelect = $('task-group-select');
+    const groupId = task && task.group_id ? task.group_id : '';
+    groupSelect.value = groupId;
+    if (groupSelect.value !== groupId) groupSelect.value = '';
     $('task-type').value = task ? task.type : 'shell';
     const schedule = task ? task.schedule : { kind: 'cron', timezone: defaultTimezone() };
     $('task-schedule-kind').value = schedule.kind || 'cron';
@@ -810,6 +1037,7 @@
       const payload = {
         name,
         description: $('task-description').value.trim(),
+        group_id: $('task-group-select').value || null,
         type: $('task-type').value,
         schedule,
         config,
@@ -830,7 +1058,7 @@
         toast('任务已创建');
       }
       hideTaskForm();
-      await Promise.all([loadTasks(), refreshTaskOptions()]);
+      await Promise.all([loadTaskGroups(), loadTasks(), refreshTaskOptions()]);
     } catch (err) {
       if (err.message === 'unauthorized') return;
       errorNode.textContent = err.message;
@@ -1458,9 +1686,36 @@
     document.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') closeAlertChannelDropdown();
     });
-    $('refresh-tasks-btn').addEventListener('click', () => loadTasks().catch((err) => {
-      if (err.message !== 'unauthorized') toast(err.message, true);
-    }));
+    $('refresh-tasks-btn').addEventListener('click', () => {
+      loadTaskGroups()
+        .then(() => loadTasks())
+        .catch((err) => {
+          if (err.message !== 'unauthorized') toast(err.message, true);
+        });
+    });
+    $('tasks-group-filter').addEventListener('change', () => {
+      state.tasksGroup = $('tasks-group-filter').value;
+      state.tasksPage = 1;
+      loadTasks(1).catch((err) => {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+      });
+    });
+    $('task-groups-manage-btn').addEventListener('click', () => {
+      const panel = $('task-groups-panel');
+      if (!panel.hidden) {
+        closeTaskGroupsPanel();
+        return;
+      }
+      panel.hidden = false;
+      $('task-groups-manage-btn').setAttribute('aria-expanded', 'true');
+      setTaskGroupError('');
+      loadTaskGroups().catch((err) => {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+      });
+    });
+    $('task-groups-close').addEventListener('click', closeTaskGroupsPanel);
+    $('task-group-form').addEventListener('submit', submitTaskGroup);
+    $('task-group-edit-cancel').addEventListener('click', resetTaskGroupForm);
     $('new-task-btn').addEventListener('click', () => openTaskForm(null));
     $('task-detail-close').addEventListener('click', hideTaskDetail);
     $('task-detail-edit').addEventListener('click', () => {

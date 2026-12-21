@@ -34,7 +34,11 @@ if (!adminPassword) {
 const suffix = `${Date.now()}-${Math.floor(Math.random() * 1000)}`;
 const taskName = `ui-e2e-${suffix}`;
 const csrfTaskName = `ui-csrf-${suffix}`;
+const taskGroupName = `ui-group-${suffix}`;
+const renamedTaskGroupName = `ui-group-renamed-${suffix}`;
+const taskGroupDescription = 'created by ui_test.mjs';
 const createdTaskIDs = [];
+const createdGroupIDs = [];
 
 const mockNotifyHubRequests = [];
 let mockNotifyHubFail = false;
@@ -362,6 +366,34 @@ try {
   await page.click('#tab-tasks');
   await page.locator('#view-tasks').waitFor({ state: 'visible' });
 
+  // Task groups: admin creates a group through the management panel.
+  const taskHeaders = (await page.locator('#view-tasks table thead th').allTextContents()).map((text) => text.trim());
+  assert.deepEqual(taskHeaders, ['名称', '任务组', '类型', '调度', '状态', '下次运行', '操作'],
+    'tasks table should include the task group column');
+  await page.locator('#task-groups-manage-btn').waitFor({ state: 'visible' });
+  await page.click('#task-groups-manage-btn');
+  await page.locator('#task-groups-panel').waitFor({ state: 'visible' });
+  await page.fill('#task-group-name', taskGroupName);
+  await page.fill('#task-group-description', taskGroupDescription);
+  const groupCreatePromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/task-groups` && response.request().method() === 'POST',
+  );
+  await page.click('#task-group-submit');
+  const groupCreateResponse = await groupCreatePromise;
+  assert.equal(groupCreateResponse.status(), 201, 'task group creation should return 201');
+  const group = await groupCreateResponse.json();
+  createdGroupIDs.push(group.id);
+  assert.equal(group.name, taskGroupName);
+  assert.equal(group.description, taskGroupDescription);
+  assert.equal(group.task_count, 0);
+  const groupItem = page.locator(`.task-group-item[data-group-id="${group.id}"]`);
+  await groupItem.waitFor({ state: 'visible' });
+  assert.match(await groupItem.textContent(), new RegExp(taskGroupName));
+  assert.match(await groupItem.textContent(), /created by ui_test\.mjs/);
+  assert.match(await groupItem.textContent(), /0 个任务/);
+  await page.click('#task-groups-close');
+  await page.locator('#task-groups-panel').waitFor({ state: 'hidden' });
+
   // Create an interval task through the UI.
   await page.click('#new-task-btn');
   await page.locator('#task-form-panel').waitFor({ state: 'visible' });
@@ -371,6 +403,7 @@ try {
   await page.fill('#task-description', 'created by ui_test.mjs');
   await page.selectOption('#task-schedule-kind', 'interval');
   await page.fill('#task-interval', '3600');
+  await page.selectOption('#task-group-select', group.id);
   await page.fill('#task-config', JSON.stringify({ command: 'echo ui-e2e-ok' }, null, 2));
   const createPromise = page.waitForResponse(
     (response) => response.url() === `${base}/api/v1/tasks` && response.request().method() === 'POST',
@@ -378,22 +411,30 @@ try {
   await page.click('#task-form button[type=submit]');
   const createResponse = await createPromise;
   assert.equal(createResponse.status(), 201, 'task creation should return 201');
+  const createRequest = createResponse.request().postDataJSON();
+  assert.equal(createRequest.group_id, group.id, 'task creation should submit the selected group_id');
   const task = await createResponse.json();
   assert.equal(task.alert_enabled, true, 'created task should have alerts enabled');
+  assert.equal(task.group_id, group.id, 'created task should belong to the selected group');
+  assert.equal(task.group_name, taskGroupName, 'created task should return group_name');
   createdTaskIDs.push(task.id);
-  await taskRow(taskName);
+  const createdRow = await taskRow(taskName);
+  assert.equal((await createdRow.locator('td').nth(1).textContent()).trim(), taskGroupName,
+    'task row should display the group name');
 
   // Task detail is available to both roles.
   await page.getByRole('button', { name: taskName, exact: true }).click();
   await page.locator('#task-detail').waitFor({ state: 'visible' });
   assert.match(await page.locator('#task-detail-config').textContent(), /ui-e2e-ok/);
-  assert.match(await page.locator('#task-detail-meta').textContent(), /告警: 开启/);
+  const detailMeta = await page.locator('#task-detail-meta').textContent();
+  assert.match(detailMeta, /告警: 开启/);
+  assert.ok(detailMeta.includes(`任务组: ${taskGroupName}`), 'task detail should display the group name');
   await mkdir(screenshotDir, { recursive: true });
   await page.screenshot({ path: `${screenshotDir}/task-detail.png`, fullPage: true });
   await page.click('#task-detail-close');
   await page.locator('#task-detail').waitFor({ state: 'hidden' });
 
-  // Edit the task; a description-only edit must keep the interval schedule.
+  // Edit the task; a description-only edit must keep the interval schedule and group.
   const originalNextRun = task.next_run_at;
   let row = await taskRow(taskName);
   await row.getByRole('button', { name: '编辑', exact: true }).click();
@@ -401,6 +442,9 @@ try {
   assert.equal(await page.inputValue('#task-name'), taskName);
   assert.equal(await page.locator('#task-alert-enabled').isChecked(), true,
     'edit task form should reflect enabled alerts');
+  assert.equal(await page.inputValue('#task-group-select'), group.id,
+    'edit task form should preselect the current group');
+  await page.selectOption('#task-group-select', group.id);
   await page.fill('#task-description', 'edited by ui_test.mjs');
   await page.uncheck('#task-alert-enabled');
   const patchPromise = page.waitForResponse(
@@ -409,18 +453,153 @@ try {
   await page.click('#task-form button[type=submit]');
   const patchResponse = await patchPromise;
   assert.equal(patchResponse.status(), 200, 'task update should return 200');
+  const patchRequest = patchResponse.request().postDataJSON();
+  assert.equal(patchRequest.group_id, group.id, 'task edit should submit group_id');
   const patched = await patchResponse.json();
   assert.equal(patched.next_run_at, originalNextRun, 'editing metadata should not move the schedule');
   assert.equal(patched.alert_enabled, false, 'PATCH should persist alert_enabled=false');
+  assert.equal(patched.group_id, group.id, 'PATCH should preserve the task group');
+  assert.equal(patched.group_name, taskGroupName, 'PATCH response should include group_name');
   await page.locator('#task-form-panel').waitFor({ state: 'hidden' });
 
   // Reopen task detail and verify the alert switch state.
   row = await taskRow(taskName);
+  assert.equal((await row.locator('td').nth(1).textContent()).trim(), taskGroupName,
+    'edited task row should keep displaying the group name');
   await row.getByRole('button', { name: taskName, exact: true }).click();
   await page.locator('#task-detail').waitFor({ state: 'visible' });
   assert.match(await page.locator('#task-detail-meta').textContent(), /告警: 关闭/);
   await page.click('#task-detail-close');
   await page.locator('#task-detail').waitFor({ state: 'hidden' });
+
+  // Filter tasks by group and by ungrouped; the filter options include the group.
+  assert.equal(await page.locator(`#tasks-group-filter option[value="${group.id}"]`).count(), 1,
+    'task group filter should include the created group');
+  let filterResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/v1/tasks' &&
+      response.request().method() === 'GET' &&
+      url.searchParams.get('group_id') === group.id;
+  });
+  await page.selectOption('#tasks-group-filter', group.id);
+  assert.equal((await filterResponse).status(), 200, 'group filter load should return 200');
+  await taskRow(taskName);
+  assert.equal(await page.locator('#tasks-body tr').count(), 1, 'group filter should only show the grouped task');
+  filterResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/v1/tasks' &&
+      response.request().method() === 'GET' &&
+      url.searchParams.get('group_id') === 'none';
+  });
+  await page.selectOption('#tasks-group-filter', 'none');
+  assert.equal((await filterResponse).status(), 200, 'ungrouped filter load should return 200');
+  await page.locator('#tasks-body tr', { hasText: taskName }).waitFor({ state: 'detached' });
+  assert.equal(await page.locator('#tasks-body tr', { hasText: taskName }).count(), 0,
+    'grouped task should not appear in ungrouped filter');
+  filterResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/v1/tasks' &&
+      response.request().method() === 'GET' &&
+      !url.searchParams.has('group_id');
+  });
+  await page.selectOption('#tasks-group-filter', '');
+  assert.equal((await filterResponse).status(), 200, 'all-tasks filter load should return 200');
+  await taskRow(taskName);
+
+  // Rename the group from the management panel; task rows and detail follow.
+  await page.click('#task-groups-manage-btn');
+  await page.locator('#task-groups-panel').waitFor({ state: 'visible' });
+  const editGroupItem = page.locator(`.task-group-item[data-group-id="${group.id}"]`);
+  await editGroupItem.waitFor({ state: 'visible' });
+  await editGroupItem.locator('.task-group-edit').click();
+  assert.equal(await page.inputValue('#task-group-name'), taskGroupName,
+    'edit group form should be prefilled with the group name');
+  assert.equal(await page.inputValue('#task-group-description'), taskGroupDescription,
+    'edit group form should be prefilled with the group description');
+  assert.equal(await page.locator('#task-group-edit-cancel').isVisible(), true,
+    'cancel edit button should be visible while editing');
+  await page.click('#task-group-edit-cancel');
+  assert.equal(await page.inputValue('#task-group-name'), '',
+    'cancel edit should clear the group form');
+  assert.equal(await page.locator('#task-group-edit-cancel').isHidden(), true,
+    'cancel edit should return to create mode');
+  await editGroupItem.locator('.task-group-edit').click();
+  await page.fill('#task-group-name', renamedTaskGroupName);
+  const groupPatchPromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/task-groups/${group.id}` &&
+      response.request().method() === 'PATCH',
+  );
+  await page.click('#task-group-submit');
+  const groupPatchResponse = await groupPatchPromise;
+  assert.equal(groupPatchResponse.status(), 200, 'task group update should return 200');
+  const groupPatchRequest = groupPatchResponse.request().postDataJSON();
+  assert.equal(groupPatchRequest.name, renamedTaskGroupName);
+  assert.equal(groupPatchRequest.description, taskGroupDescription);
+  const renamedGroup = await groupPatchResponse.json();
+  assert.equal(renamedGroup.name, renamedTaskGroupName);
+  await page.waitForFunction(({ id, name }) => {
+    const item = [...document.querySelectorAll('.task-group-item')]
+      .find((node) => node.getAttribute('data-group-id') === id);
+    return item && item.textContent.includes(name) && item.textContent.includes('1 个任务');
+  }, { id: group.id, name: renamedTaskGroupName });
+  await page.waitForFunction(({ name, groupName }) => {
+    const task = [...document.querySelectorAll('#tasks-body tr')]
+      .find((node) => node.textContent.includes(name));
+    return task && task.children[1] && task.children[1].textContent.trim() === groupName;
+  }, { name: taskName, groupName: renamedTaskGroupName });
+  assert.equal(await page.inputValue('#task-group-name'), '', 'group form should reset after saving');
+  assert.equal(await page.locator('#task-group-edit-cancel').isHidden(), true,
+    'cancel edit button should hide after saving');
+  row = await taskRow(taskName);
+  assert.equal((await row.locator('td').nth(1).textContent()).trim(), renamedTaskGroupName,
+    'task row should show the renamed group');
+  await row.getByRole('button', { name: taskName, exact: true }).click();
+  await page.locator('#task-detail').waitFor({ state: 'visible' });
+  assert.ok((await page.locator('#task-detail-meta').textContent()).includes(`任务组: ${renamedTaskGroupName}`),
+    'task detail should show the renamed group');
+  await page.click('#task-detail-close');
+  await page.locator('#task-detail').waitFor({ state: 'hidden' });
+
+  // Delete the group; the task remains and becomes ungrouped.
+  const groupDeletePromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/task-groups/${group.id}` &&
+      response.request().method() === 'DELETE',
+  );
+  const deleteDialogPromise = new Promise((resolve, reject) => {
+    page.once('dialog', (dialog) => {
+      const message = dialog.message();
+      dialog.accept().then(() => resolve(message), reject);
+    });
+  });
+  await page.locator(`.task-group-item[data-group-id="${group.id}"] .task-group-delete`).click();
+  const deleteDialogMessage = await deleteDialogPromise;
+  assert.match(deleteDialogMessage, /组内 1 个任务将变为未分组，不会删除任务/);
+  const groupDeleteResponse = await groupDeletePromise;
+  assert.equal(groupDeleteResponse.status(), 204, 'task group deletion should return 204');
+  const deletedGroupIndex = createdGroupIDs.indexOf(group.id);
+  if (deletedGroupIndex >= 0) createdGroupIDs.splice(deletedGroupIndex, 1);
+  await page.waitForFunction((id) => {
+    const item = [...document.querySelectorAll('.task-group-item')]
+      .some((node) => node.getAttribute('data-group-id') === id);
+    const option = document.querySelector(`#tasks-group-filter option[value="${id}"]`);
+    return !item && !option;
+  }, group.id);
+  await page.waitForFunction((name) => {
+    const task = [...document.querySelectorAll('#tasks-body tr')]
+      .find((node) => node.textContent.includes(name));
+    return task && task.children[1] && task.children[1].textContent.trim() === '未分组';
+  }, taskName);
+  row = await taskRow(taskName);
+  assert.equal(await page.locator('#tasks-body tr', { hasText: taskName }).count(), 1,
+    'deleting a group must keep its tasks');
+  await row.getByRole('button', { name: taskName, exact: true }).click();
+  await page.locator('#task-detail').waitFor({ state: 'visible' });
+  assert.ok((await page.locator('#task-detail-meta').textContent()).includes('任务组: 未分组'),
+    'task detail should show ungrouped after group deletion');
+  await page.click('#task-detail-close');
+  await page.locator('#task-detail').waitFor({ state: 'hidden' });
+  await page.click('#task-groups-close');
+  await page.locator('#task-groups-panel').waitFor({ state: 'hidden' });
 
   // Pause and resume through the UI.
   row = await taskRow(taskName);
@@ -538,6 +717,20 @@ try {
   assert.equal(csrfTask.status, 201, 'session POST with CSRF should succeed');
   createdTaskIDs.push(csrfTask.body.id);
 
+  // Keep a group assigned to the task so operator sessions can see group info.
+  const operatorGroupName = `ui-op-group-${suffix}`;
+  const operatorGroupCreate = await api('POST', '/api/v1/task-groups', {
+    name: operatorGroupName,
+    description: 'operator visibility group',
+  });
+  assert.equal(operatorGroupCreate.status, 201, 'operator visibility group creation should return 201');
+  const operatorGroup = operatorGroupCreate.data;
+  createdGroupIDs.push(operatorGroup.id);
+  const operatorTaskAssign = await api('PATCH', `/api/v1/tasks/${task.id}`, { group_id: operatorGroup.id });
+  assert.equal(operatorTaskAssign.status, 200, 'assigning task group for operator check should return 200');
+  assert.equal(operatorTaskAssign.data.group_id, operatorGroup.id);
+  assert.equal(operatorTaskAssign.data.group_name, operatorGroupName);
+
   // Logout.
   const logoutPromise = page.waitForResponse(
     (response) => response.url() === `${base}/api/v1/session` && response.request().method() === 'DELETE',
@@ -552,16 +745,49 @@ try {
   assert.equal((await page.locator('#run-detail-meta').textContent()).trim(), '', 'logout must clear run detail meta');
   assert.equal(await page.locator('#run-alert-detail').isHidden(), true, 'logout must hide run alert detail');
   assert.equal((await page.locator('#run-alert-list').textContent()).trim(), '', 'logout must clear run alert list');
+  assert.equal((await page.locator('#task-groups-list').textContent()).trim(), '', 'logout must clear task groups list');
+  assert.equal(await page.locator('#tasks-group-filter option').count(), 0,
+    'logout must clear task group filter options');
+  assert.equal(await page.locator('#task-groups-panel').isHidden(), true, 'logout must hide task group panel');
 
   // Operator sessions can view and trigger, but not create/edit/delete.
   if (operatorPassword) {
     await login(operatorUsername, operatorPassword);
     assert.equal((await page.locator('#role-label').textContent()).trim(), 'operator');
     assert.equal(await page.locator('#new-task-btn').isHidden(), true, 'operator must not see the create button');
+    assert.equal(await page.locator('#task-groups-manage-btn').isHidden(), true,
+      'operator must not see the task group management button');
+    assert.equal(await page.locator('#task-groups-panel').isHidden(), true,
+      'operator must not see the task group management panel');
     assert.equal(await page.locator('#tab-alerts').isHidden(), true, 'operator must not see alert settings tab');
+    assert.equal(await page.locator('#tasks-group-filter').isVisible(), true,
+      'operator should see the task group filter');
+    assert.equal(await page.locator('#tasks-group-filter').isEnabled(), true,
+      'operator should be able to use the task group filter');
     const operatorRow = await taskRow(taskName);
     assert.equal(await operatorRow.getByRole('button', { name: '编辑', exact: true }).count(), 0);
     assert.equal(await operatorRow.getByRole('button', { name: '删除', exact: true }).count(), 0);
+    assert.equal((await operatorRow.locator('td').nth(1).textContent()).trim(), operatorGroupName,
+      'operator should see the task group column');
+    const operatorFilterOptions = await page.locator('#tasks-group-filter option').evaluateAll((options) =>
+      options.map((option) => ({ value: option.value, label: option.textContent.trim() })));
+    assert.ok(
+      operatorFilterOptions.some((option) => option.value === operatorGroup.id && option.label === operatorGroupName),
+      'operator should see task groups in the filter',
+    );
+    const operatorFilterPromise = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname === '/api/v1/tasks' &&
+        response.request().method() === 'GET' &&
+        url.searchParams.get('group_id') === operatorGroup.id;
+    });
+    await page.selectOption('#tasks-group-filter', operatorGroup.id);
+    assert.equal((await operatorFilterPromise).status(), 200, 'operator group filter should return 200');
+    const filteredOperatorRow = await taskRow(taskName);
+    await filteredOperatorRow.getByRole('button', { name: taskName, exact: true }).click();
+    await page.locator('#task-detail').waitFor({ state: 'visible' });
+    assert.ok((await page.locator('#task-detail-meta').textContent()).includes(`任务组: ${operatorGroupName}`),
+      'operator should see the task group in task detail');
   }
 
   await mkdir(screenshotDir, { recursive: true, mode: 0o700 });
@@ -578,6 +804,9 @@ try {
 } finally {
   for (const taskID of createdTaskIDs) {
     await api('DELETE', `/api/v1/tasks/${taskID}`).catch(() => {});
+  }
+  for (const groupID of createdGroupIDs) {
+    await api('DELETE', `/api/v1/task-groups/${groupID}`).catch(() => {});
   }
   await context.close();
   await browser.close();
