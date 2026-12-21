@@ -22,7 +22,7 @@ Authorization: Bearer <key>
 | 密钥 | 权限 |
 |---|---|
 | `TICKD_ADMIN_KEY` | 全部权限 |
-| `TICKD_OPERATOR_KEY` | 读取任务和运行、手动触发、取消运行、读取日志；不能创建、修改、删除、暂停/恢复任务 |
+| `TICKD_OPERATOR_KEY` | 读取任务、任务组和运行、手动触发、取消运行、读取日志；不能创建、修改、删除、暂停/恢复任务，也不能创建、修改、删除任务组 |
 
 API Key 只用于程序化 API 客户端，不能用于 Web UI 登录。认证失败按客户端 IP 限流。响应头 `X-Request-ID` 可用于排查。
 
@@ -203,6 +203,8 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
   "id": "01a26a7f-be79-761a-9563-e267d0b8f4f6",
   "name": "backup",
   "description": "每日全量备份",
+  "group_id": null,
+  "group_name": "",
   "type": "shell",
   "schedule": {
     "kind": "cron",
@@ -229,7 +231,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 }
 ```
 
-列表与详情中的任务对象始终包含 `alert_enabled`。
+列表与详情中的任务对象始终包含 `alert_enabled`、`group_id`、`group_name`。未分组时 `group_id` 为 `null`，`group_name` 为空字符串；已分组时 `group_id` 为任务组 ID，`group_name` 为查询时关联的当前组名（组改名后立即反映，无需更新任务行）。创建、修改、暂停/恢复任务响应同样包含这两个字段。
 
 ## 调度配置
 
@@ -267,6 +269,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 {
   "name": "backup",
   "description": "每日全量备份",
+  "group_id": null,
   "type": "shell",
   "schedule": {"kind": "cron", "cron": "0 3 * * *", "timezone": "Asia/Shanghai"},
   "config": {"command": "./backup.sh --full"},
@@ -288,6 +291,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 | 字段 | 必填 | 默认值 | 说明 |
 |---|---|---|---|
 | `name` | 是 | | 1~64 字符，字母/数字/`.`/`-`/`_`，不能以 `.` 开头 |
+| `group_id` | 否 | 未分组 | 可选任务组 ID；省略、`null` 或空字符串表示未分组，非空值必须指向已存在的任务组，否则返回 `400 invalid_request`（字段 `group_id`） |
 | `type` | 是 | | `shell` 或 `http` |
 | `schedule` | 是 | | 见上文 |
 | `config` | 是 | | 见下文 |
@@ -304,7 +308,11 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 
 `GET /api/v1/tasks`
 
-查询参数：`enabled=true|false`、`type=shell|http`、`q=<name>`、`page`、`page_size`（最大 100，`page` 最大 1000000）。
+查询参数：`enabled=true|false`、`type=shell|http`、`group_id=<任务组 ID>|none`、`q=<name>`、`page`、`page_size`（最大 100，`page` 最大 1000000）。
+
+- `group_id` 省略或空字符串：不按组筛选；`group_id=none`：仅返回未分组任务；`group_id=<任务组 ID>`：仅返回该组任务。不存在的任务组 ID 返回空列表（与 `type` 筛选行为一致）。
+- `group_id` 可与 `enabled`、`type`、`q` 和分页参数组合使用。
+- 列表项任务对象均包含 `group_id` 和 `group_name`。
 
 列表项**不包含** `config`，避免大配置随列表轮询传输；需要完整配置时调用任务详情接口。
 
@@ -322,7 +330,9 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 
 `PATCH /api/v1/tasks/{id}`（管理员）
 
-请求体可以只包含要修改的字段，支持创建接口的全部字段（含 `alert_enabled`）以及 `enabled`。`enabled=false` 等价暂停（同时设置 `paused=true`），`enabled=true` 恢复；修改调度后会从当前时间重新计算 `next_run_at`，不会补跑旧周期。修改 `alert_enabled` 不改变已生成/运行中运行的快照，后续新运行使用新值；缺少该字段的历史快照按开启告警处理。
+请求体可以只包含要修改的字段，支持创建接口的全部字段（含 `alert_enabled`、`group_id`）以及 `enabled`。`enabled=false` 等价暂停（同时设置 `paused=true`），`enabled=true` 恢复；修改调度后会从当前时间重新计算 `next_run_at`，不会补跑旧周期。修改 `alert_enabled` 不改变已生成/运行中运行的快照，后续新运行使用新值；缺少该字段的历史快照按开启告警处理。
+
+`group_id` 采用可空可选字段语义：省略表示保持不变（修改名称、描述、告警等不会清除分组）；`null` 或空字符串表示解除分组；非空值必须指向已存在的任务组，否则返回 `400 invalid_request`（字段 `group_id`）。仅修改 `group_id` 不重新计算 `next_run_at`，不跳过排队中的运行，仍正常递增 `revision` 和 `updated_at`。暂停/恢复以及签到配置重新保存等部分更新流程均保留原 `group_id`。
 
 ```json
 {
@@ -340,8 +350,8 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 
 ### 暂停 / 恢复
 
-- `POST /api/v1/tasks/{id}/pause`：停止未来调度，排队中的运行标记为 `skipped(task_disabled)`。
-- `POST /api/v1/tasks/{id}/resume`：从当前时间重算下一次，不补跑暂停期间。
+- `POST /api/v1/tasks/{id}/pause`：停止未来调度，排队中的运行标记为 `skipped(task_disabled)`；保留任务原 `group_id`。
+- `POST /api/v1/tasks/{id}/resume`：从当前时间重算下一次，不补跑暂停期间；保留任务原 `group_id`。
 
 ### 手动触发
 
@@ -354,6 +364,57 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 ```
 
 任务使用当前配置快照。`forbid` 策略下正在运行时返回 `409 conflict`；队列满返回 `409 queue_full`。已暂停任务允许手动触发。
+
+## 任务组接口
+
+任务组用于对任务做轻量逻辑分组和筛选（纯分组管理）：一个任务最多属于一个任务组，也可以不属于任何组；组内任务的调度、执行、重试、并发、告警、工作目录、运行记录和日志完全独立，分组不写入运行快照。所有写接口仅管理员可用，`admin` 和 `operator` 均可读取任务组；请求体沿用严格 JSON 解析（拒绝未知字段），未鉴权返回 `401 unauthorized`，operator 写操作返回 `403 forbidden`。
+
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| GET | `/api/v1/task-groups` | admin/operator | 列出全部任务组（按 `created_at ASC, id ASC`），不分页，返回 `{"items": [...]}` |
+| POST | `/api/v1/task-groups` | admin | 创建任务组，返回 `201` 和任务组对象 |
+| PATCH | `/api/v1/task-groups/{id}` | admin | 修改名称/描述，返回 `200` 和任务组对象 |
+| DELETE | `/api/v1/task-groups/{id}` | admin | 删除任务组并解除组内任务归属，返回 `204` |
+
+任务组对象：
+
+```json
+{
+  "id": "01a26a80-4ce5-76af-b13e-9aba0eec5580",
+  "name": "每日签到",
+  "description": "签到相关任务",
+  "task_count": 2,
+  "created_at": "2026-12-21T08:00:00Z",
+  "updated_at": "2026-12-21T08:00:00Z"
+}
+```
+
+- `task_count` 为当前归属该组且未删除的任务数；删除任务不删除任务组，组内最后一个任务删除后 `task_count` 为 0。
+- 创建请求 `{"name":"每日签到","description":"可选描述"}`；`description` 省略时为空字符串。成功返回 `201` 和任务组对象。
+- `name`：去除首尾空白后必填，长度 1~64 个 Unicode 字符（按 rune 计数），禁止控制字符；修改时显式提交空名称返回 `400 invalid_request`（字段 `name`）。组名全局唯一、精确匹配（区分大小写），重名返回 `409 conflict`。
+- `description`：可选，去除首尾空白，UTF-8 编码不超过 4096 字节，不允许 NUL 字符；不合法返回 `400 invalid_request`（字段 `description`）。
+- 更新请求 `PATCH /api/v1/task-groups/{id}` 支持 `name`、`description` 任意子集，省略字段保持不变；空对象 `{}` 返回当前任务组且不修改 `updated_at`。任务组不存在返回 `404 not_found`。
+- 删除任务组在单个事务中先将组内任务的 `group_id` 置空再删除任务组记录，返回 `204`；任务组不存在返回 `404 not_found`。此操作保留全部任务，不修改任务的 `revision`、`next_run_at`、`updated_at`、调度、状态、配置、运行记录或日志，也不影响后续调度和手动触发；组内任务之后在任务接口中表现为未分组（`group_id: null`、`group_name: ""`）。
+
+错误码：
+
+| HTTP | code | 场景 |
+|---|---|---|
+| 400 | `invalid_request` | 名称/描述不合法或请求体含未知字段（带 `field`） |
+| 401 | `unauthorized` | 未认证 |
+| 403 | `forbidden` | operator 调用任务组写接口 |
+| 404 | `not_found` | 任务组不存在 |
+| 409 | `conflict` | 任务组名称重复 |
+| 413 | `payload_too_large` | 请求体超过 1 MiB |
+
+与任务接口的关联：
+
+- 任务对象（列表、详情、创建、修改、暂停/恢复响应）始终返回 `group_id` 和 `group_name`；未分组时分别为 `null` 和 `""`。
+- `POST /api/v1/tasks` 的可选 `group_id` 省略、`null` 或空字符串表示未分组；非空值必须指向已存在的任务组，否则返回 `400 invalid_request`（字段 `group_id`）。
+- `PATCH /api/v1/tasks/{id}` 的 `group_id`：省略表示保持不变；`null` 或空字符串表示解除分组；非空值必须指向已存在的任务组，否则返回 `400 invalid_request`（字段 `group_id`）。仅修改分组不重新计算 `next_run_at`、不跳过排队中的运行，仍递增 `revision` 和 `updated_at`。
+- 重命名任务组后，任务列表和详情通过关联查询立即显示新组名，无需更新任务记录。
+- 任务列表支持 `group_id=<任务组 ID>` 与 `group_id=none`（仅未分组）筛选，详见“任务列表”。运行记录不按任务组筛选，分组不进入运行快照。
+- 签到插件新生成的任务默认为未分组；已有签到任务重新保存配置时保留当前分组。
 
 ## 执行配置
 

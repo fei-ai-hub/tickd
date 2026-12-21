@@ -13,7 +13,7 @@
 ## 0. 摘要
 
 - **定位**：单机自托管的定时任务服务，API 优先，内置同源 Web 管理界面。
-- **能力**：Shell / HTTP 任务，cron / interval / once 调度，超时、重试、并发控制、手动触发、取消、运行历史和日志，任务级告警开关与每次运行的告警状态/逐目标投递结果。
+- **能力**：Shell / HTTP 任务，cron / interval / once 调度，超时、重试、并发控制、手动触发、取消、运行历史和日志，任务级告警开关与每次运行的告警状态/逐目标投递结果，任务组（纯分组管理）与按组筛选。
 - **可靠性**：SQLite 作为持久队列，调度与执行解耦；重启后恢复队列，运行中崩溃默认标记为 `interrupted`，不自动重跑非幂等任务。
 - **运维**：单容器 Compose，SQLite + 本地日志，通用 Webhook 与经 Web UI/API 配置的 notify-hub 告警，Prometheus 指标。
 - **安全边界**：能创建 Shell 任务等同于容器内任意命令执行，API 必须限制在内网并妥善保管密钥；notify-hub 发送密钥使用主密钥以 AES-256-GCM 加密后存入 SQLite。
@@ -42,6 +42,7 @@ tickd 的目标是提供一个**单机自托管、API 优先**的定时任务执
 ### 2.1 v1 包含
 
 - 任务类型：`shell`、`http`
+- 任务组：独立任务组管理与任务单组归属、按组/未分组筛选（纯分组管理，不影响调度与执行）
 - 调度方式：5 字段 cron、固定间隔、一次性
 - 任务时区、错过触发（misfire）策略
 - 任务级并发策略、全局 worker 池、队列上限
@@ -129,6 +130,7 @@ tickd 的目标是提供一个**单机自托管、API 优先**的定时任务执
 | D8 | Shell 使用独立进程组，两级信号终止 | 保证子进程被清理，避免孤儿进程 | 只 kill 父进程 |
 | D9 | 时间统一存 UTC，调度按任务时区计算 | 避免跨时区和夏令时歧义 | 全部存本地时间 |
 | D10 | Web UI 使用用户名/密码 + 同源会话认证 | 浏览器提交用户名/密码后使用 HttpOnly Cookie + CSRF，不把凭据放进 localStorage；API Key 留给程序化客户端 | 前端保存 API Key |
+| D11 | 任务组采用独立表 + 任务单组外键 | `task_groups` 独立管理名称/描述，`tasks.group_id` 可空外键（删除组 `ON DELETE SET NULL`）；删除任务组只解除归属不删任务，组内任务保持完全独立，分组不进入运行快照 | 多对多标签（交互与删除语义复杂）；仅在任务表存组名字符串（无法保留空组、改名需批量更新且易冲突） |
 
 ## 6. 详细设计
 
@@ -139,6 +141,7 @@ tickd 的目标是提供一个**单机自托管、API 优先**的定时任务执
 任务定义和调度配置，包含：
 
 - 基本信息：名称、描述、类型、启用状态。
+- 分组归属：`group_id`（可空，指向 `task_groups.id`，一个任务最多属于一个任务组）和查询时派生的 `group_name`（未分组为空字符串）。
 - 调度配置：cron / interval / once，时区，misfire 策略。
 - 执行配置：Shell 命令或 HTTP 请求参数。
 - 运行约束：超时、最大尝试次数、退避、并发策略、jitter。
@@ -146,6 +149,10 @@ tickd 的目标是提供一个**单机自托管、API 优先**的定时任务执
 - 调度状态：`next_run_at`。
 
 任务配置在生成运行记录时做快照写入运行记录，快照包含 `alert_enabled`（JSON 字段 `alert_enabled`）；旧快照缺少该字段时按 `true` 处理。已排队和运行中的任务都不受后续编辑影响，修改任务告警开关只对之后新建的运行生效。
+
+**TaskGroup（任务组）**
+
+轻量逻辑分组，只承担组织管理职责，包含 `id`（UUIDv7）、`name`（全局唯一，去空白后 1~64 个 Unicode 字符，禁止控制字符）、`description`（去空白后不超过 4096 字节，禁止 NUL）、`created_at` 和 `updated_at`；查询时派生 `task_count`（归属该组且未删除的任务数）。一个任务最多属于一个任务组，组内任务的调度、执行、重试、并发、告警、工作目录、运行记录和日志完全独立，互不影响；分组不写入运行快照（`RunSnapshot`/`config_snapshot_json`），不提供组级配置、调度、暂停/触发、告警或批量操作。删除任务组仅解除组内任务归属，不删除任务。
 
 **Run（运行）**
 
@@ -233,10 +240,16 @@ for task in tasks:
 | 创建任务未指定告警开关 | `alert_enabled` 默认为 `true`；Checkin 生成任务同样默认开启 |
 | 修改调度 | 立即按新调度重算下一次，不补跑旧周期 |
 | 修改告警开关 | 更新 `alert_enabled`；不改变已生成/运行中运行的快照，后续新运行使用新值 |
-| 暂停 | `enabled = 0`，不再产生计划运行；已排队运行标记为 `skipped` |
-| 恢复 | `enabled = 1`，按当前时间重算下一次，不补跑暂停期间 |
-| 删除 | 软删除任务并删除其全部运行记录与日志文件；存在 `running` 运行时返回 `409 conflict`，任务、运行记录与日志均保持不变 |
+| 创建任务未指定任务组 | 省略、`null` 或空字符串表示未分组；非空值必须指向已存在的任务组，否则返回 `400 invalid_request`（字段 `group_id`）；签到生成的新任务默认未分组 |
+| 修改任务组归属 | `PATCH` 省略表示不变，`null` 或空字符串解除分组，非空值必须指向已存在任务组；仅修改 `group_id` 不重算 `next_run_at`、不跳过排队运行，仍递增 `revision` 与 `updated_at` |
+| 重命名任务组 | 任务列表/详情通过关联查询立即显示新组名，无需更新任务行 |
+| 删除任务组 | 单事务解除组内任务归属并删除组记录；保留全部任务，不修改任务 `revision`/`next_run_at`/`updated_at`/调度/状态/配置/运行记录/日志，不影响后续调度与手动触发；组不存在返回 `404 not_found` |
+| 暂停 | `enabled = 0`，不再产生计划运行；已排队运行标记为 `skipped`；保留原 `group_id` |
+| 恢复 | `enabled = 1`，按当前时间重算下一次，不补跑暂停期间；保留原 `group_id` |
+| 删除 | 软删除任务并删除其全部运行记录与日志文件；存在 `running` 运行时返回 `409 conflict`，任务、运行记录与日志均保持不变；不删除所属任务组 |
 | 手动触发已暂停任务 | 允许，属于显式操作，仍受并发策略限制 |
+
+其他任务部分更新流程（如签到配置重新保存）同样保留原有 `group_id`；组内最后一个任务被删除后任务组仍保留，`task_count` 变为 0。
 
 ### 6.3 运行状态机
 
@@ -624,6 +637,17 @@ CREATE TABLE alert_settings (
     updated_at                  INTEGER NOT NULL
 );
 
+CREATE TABLE task_groups (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX ux_task_groups_name
+    ON task_groups(name);
+
 CREATE TABLE tasks (
     id                      TEXT PRIMARY KEY,
     name                    TEXT NOT NULL,
@@ -650,6 +674,7 @@ CREATE TABLE tasks (
     idempotent              INTEGER NOT NULL DEFAULT 0,
     revision                INTEGER NOT NULL DEFAULT 1,
     paused                  INTEGER NOT NULL DEFAULT 0,
+    group_id                TEXT REFERENCES task_groups(id) ON DELETE SET NULL,
     created_at              INTEGER NOT NULL,
     updated_at              INTEGER NOT NULL,
     deleted_at              INTEGER
@@ -660,6 +685,9 @@ CREATE UNIQUE INDEX ux_tasks_active_name
 
 CREATE INDEX ix_tasks_due
     ON tasks(next_run_at) WHERE enabled = 1 AND deleted_at IS NULL;
+
+CREATE INDEX ix_tasks_group
+    ON tasks(group_id) WHERE deleted_at IS NULL;
 
 CREATE TABLE task_runs (
     id                    TEXT PRIMARY KEY,
@@ -726,6 +754,7 @@ CREATE TABLE run_alert_deliveries (
 - `dispatch_when_disabled` 标记“计划耗尽后的最后一次运行”或手动运行；Dispatcher 允许这类运行在任务因计划耗尽而禁用时执行，但显式暂停仍会阻止非手动运行。
 - `alert_settings` 是单例表（`id = 1`，迁移 `007_alert_settings.sql`），无记录时返回默认关闭配置和 25 秒超时；`notify_hub_channels` 保存 JSON 字符串数组；`notify_hub_send_key` 只允许空字符串或 `enc:v1:` 密文，启动时校验非空密文必须能被当前主密钥解密。
 - 任务告警字段和明细表由迁移 `008_task_alerts.sql` 新增：`tasks.alert_enabled` 默认 `1`，已有任务迁移后保持开启；`task_runs.alert_status` 默认空字符串，取值为 `""`/`disabled`/`unconfigured`/`pending`/`sent`/`partial`/`failed`/`dropped`；`run_alert_deliveries` 以 `(run_id, target)` 为主键，`target` 固定为 `webhook`/`notify_hub`，`status` 为 `success`/`failed`/`dropped`，`error` 写库前截断到最多 1024 个字符，运行删除时 `ON DELETE CASCADE` 清理明细。
+- 任务组由迁移 `009_task_groups.sql` 新增：`task_groups` 保存 `id`、`name`（精确匹配唯一索引 `ux_task_groups_name`）、`description`、`created_at`、`updated_at`；`tasks.group_id` 为可空外键，引用 `task_groups(id)` 并带 `ON DELETE SET NULL`，配合 `ix_tasks_group`（仅未删除任务）支持按组筛选。已有任务迁移后 `group_id` 为 `NULL`（未分组）。删除任务组时在单个事务中先将组内任务（含软删除任务，保持外键一致）的 `group_id` 置空再删除组记录；`task_count` 仅统计未删除任务。分组不写入 `task_runs.config_snapshot_json` 运行快照或运行记录，也不修改调度器查询。
 
 ## 8. API 设计
 
@@ -811,7 +840,7 @@ Web UI 使用独立的用户名/密码登录：
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
 | POST | `/tasks` | admin | 创建任务 |
-| GET | `/tasks` | admin/operator | 列表，支持 `enabled`、`type`、`q`、分页；不返回 `config` |
+| GET | `/tasks` | admin/operator | 列表，支持 `enabled`、`type`、`group_id`（任务组 ID 或 `none`）、`q`、分页；不返回 `config` |
 | GET | `/tasks/{id}` | admin/operator | 任务详情，包含 `config`；operator 的敏感值会脱敏 |
 | PATCH | `/tasks/{id}` | admin | 局部更新 |
 | DELETE | `/tasks/{id}` | admin | 软删除任务并删除全部运行记录与日志；运行中返回 409 |
@@ -852,6 +881,19 @@ Web UI 使用独立的用户名/密码登录：
 
 手动触发成功返回 `202` 和 `{ "run_id": "..." }`，使用当前任务配置快照。`forbid` 且任务正在运行返回 `409 conflict`；队列已满返回 `409 queue_full`。
 
+**任务组字段与接口**
+
+任务对象（列表、详情、创建、更新、暂停/恢复）始终返回 `group_id`（未分组为 `null`）和 `group_name`（未分组为 `""`，由关联 `task_groups` 查询派生，组改名后立即反映）。创建任务 `group_id` 省略、`null` 或空字符串表示未分组；`PATCH /tasks/{id}` 省略表示不变、`null` 或空字符串解除分组、非空值必须指向已存在的组；仅修改分组不重算 `next_run_at`、不跳过排队运行。任务列表 `group_id=<任务组 ID>` 仅返回该组任务，`group_id=none` 仅返回未分组任务，不存在的组 ID 返回空列表，可与 `enabled`、`type`、`q` 和分页组合。
+
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| GET | `/task-groups` | admin/operator | 列出全部任务组（按 `created_at ASC, id ASC`），含活跃任务数 `task_count`，不分页 |
+| POST | `/task-groups` | admin | 创建任务组，返回 `201` |
+| PATCH | `/task-groups/{id}` | admin | 局部更新名称/描述，返回 `200` |
+| DELETE | `/task-groups/{id}` | admin | 删除任务组并解除组内任务归属，返回 `204` |
+
+任务组对象字段：`id`、`name`、`description`、`task_count`、`created_at`、`updated_at`。`name` 去除首尾空白后 1~64 个 Unicode 字符、禁止控制字符、全局唯一（重复返回 `409 conflict`）；`description` 去除首尾空白后不超过 4096 字节且禁止 NUL；`PATCH` 未提供字段保持不变，空对象不修改 `updated_at`；组不存在返回 `404 not_found`；operator 写操作返回 `403 forbidden`；请求体严格 JSON 解析（拒绝未知字段），不合法返回 `400 invalid_request`（带字段名）。
+
 ### 8.4 运行接口
 
 | 方法 | 路径 | 权限 | 说明 |
@@ -890,7 +932,7 @@ Web UI 使用独立的用户名/密码登录：
 Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源路由。
 
 - **同源部署**：UI 静态资源通过 `go:embed` 编进二进制，从 `/ui/` 提供，访问 `/` 重定向到 `/ui/`；API 仍在 `/api/v1`，不启用 CORS，不新增前端容器。
-- **页面范围**：任务列表、创建/编辑、详情、暂停/恢复、手动触发；运行列表与筛选；运行详情与日志 tail；取消运行；管理员告警设置（notify-hub）。首版 UI 不提供任务依赖图。
+- **页面范围**：任务列表、创建/编辑、详情、暂停/恢复、手动触发；任务组管理与按组筛选；运行列表与筛选；运行详情与日志 tail；取消运行；管理员告警设置（notify-hub）。首版 UI 不提供任务依赖图。
 - **会话接口**：
   - `POST /api/v1/session`：用管理员/运维用户名和密码登录，成功返回角色和 CSRF token，并设置 `tickd_session` Cookie。
   - `GET /api/v1/session`：返回当前角色和 CSRF token。
@@ -901,7 +943,8 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - **会话生命周期**：256-bit 随机 ID，服务端内存存储；空闲 30 分钟或绝对 12 小时过期；进程重启后全部失效，需要重新登录。改密成功后该角色的其他会话立即失效。
 - **凭据处理**：环境变量密码仅用于初始化和重置；用户密码以 bcrypt 哈希保存在 SQLite。浏览器只在登录时提交一次用户名和密码，不写入 localStorage/sessionStorage；CSRF token 只保存在内存；页面不展示解析后的环境变量。忘记密码时通过修改环境变量密码并重启重置，重置后再次强制改密。
 - **前端技术栈**：原生 ES2020 + HTML/CSS 单页应用，无框架、无运行时构建链；源码位于 `web/`，通过 `go:embed` 编入二进制。约束同源、嵌入式发布和上述安全属性。
-- **权限映射**：管理员登录后可创建、编辑、删除、暂停/恢复任务，并可访问「告警设置」页配置 notify-hub；运维登录后只能查看、手动触发、取消运行和读取日志，界面同时隐藏管理员操作与告警设置页。
+- **权限映射**：管理员登录后可创建、编辑、删除、暂停/恢复任务，管理任务组，并可访问「告警设置」页配置 notify-hub；运维登录后只能查看、手动触发、取消运行和读取日志，界面同时隐藏管理员操作、任务组管理入口与告警设置页。
+- **任务组管理与筛选**：任务页工具区新增任务组筛选下拉（「全部任务组」/「未分组」/各组名称），筛选状态保存在前端 state，切换后回到第 1 页并请求 `GET /tasks?group_id=...`；当前筛选的组被删除后重置为全部。任务表格在名称与类型之间新增「任务组」列，显示组名或「未分组」；任务详情 meta 显示所属任务组，组改名或任务改分组后在刷新时同步更新。管理员任务页显示「任务组管理」按钮，展开/收起管理面板，可创建、编辑（名称/描述）和删除任务组，删除确认提示组内 N 个任务将变为未分组且不会删除任务；删除当前筛选组后刷新分组与任务列表。任务新建/编辑表单新增「任务组」下拉（「未分组」+ 各组，未分组提交 `group_id: null`），编辑时回填当前值。运维角色仍可查看组列、使用筛选，但看不到管理面板与任务编辑写操作。组名/描述通过 `textContent`/`Option` 按纯文本渲染，不拼接 HTML。
 - **任务告警开关**：任务表单提供「失败/中断时发送告警」复选框（`#task-alert-enabled`），新建默认选中，编辑时按任务 `alert_enabled` 回填，提交时随任务请求发送；任务详情 meta 显示「告警: 开启/关闭」。
 - **运行告警展示**：运行列表在「状态」列后增加「告警」列，用徽章展示 `alert_status`（空值显示 `—`，其余映射中文标签与状态色）；运行详情 meta 显示告警汇总状态，并新增「告警发送情况」区块按目标展示投递状态和失败错误，无明细时显示已关闭/未配置/队列丢弃等说明。切换或加载运行、登出时清空该区块 DOM，避免残留上一运行内容；错误文本不含发送密钥。
 - **DAG**：不在 UI 规划内；若后续确认，单独设计工作流模型和页面，不复用任务详情页强行拼装。
@@ -915,7 +958,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - 字段值作为任务环境变量传入插件；保存时发送空字符串或 `***` 表示保留已有密钥。`select` 保存值必须在 `options` 内，`checkbox` 规范化为 `"true"`/`"false"`，非 secret 空值使用 `default`；manifest 的 `options` 仅用于 select，secret/file 字段禁止默认值。
 - `file: true` 的敏感字段写入 `TICKD_CHECKIN_DIR/.secrets/<plugin>/` 下以 `<key>.` 为前缀的唯一文件（目录 `0700`、文件 `0600`），任务只拿到 `<KEY>_FILE` 路径；这样 Cookie 等明文不会进入任务配置或运行快照。V2EX、NodeSeek 插件使用该模式。
 - 无法解析或校验失败的插件会被跳过，API 返回 `warnings`，不会让整个签到页 500。
-- 删除插件目录不会删除已创建的 `checkin-<id>` 任务，需要在任务页面手动暂停或删除；删除任务时会同时删除映射。
+- 删除插件目录不会删除已创建的 `checkin-<id>` 任务，需要在任务页面手动暂停或删除；删除任务时会同时删除映射。签到生成的新任务默认未分组；已存在的签到任务重新保存配置时保留当前任务组归属。
 - v0.4.1 补充 NodeSeek 签到插件（固定/随机奖励、Cloudflare/风控分类）和 `checkins/PLUGIN_GUIDE.md` 开发规范。
 - v0.4.2 根据代码审查加固：签到 secret 改为唯一版本化文件、任务与 mapping 事务化、补 `checkin_sites.task_id` 外键；登录/代理头/SSRF/重定向/调度重试/迁移等修复见 `docs/code-review/`。
 
@@ -1167,9 +1210,9 @@ tickd/
 │   ├── model/              # 领域模型与状态常量
 │   ├── scheduler/          # 调度与派发
 │   ├── secure/             # AES-256-GCM 加解密与 enc:v1: 密文格式
-│   ├── service/            # 任务/运行业务逻辑与告警设置校验/更新
+│   ├── service/            # 任务/运行/任务组业务逻辑与告警设置校验/更新
 │   ├── session/            # 浏览器会话存储（v0.2）
-│   └── store/              # SQLite 存储与迁移（含加密告警设置）
+│   └── store/              # SQLite 存储与迁移（含任务组、加密告警设置）
 ├── web/                    # Web UI 源码与 go:embed 入口（含管理员告警设置页）
 ├── checkins/               # 网站每日签到脚本（v2ex 等，由 tickd 调度）
 ├── docs/
@@ -1203,6 +1246,7 @@ tickd/
 - AES-256-GCM 加解密、随机 nonce、篡改/错误密钥/格式校验；主密钥 hex/base64/文件解析与启动校验。
 - 告警设置校验、发送密钥保留/替换、数据库仅保存 `enc:v1:` 密文、启动拒绝明文或错误主密钥密文。
 - notify-hub 请求映射、响应与重试分类、`Retry-After`、幂等键、与 Webhook 独立投递及运行时启停。
+- 任务组名称/描述校验、唯一冲突、任务分组与 `group_id` 部分更新语义、删除任务组仅解除归属与按组/未分组筛选。
 
 ### 14.2 集成测试
 
@@ -1223,6 +1267,7 @@ tickd/
 4. 错误密钥、限流、非法参数。
 5. 重启容器，验证历史保留和 `queued` 恢复。
 6. v0.2：`scripts/ui_test.mjs` 使用 Playwright 覆盖登录、任务创建、手动触发、日志查看；验证 Cookie 认证的写请求缺少 CSRF 时被拒绝。
+7. 任务组：`scripts/ui_test.mjs` 覆盖管理员创建任务组、给任务分组、按组/未分组筛选、任务组改名同步显示、删除任务组后任务保留为未分组，以及运维可查看组名和筛选但不可管理或编辑任务。
 
 ### 14.4 质量门禁
 
@@ -1270,4 +1315,4 @@ v0.1 已实现 M1 + M2；v0.2 已实现 M3 中的 Web UI 部分（任务管理�
 6. **后续范围**：Web UI 已纳入 v0.2；DAG 暂定不排期。如果 DAG 要做，是否接受单独的 `workflows` / `workflow_runs` 模型，而不是改造现有任务表？
 7. **Web UI 技术栈**：已选择原生 ES2020 + HTML/CSS，零框架、零构建链，源码在 `web/` 并通过 `go:embed` 发布。
 
-v0.1 已按本设计实现；v0.2 已实现 Web UI；v0.3.0 已实现 Web UI 首次登录强制改密/密码重置，并在镜像中内置 Python 3 和 git；v0.4.0 已实现插件化签到页面、签到任务映射和敏感输入 secret 文件；v0.4.1 补充 NodeSeek 签到插件和插件开发规范；v0.4.2 完成代码审查修复与安全加固；v0.5.0 完成可选的 notify-hub 告警设置、主密钥加密发送密钥与多目标告警投递；v0.6.0 增加任务级告警开关、运行告警汇总状态与逐目标投递明细，并实现删除任务时同步删除运行记录与日志；v0.6.1 修复为仅在重试耗尽后的最终终态发送告警，中断恢复排入自动重试时延迟告警，并发重叠时延后执行排队重试以避免丢失告警；v0.7.0 新增告警设置渠道自动加载与多选下拉框（后端代理 notify-hub 可用渠道接口，保留不可用的已保存渠道并保持发送密钥不出后端）；v0.8.0 将 Shell 任务默认工作目录隔离为 `<TICKD_WORK_DIR>/tasks/<task-id>`，兼容旧根目录 `workdir`，删除任务清理自动工作目录并保留显式自定义目录；v0.9.0 为签到插件增加 `select`/`checkbox` 类型、`options` 和 `default` 支持，NodeSeek 随机奖励改为下拉选择。以上其余条目为后续版本或运维决策的待确认项。
+v0.1 已按本设计实现；v0.2 已实现 Web UI；v0.3.0 已实现 Web UI 首次登录强制改密/密码重置，并在镜像中内置 Python 3 和 git；v0.4.0 已实现插件化签到页面、签到任务映射和敏感输入 secret 文件；v0.4.1 补充 NodeSeek 签到插件和插件开发规范；v0.4.2 完成代码审查修复与安全加固；v0.5.0 完成可选的 notify-hub 告警设置、主密钥加密发送密钥与多目标告警投递；v0.6.0 增加任务级告警开关、运行告警汇总状态与逐目标投递明细，并实现删除任务时同步删除运行记录与日志；v0.6.1 修复为仅在重试耗尽后的最终终态发送告警，中断恢复排入自动重试时延迟告警，并发重叠时延后执行排队重试以避免丢失告警；v0.7.0 新增告警设置渠道自动加载与多选下拉框（后端代理 notify-hub 可用渠道接口，保留不可用的已保存渠道并保持发送密钥不出后端）；v0.8.0 将 Shell 任务默认工作目录隔离为 `<TICKD_WORK_DIR>/tasks/<task-id>`，兼容旧根目录 `workdir`，删除任务清理自动工作目录并保留显式自定义目录；v0.9.0 为签到插件增加 `select`/`checkbox` 类型、`options` 和 `default` 支持，NodeSeek 随机奖励改为下拉选择。当前开发分支已实现任务组（纯分组管理）：独立 `task_groups` 表与 `tasks.group_id` 单组归属、管理员任务组 CRUD、任务列表按组/未分组筛选及 Web UI 管理，设计见 `docs/superpowers/specs/2026-12-21-task-groups-design.md`；尚未指定发布版本号，以维护者发布指令为准。以上其余条目为后续版本或运维决策的待确认项。

@@ -7,9 +7,10 @@
 ## 特性
 
 - 任务类型：Shell 命令、HTTP 请求
+- 任务组（纯分组管理）：管理员创建/改名/删除任务组并将任务归属到单个组，任务列表按组或未分组筛选；组内任务调度、执行、告警等完全独立，删除任务组仅解除归属不删除任务
 - 镜像内置 Python 3 和 git，可直接调度 Python 脚本和需要拉取仓库的任务
 - `checkins/` 目录附带可由 tickd 调度的网站每日签到脚本（V2EX、NodeSeek）
-- 内置同源 Web 管理界面：任务创建/编辑/暂停/触发、运行列表、日志查看、取消和告警设置
+- 内置同源 Web 管理界面：任务创建/编辑/暂停/触发、任务组管理与按组筛选、运行列表、日志查看、取消和告警设置
 - 任务级「失败/中断时发送告警」开关（默认开启）；运行列表「告警」列展示汇总状态，运行详情展示 Webhook / notify-hub 逐目标投递结果
 - 调度方式：5 字段 cron、固定间隔、一次性
 - 任务时区、misfire（错过触发）策略
@@ -197,8 +198,11 @@ HTTP 任务示例：
 | GET/PUT | `/api/v1/settings/alerts` | 读取 / 保存 notify-hub 告警设置（管理员） |
 | GET | `/api/v1/settings/alerts/notify-hub/channels` | 使用已保存配置拉取 notify-hub 可用渠道（管理员） |
 | POST | `/api/v1/tasks` | 创建任务（管理员） |
-| GET | `/api/v1/tasks` | 任务列表 |
+| GET | `/api/v1/tasks` | 任务列表（支持 `enabled`、`type`、`group_id`、`q` 筛选） |
 | GET/PATCH/DELETE | `/api/v1/tasks/{id}` | 详情 / 修改 / 软删除并删除运行记录与日志（运行中返回 409） |
+| GET | `/api/v1/task-groups` | 任务组列表（管理员 / 运维） |
+| POST | `/api/v1/task-groups` | 创建任务组（管理员） |
+| PATCH/DELETE | `/api/v1/task-groups/{id}` | 修改 / 删除任务组（管理员；删除仅解除任务归属） |
 | GET | `/api/v1/checkins` | 签到插件列表与配置状态（管理员） |
 | PUT | `/api/v1/checkins/{plugin}` | 保存签到自定义输入（管理员） |
 | POST | `/api/v1/checkins/{plugin}/run` | 立即触发签到（管理员） |
@@ -213,6 +217,8 @@ HTTP 任务示例：
 API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权。管理员密钥拥有全部权限；可选的运维密钥只能读、触发和取消，不能创建或修改任务。Web UI 使用独立的用户名/密码登录，服务端签发 `HttpOnly` 会话 Cookie，写操作额外校验 CSRF token；API Key 不会出现在浏览器中。
 
 任务创建和 `PATCH /api/v1/tasks/{id}` 支持可选字段 `alert_enabled`（布尔，默认 `true`），任务对象（列表与详情）始终返回该字段；修改后只影响后续新运行的快照，已有/在途运行沿用其生成时的开关（旧快照缺少该字段按开启处理）。运行列表和详情返回 `alert_status`（`""`/`disabled`/`unconfigured`/`pending`/`sent`/`partial`/`failed`/`dropped`），运行详情额外返回按固定顺序（`webhook`、`notify_hub`）排列的 `alert_deliveries` 数组（`target`/`status`/`error`/`updated_at`），列表不返回明细。
+
+任务对象始终返回 `group_id` 和 `group_name`（未分组为 `null` 和 `""`）；创建和 `PATCH /api/v1/tasks/{id}` 支持可选 `group_id`（PATCH 省略保持不变，`null` 或空字符串解除分组，非空值必须指向已存在的任务组），任务列表支持 `group_id=<任务组 ID>` 或 `group_id=none` 筛选。任务组写接口仅管理员可用，运维可读取任务组和任务分组字段。
 
 完整设计见 [`docs/design.md`](docs/design.md)，接口细节见 [`docs/api.md`](docs/api.md)。
 
@@ -277,6 +283,15 @@ tickd 可以选择启用原生 notify-hub 告警，与现有环境变量配置�
 - 运行列表在「状态」列后增加「告警」列，显示每次运行的汇总告警状态：空值显示 `—`，`disabled` 已关闭、`unconfigured` 未配置告警、`pending` 发送中、`sent` 已发送、`partial` 部分失败、`failed` 发送失败、`dropped` 队列已满丢弃。
 - 运行详情显示「告警发送情况」，按目标列出 `webhook` / `notify_hub` 的投递结果（`success` 已发送、`failed` 发送失败、`dropped` 已丢弃）及失败错误；无目标明细时说明已关闭、未配置告警或队列丢弃。切换运行或登出时清空该区块，避免残留上一运行内容。
 - 告警仍为异步、非阻塞、有界重试，不改变运行状态、日志和重试逻辑；任务开启告警但未配置任何启用目标时记录 `unconfigured`，不会入队。
+
+## 任务组（纯分组管理）
+
+- 一个任务最多属于一个任务组，也可以未分组；任务组只承担组织管理职责，组内任务的调度、执行、重试、并发策略、告警、工作目录、运行记录和日志保持完全独立，分组不进入运行快照，也不提供组级配置、调度、暂停、触发、告警或批量操作。
+- 管理员在任务页通过「任务组管理」面板创建、编辑（名称/描述）和删除任务组；任务表格在名称与类型之间显示「任务组」列（组名或「未分组」），新建/编辑任务表单可选择任务组，任务详情显示所属任务组。
+- 任务页工具区提供任务组筛选：全部任务组 / 未分组 / 指定组，切换后回到第 1 页；当前筛选的组被删除后自动重置为全部任务组。
+- 删除任务组会在单个事务中解除组内任务归属并删除组记录，保留全部任务，不修改任务的 `revision`、`next_run_at`、`updated_at`、调度、状态、配置、运行记录或日志，任务仍可正常调度和手动触发；删除任务不删除任务组。
+- 运维角色可查看任务组列、任务组名并使用筛选，但界面不显示任务组管理入口、任务编辑等写操作，任务组写接口也返回 `403 forbidden`。
+- 组名去除首尾空白后 1~64 个 Unicode 字符，禁止控制字符，全局唯一（精确匹配，重复返回 `409`）；描述去除首尾空白后不超过 4096 字节，禁止 NUL。组名和描述在 API 与 Web UI 中均按纯文本处理。
 
 ## 每日签到脚本
 
@@ -379,4 +394,5 @@ node ui_test.mjs
 - `v0.7.0`：告警设置新增 notify-hub 渠道自动加载与多选下拉框，保留不可用的已保存渠道并防止发送密钥泄露
 - `v0.8.0`：Shell 任务默认使用独立持久工作目录 `<TICKD_WORK_DIR>/tasks/<task-id>`，删除任务清理自动工作目录，兼容旧 `/data/work` 配置
 - `v0.9.0`：签到插件支持 `select`/`checkbox` 字段、`options` 和 `default`，NodeSeek 随机奖励改为下拉选择
+- 任务组（纯分组管理，待发布）：独立 `task_groups` 表与 `tasks.group_id` 单组归属、任务组 CRUD API、任务列表按组/未分组筛选及 Web UI 任务组管理与筛选
 - DAG / 任务依赖：暂不排期，若后续确认将使用独立的工作流模型
