@@ -96,7 +96,7 @@ docker compose up -d
 GitHub Actions 的发布流程由特殊发布 PR 和稳定版 annotated tag 驱动：
 
 - 默认分支每次 PR/push：只运行 `test` + `ui-e2e` CI 校验，不构建或推送镜像
-- 特殊发布 PR（`release` 标签、`release/vX.Y.Z` 分支、`chore(release): vX.Y.Z` 标题）合并后，`.github/workflows/auto-tag.yml` 校验发布 PR 元数据、版本声明，并等待该合并提交的 `main` CI 中 `test` 和 `ui-e2e` 全部成功（最长等待 30 分钟），随后自动创建并推送 annotated tag `vX.Y.Z`
+- 特殊发布 PR（`release` 标签、`release/vX.Y.Z` 分支、`chore(release): vX.Y.Z` 标题）合并且修改版本声明后，`main` push（仅 `compose.dev.yaml` 等版本声明文件变更会触发）运行 `.github/workflows/auto-tag.yml`；该 workflow 通过 GitHub API 找到该提交对应的已合并 PR，校验发布 PR 元数据、版本声明，并等待该合并提交的 `main` CI 中 `test` 和 `ui-e2e` 全部成功（最长等待 30 分钟），随后自动创建并推送 annotated tag `vX.Y.Z`；普通 PR 合并不修改 `compose.dev.yaml` 时不会产生 auto-tag run/skipped run
 - 由于 Actions 默认 `GITHUB_TOKEN` 创建 tag 不会触发 tag push workflow，`auto-tag` 在创建 tag 后显式调用 `release.yml`（ref 为该 tag）进入发布校验；普通分支推送或普通 PR 合并不会触发该流程
 - `.github/workflows/release.yml` 校验 tag 存在且为 annotated tag、tag 提交属于默认分支、仓库版本声明与 tag 一致、该提交 `ci.yml` 的 `test`/`ui-e2e` 成功（最长等待 30 分钟）
 - 校验通过后幂等确保非 draft、非 prerelease 的 GitHub Release 存在（已有 Release 保留原 notes 和元数据），再由 `publish` job 以 tag ref 调用组织统一 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`，发布同名稳定版 `ghcr.io/fei-ai-hub/tickd:vX.Y.Z` 并更新 `latest`

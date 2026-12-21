@@ -40,6 +40,19 @@ def release_pr_event(**overrides):
     return event
 
 
+def api_release_pr(**overrides):
+    pr = json.loads(json.dumps(release_pr_event()["pull_request"]))
+    pr["merged"] = None
+    pr["merged_at"] = "2026-12-21T11:12:16Z"
+    for path, value in overrides.items():
+        current = pr
+        parts = path.split("__")
+        for part in parts[:-1]:
+            current = current.setdefault(part, {})
+        current[parts[-1]] = value
+    return pr
+
+
 class CheckReleasePrTest(unittest.TestCase):
     def test_open_release_pr_passes(self):
         version, merge_sha = check_release_pr.validate_release_pr(release_pr_event())
@@ -135,6 +148,52 @@ class CheckReleasePrTest(unittest.TestCase):
                     check_release_pr.validate_release_pr(
                         release_pr_event(pull_request__merge_commit_sha=value)
                     )
+
+    def test_commit_pulls_resolves_single_merged_pr(self):
+        event = check_release_pr.event_from_commit_pulls(
+            REPO, [api_release_pr()], base_branch="main"
+        )
+        version, _ = check_release_pr.validate_release_pr(event, require_merged=True)
+        self.assertEqual(version, "v0.10.0")
+
+    def test_commit_pulls_rejects_unmerged_or_ambiguous_candidates(self):
+        cases = [
+            ("empty", []),
+            ("unmerged", [api_release_pr(merged_at=None)]),
+            ("wrong base", [api_release_pr(base__repo__full_name="other/tickd")]),
+            ("wrong head", [api_release_pr(head__repo__full_name="fork/tickd")]),
+            ("ambiguous", [api_release_pr(), api_release_pr(number=43)]),
+        ]
+        for name, pulls in cases:
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "exactly one merged pull request"):
+                    check_release_pr.event_from_commit_pulls(REPO, pulls)
+
+    def test_cli_commit_pulls_mode(self):
+        script = Path(__file__).with_name("check_release_pr.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pulls_path = tmp_path / "pulls.json"
+            version_path = tmp_path / "version.txt"
+            pulls_path.write_text(json.dumps([api_release_pr()]), encoding="utf-8")
+            passed = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--commit-pulls",
+                    str(pulls_path),
+                    "--repository",
+                    REPO,
+                    "--require-merged",
+                    "--output-version",
+                    str(version_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(passed.returncode, 0, passed.stderr)
+            self.assertEqual(version_path.read_text(encoding="utf-8"), "v0.10.0\n")
 
     def test_rejects_malformed_labels_or_pr(self):
         for event in (

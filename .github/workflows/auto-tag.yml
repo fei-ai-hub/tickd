@@ -1,23 +1,25 @@
 name: auto-tag
 
 on:
-  pull_request:
-    types: [closed]
+  push:
     branches: [main]
+    # A release PR must update compose.dev.yaml (enforced by
+    # scripts/check_release_version.py), so filtering on this version file keeps
+    # ordinary PR merges from creating skipped auto-tag runs.
+    paths:
+      - compose.dev.yaml
 
 permissions:
   contents: read
 
+concurrency:
+  group: auto-tag-${{ github.repository }}
+  cancel-in-progress: false
+
 jobs:
   auto-tag:
-    if: >-
-      github.event.pull_request.merged == true &&
-      contains(github.event.pull_request.labels.*.name, 'release')
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    concurrency:
-      group: auto-tag-${{ github.repository }}-${{ github.event.pull_request.number }}
-      cancel-in-progress: false
     permissions:
       actions: write
       contents: write
@@ -26,51 +28,34 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Validate release PR and resolve merged commit
+      - name: Validate release PR and version declarations
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_PATH: ${{ github.event_path }}
           BASE_BRANCH: main
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          EVENT_MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${COMMIT_SHA}/pulls" > /tmp/commit-pulls.json
           python3 scripts/check_release_pr.py \
-            --event "$EVENT_PATH" \
+            --commit-pulls /tmp/commit-pulls.json \
+            --repository "$GITHUB_REPOSITORY" \
             --base-branch "$BASE_BRANCH" \
             --require-merged \
             --output-version /tmp/release-version
           VERSION=$(cat /tmp/release-version)
-
-          merge_sha="${EVENT_MERGE_SHA:-}"
-          if [ -z "$merge_sha" ]; then
-            owner=${GITHUB_REPOSITORY%/*}
-            repo=${GITHUB_REPOSITORY#*/}
-            merge_sha=$(gh api graphql \
-              -f query='query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { merged mergeCommit { oid } } } }' \
-              -f owner="$owner" -f repo="$repo" -F number="$PR_NUMBER" \
-              --jq '.data.repository.pullRequest | if .merged == true then .mergeCommit.oid // "" else "" end')
-          fi
-          if ! [[ "$merge_sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::could not resolve merged commit for release PR #$PR_NUMBER"
+          if [ "$(git rev-parse HEAD)" != "$COMMIT_SHA" ]; then
+            echo "::error::checked out commit does not match GitHub push SHA $COMMIT_SHA"
             exit 1
           fi
-
-          git fetch origin "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}" --tags
-          if ! git merge-base --is-ancestor "$merge_sha" "origin/$BASE_BRANCH"; then
-            echo "::error::merged commit $merge_sha is not on origin/$BASE_BRANCH"
-            exit 1
-          fi
-          git checkout --detach "$merge_sha"
           python3 scripts/check_release_version.py --version "$VERSION"
 
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "sha=$merge_sha" >> "$GITHUB_OUTPUT"
+          echo "sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Wait for main CI
         env:
