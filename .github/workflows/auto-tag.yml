@@ -1,0 +1,128 @@
+name: auto-tag
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-tag-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  auto-tag:
+    if: >-
+      github.event.pull_request.merged == true &&
+      contains(github.event.pull_request.labels.*.name, 'release')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Validate release PR and resolve merged commit
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_PATH: ${{ github.event_path }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/check_release_pr.py \
+            --event "$EVENT_PATH" \
+            --base-branch "$BASE_BRANCH" \
+            --require-merged \
+            --output-version /tmp/release-version
+          VERSION=$(cat /tmp/release-version)
+
+          merge_sha="${EVENT_MERGE_SHA:-}"
+          if [ -z "$merge_sha" ]; then
+            owner=${GITHUB_REPOSITORY%/*}
+            repo=${GITHUB_REPOSITORY#*/}
+            merge_sha=$(gh api graphql \
+              -f query='query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { merged mergeCommit { oid } } } }' \
+              -f owner="$owner" -f repo="$repo" -F number="$PR_NUMBER" \
+              --jq '.data.repository.pullRequest | if .merged == true then .mergeCommit.oid // "" else "" end')
+          fi
+          if ! [[ "$merge_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::could not resolve merged commit for release PR #$PR_NUMBER"
+            exit 1
+          fi
+
+          git fetch origin "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}" --tags
+          if ! git merge-base --is-ancestor "$merge_sha" "origin/$BASE_BRANCH"; then
+            echo "::error::merged commit $merge_sha is not on origin/$BASE_BRANCH"
+            exit 1
+          fi
+          git checkout --detach "$merge_sha"
+          python3 scripts/check_release_version.py --version "$VERSION"
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "sha=$merge_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for main CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_release_ci.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$MERGE_SHA" \
+            --branch main \
+            --workflow .github/workflows/ci.yml \
+            --required-jobs test,ui-e2e \
+            --wait-seconds 1800
+
+      - name: Create annotated tag
+        id: tag
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          MERGE_SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --tags origin "refs/tags/$VERSION" | grep -q .; then
+            git fetch --force --tags origin
+            existing_target=$(git rev-parse -q --verify "refs/tags/${VERSION}^{commit}" || true)
+            if [ "$existing_target" = "$MERGE_SHA" ]; then
+              echo "Tag $VERSION already exists at $MERGE_SHA; skipping creation"
+              echo "created=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::tag $VERSION already exists at a different commit; refusing to move it"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$VERSION" -m "tickd $VERSION" "$MERGE_SHA"
+          git push origin "refs/tags/$VERSION"
+          echo "created=true" >> "$GITHUB_OUTPUT"
+
+      - name: Dispatch release workflow on tag ref
+        if: steps.tag.outputs.created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$VERSION"
+          {
+            echo "### Release PR auto-tag complete"
+            echo ""
+            echo "- Version: \`$VERSION\`"
+            echo "- Merge commit: \`${{ steps.release.outputs.sha }}\`"
+            echo "- Release workflow dispatched on tag ref"
+          } >> "$GITHUB_STEP_SUMMARY"

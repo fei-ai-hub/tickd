@@ -4,7 +4,7 @@ GO      ?= go
 PYTHON  ?= python3
 COMPOSE  = docker compose -f compose.yaml -f compose.dev.yaml
 
-.PHONY: build run test test-race fmt vet vulncheck checkins-test check test-e2e docker-build up deploy down logs release-check clean
+.PHONY: build run test test-race fmt vet vulncheck checkins-test scripts-test check test-e2e docker-build up deploy down logs release-check clean
 
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o bin/$(APP) ./cmd/tickd
@@ -31,7 +31,10 @@ checkins-test:
 	$(PYTHON) -m py_compile checkins/*/checkin.py
 	$(PYTHON) -m unittest discover -s checkins -p 'test_*.py'
 
-check: fmt vet test checkins-test
+scripts-test:
+	$(PYTHON) -m unittest discover -s scripts -p 'test_*.py'
+
+check: fmt vet test checkins-test scripts-test
 
 test-e2e: build
 	@set -euo pipefail; \
