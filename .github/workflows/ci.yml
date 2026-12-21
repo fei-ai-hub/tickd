@@ -10,8 +10,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded PR runs, but let every default-branch push CI finish so a
+  # release commit cannot lose its required push run to a later merge.
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -23,6 +25,16 @@ jobs:
         with:
           go-version: "1.27.5"
           cache: true
+      - name: release PR metadata
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'release')
+        env:
+          EVENT_PATH: ${{ github.event_path }}
+        run: |
+          set -euo pipefail
+          python3 scripts/check_release_pr.py \
+            --event "$EVENT_PATH" \
+            --output-version /tmp/release-version
+          python3 scripts/check_release_version.py --version "$(cat /tmp/release-version)"
       - name: gofmt
         run: test -z "$(gofmt -l .)"
       - name: vet
@@ -33,6 +45,8 @@ jobs:
         run: |
           python3 -m py_compile checkins/*/checkin.py
           python3 -m unittest discover -s checkins -p 'test_*.py'
+      - name: release scripts
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: API e2e smoke
         run: |
           set -euo pipefail
