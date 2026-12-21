@@ -233,6 +233,7 @@ func (h *Handlers) metricsHandler(c *gin.Context) {
 func parseTaskFilter(c *gin.Context) (store.TaskFilter, error) {
 	filter := store.TaskFilter{
 		Type:     strings.TrimSpace(c.Query("type")),
+		GroupID:  strings.TrimSpace(c.Query("group_id")),
 		Query:    strings.TrimSpace(c.Query("q")),
 		Page:     1,
 		PageSize: defaultPageSize,
@@ -325,6 +326,7 @@ func createInput(req createTaskRequest) (service.CreateTaskInput, error) {
 	return service.CreateTaskInput{
 		Name:                req.Name,
 		Description:         req.Description,
+		GroupID:             req.GroupID.Value,
 		Type:                model.TaskType(req.Type),
 		Schedule:            schedule,
 		Config:              req.Config,
@@ -351,6 +353,10 @@ func updateInput(req patchTaskRequest) (service.UpdateTaskInput, error) {
 		Idempotent:          req.Idempotent,
 		Enabled:             req.Enabled,
 		AlertEnabled:        req.AlertEnabled,
+	}
+	if req.GroupID.Set {
+		input.GroupIDSet = true
+		input.GroupID = req.GroupID.Value
 	}
 	if req.Type != nil {
 		value := model.TaskType(*req.Type)

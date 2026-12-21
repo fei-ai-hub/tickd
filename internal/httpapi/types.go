@@ -20,6 +20,7 @@ type scheduleRequest struct {
 type createTaskRequest struct {
 	Name                string          `json:"name"`
 	Description         string          `json:"description,omitempty"`
+	GroupID             nullableString  `json:"group_id"`
 	Type                string          `json:"type"`
 	Schedule            scheduleRequest `json:"schedule"`
 	Config              json.RawMessage `json:"config"`
@@ -36,6 +37,7 @@ type createTaskRequest struct {
 type patchTaskRequest struct {
 	Name                *string          `json:"name,omitempty"`
 	Description         *string          `json:"description,omitempty"`
+	GroupID             nullableString   `json:"group_id"`
 	Type                *string          `json:"type,omitempty"`
 	Schedule            *scheduleRequest `json:"schedule,omitempty"`
 	Config              *json.RawMessage `json:"config,omitempty"`
@@ -50,6 +52,50 @@ type patchTaskRequest struct {
 	AlertEnabled        *bool            `json:"alert_enabled,omitempty"`
 }
 
+// nullableString distinguishes an omitted optional JSON field from an explicit
+// null or string value. Set is true whenever the field appears in the request.
+type nullableString struct {
+	Set   bool
+	Value *string
+}
+
+func (n *nullableString) UnmarshalJSON(data []byte) error {
+	n.Set = true
+	if strings.TrimSpace(string(data)) == "null" {
+		n.Value = nil
+		return nil
+	}
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	n.Value = &value
+	return nil
+}
+
+type taskGroupRequest struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+type patchTaskGroupRequest struct {
+	Name        *string `json:"name,omitempty"`
+	Description *string `json:"description,omitempty"`
+}
+
+type taskGroupDTO struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	TaskCount   int    `json:"task_count"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+type taskGroupListResponse struct {
+	Items []taskGroupDTO `json:"items"`
+}
+
 type scheduleDTO struct {
 	Kind            string  `json:"kind"`
 	Cron            string  `json:"cron,omitempty"`
@@ -62,6 +108,8 @@ type taskDTO struct {
 	ID                  string          `json:"id"`
 	Name                string          `json:"name"`
 	Description         string          `json:"description"`
+	GroupID             *string         `json:"group_id"`
+	GroupName           string          `json:"group_name"`
 	Type                model.TaskType  `json:"type"`
 	Schedule            scheduleDTO     `json:"schedule"`
 	Config              json.RawMessage `json:"config,omitempty"`
@@ -138,6 +186,8 @@ func taskToDTO(task *model.Task) taskDTO {
 		ID:                  task.ID,
 		Name:                task.Name,
 		Description:         task.Description,
+		GroupID:             task.GroupID,
+		GroupName:           task.GroupName,
 		Type:                task.Type,
 		Config:              task.Config,
 		Enabled:             task.Enabled,
