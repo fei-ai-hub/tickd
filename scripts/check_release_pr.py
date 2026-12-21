@@ -10,6 +10,7 @@ commit.
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -74,9 +75,52 @@ def validate_release_pr(event, base_branch="main", require_merged=False):
     return version, merge_sha
 
 
+def event_from_commit_pulls(repository, pulls, base_branch="main"):
+    if not isinstance(repository, str) or "/" not in repository:
+        raise ValueError("repository must be owner/name")
+    if not isinstance(pulls, list):
+        raise ValueError("commit pull request payload must be a list")
+    candidates = []
+    for pr in pulls:
+        if not isinstance(pr, dict):
+            continue
+        base = pr.get("base")
+        head = pr.get("head")
+        if not isinstance(base, dict) or not isinstance(head, dict):
+            continue
+        base_repo = base.get("repo")
+        head_repo = head.get("repo")
+        if base.get("ref") != base_branch:
+            continue
+        if not isinstance(base_repo, dict) or base_repo.get("full_name") != repository:
+            continue
+        if not isinstance(head_repo, dict) or head_repo.get("full_name") != repository:
+            continue
+        if not isinstance(pr.get("merged_at"), str) or not pr["merged_at"]:
+            continue
+        candidates.append(pr)
+    if len(candidates) != 1:
+        raise ValueError(
+            f"expected exactly one merged pull request for commit in {repository}, found {len(candidates)}"
+        )
+    merged = dict(candidates[0])
+    merged["merged"] = True
+    return {"repository": {"full_name": repository}, "pull_request": merged}
+
+
 def main():
     parser = argparse.ArgumentParser(description="Validate special release PR metadata")
-    parser.add_argument("--event", required=True, help="path to GitHub event JSON")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--event", help="path to GitHub event JSON")
+    source.add_argument(
+        "--commit-pulls",
+        help="path to JSON from GET /repos/{owner}/{repo}/commits/{sha}/pulls",
+    )
+    parser.add_argument(
+        "--repository",
+        default=os.environ.get("GITHUB_REPOSITORY", ""),
+        help="owner/repo used with --commit-pulls (defaults to GITHUB_REPOSITORY)",
+    )
     parser.add_argument("--base-branch", default="main", help="protected base branch")
     parser.add_argument(
         "--require-merged",
@@ -91,7 +135,13 @@ def main():
     args = parser.parse_args()
 
     try:
-        payload = json.loads(Path(args.event).read_text(encoding="utf-8"))
+        if args.event:
+            payload = json.loads(Path(args.event).read_text(encoding="utf-8"))
+        else:
+            pulls = json.loads(Path(args.commit_pulls).read_text(encoding="utf-8"))
+            payload = event_from_commit_pulls(
+                args.repository, pulls, base_branch=args.base_branch
+            )
         version, _ = validate_release_pr(
             payload,
             base_branch=args.base_branch,

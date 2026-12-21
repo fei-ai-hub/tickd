@@ -47,8 +47,8 @@ make release-check  # 校验仓库版本声明与 VERSION/tag 一致
 - 从 `main` 切出 `feat/...`、`fix/...`、`ci/...`、`docs/...` 分支，推送后开 PR；不得直接向 `main` 推送，也不得 force push 或删除 `main`。
 - PR 必须通过必需检查 `test`、`ui-e2e`，分支必须基于最新 `main`，并取得 1 次人工 Approve；仓库只允许 Rebase and merge。
 - Agent 不得自行批准或合并 PR，除非用户明确授权并符合分支保护规则；普通 PR 合并后只运行 `main` CI，不创建 tag、GitHub Release 或镜像。
-- 只有特殊发布 PR 被合并且合并提交的 `main` CI 成功后，才允许进入自动打 tag 和发布流程。发布 PR 必须同时满足：带 `release` 标签、分支为 `release/vX.Y.Z`、标题为 `chore(release): vX.Y.Z`。
-- 发布 PR 仅在收到用户/维护者明确发布指令后创建和合并；不得由普通版本号变更或普通 PR 触发发布。
+- 只有特殊发布 PR 被合并且合并提交的 `main` CI 成功后，才允许进入自动打 tag 和发布流程。发布 PR 必须同时满足：带 `release` 标签、分支为 `release/vX.Y.Z`、标题为 `chore(release): vX.Y.Z`；发布 PR 必须更新版本声明文件（至少包括 `compose.dev.yaml`）。
+- `auto-tag` workflow 只在 `main` push 修改 `compose.dev.yaml`（版本声明文件）时触发；普通 PR 合并不修改该文件，因此不会产生 auto-tag run 或 skipped run。发布 PR 仅在收到用户/维护者明确发布指令后创建和合并；不得由普通版本号变更或普通 PR 触发发布。
 
 ## 发布与安全约定
 
