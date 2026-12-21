@@ -206,15 +206,15 @@ func insertTaskTx(ctx context.Context, ex execer, task *model.Task) error {
 			interval_seconds, run_at, timezone, enabled, alert_enabled, next_run_at,
 			misfire_policy, concurrency_policy, timeout_seconds, max_attempts,
 			retry_backoff_seconds, jitter_seconds, idempotent, revision, paused,
-			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			group_id, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		task.ID, task.Name, task.Description, string(task.Type), string(task.Config),
 		string(task.ScheduleKind), nullString(task.CronExpr), nullInt(task.IntervalSeconds),
 		nullTimeMillis(task.RunAt), task.Timezone, boolToInt(task.Enabled), boolToInt(task.AlertEnabled),
 		nullTimeMillis(task.NextRunAt),
 		string(task.MisfirePolicy), string(task.ConcurrencyPolicy), task.TimeoutSeconds, task.MaxAttempts,
 		task.RetryBackoffSeconds, task.JitterSeconds, boolToInt(task.Idempotent),
-		task.Revision, boolToInt(task.Paused),
+		task.Revision, boolToInt(task.Paused), nullStringPointer(task.GroupID),
 		timeToMillis(task.CreatedAt), timeToMillis(task.UpdatedAt),
 	)
 	return mapConstraintError(err)
@@ -272,6 +272,14 @@ func (s *SQLiteStore) ListTasks(ctx context.Context, filter TaskFilter) (Page[mo
 		where = append(where, `name LIKE ? ESCAPE '\'`)
 		args = append(args, "%"+escapeLike(filter.Query)+"%")
 	}
+	if filter.GroupID != "" {
+		if filter.GroupID == "none" {
+			where = append(where, "group_id IS NULL")
+		} else {
+			where = append(where, "group_id = ?")
+			args = append(args, filter.GroupID)
+		}
+	}
 	clause := strings.Join(where, " AND ")
 
 	var total int
@@ -315,8 +323,8 @@ func (s *SQLiteStore) UpdateTask(ctx context.Context, task *model.Task, expected
 			cron_expr = ?, interval_seconds = ?, run_at = ?, timezone = ?,
 			enabled = ?, alert_enabled = ?, next_run_at = ?, misfire_policy = ?, concurrency_policy = ?,
 			timeout_seconds = ?, max_attempts = ?, retry_backoff_seconds = ?,
-			jitter_seconds = ?, idempotent = ?, paused = ?, revision = revision + 1,
-			updated_at = ?
+			jitter_seconds = ?, idempotent = ?, paused = ?, group_id = ?,
+			revision = revision + 1, updated_at = ?
 		WHERE id = ? AND deleted_at IS NULL AND revision = ? AND next_run_at IS ?`,
 		task.Name, task.Description, string(task.Type), string(task.Config), string(task.ScheduleKind),
 		nullString(task.CronExpr), nullInt(task.IntervalSeconds), nullTimeMillis(task.RunAt), task.Timezone,
@@ -324,7 +332,7 @@ func (s *SQLiteStore) UpdateTask(ctx context.Context, task *model.Task, expected
 		string(task.MisfirePolicy),
 		string(task.ConcurrencyPolicy), task.TimeoutSeconds, task.MaxAttempts,
 		task.RetryBackoffSeconds, task.JitterSeconds, boolToInt(task.Idempotent),
-		boolToInt(task.Paused), timeToMillis(task.UpdatedAt),
+		boolToInt(task.Paused), nullStringPointer(task.GroupID), timeToMillis(task.UpdatedAt),
 		task.ID, expectedRevision, nullTimeMillis(expectedNext),
 	)
 	if err != nil {
@@ -480,6 +488,8 @@ const taskSelect = `SELECT
 		interval_seconds, run_at, timezone, enabled, alert_enabled, next_run_at,
 		misfire_policy, concurrency_policy, timeout_seconds, max_attempts,
 		retry_backoff_seconds, jitter_seconds, idempotent, revision, paused,
+		group_id,
+		(SELECT name FROM task_groups WHERE task_groups.id = tasks.group_id) AS group_name,
 		created_at, updated_at, deleted_at
 		FROM tasks`
 
@@ -488,6 +498,8 @@ const taskSummarySelect = `SELECT
 		interval_seconds, run_at, timezone, enabled, alert_enabled, next_run_at,
 		misfire_policy, concurrency_policy, timeout_seconds, max_attempts,
 		retry_backoff_seconds, jitter_seconds, idempotent, revision, paused,
+		group_id,
+		(SELECT name FROM task_groups WHERE task_groups.id = tasks.group_id) AS group_name,
 		created_at, updated_at, deleted_at
 		FROM tasks`
 
@@ -512,6 +524,8 @@ func scanTask(scanner rowScanner) (*model.Task, error) {
 		idempotent   int
 		revision     int64
 		paused       int
+		groupID      sql.NullString
+		groupName    sql.NullString
 		createdAt    int64
 		updatedAt    int64
 		deletedAt    sql.NullInt64
@@ -521,7 +535,7 @@ func scanTask(scanner rowScanner) (*model.Task, error) {
 		&interval, &runAt, &task.Timezone, &enabled, &alertEnabled, &nextRunAt,
 		&misfire, &concurrency, &task.TimeoutSeconds, &task.MaxAttempts,
 		&task.RetryBackoffSeconds, &task.JitterSeconds, &idempotent, &revision, &paused,
-		&createdAt, &updatedAt, &deletedAt,
+		&groupID, &groupName, &createdAt, &updatedAt, &deletedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -540,6 +554,11 @@ func scanTask(scanner rowScanner) (*model.Task, error) {
 	task.Idempotent = idempotent != 0
 	task.Revision = revision
 	task.Paused = paused != 0
+	if groupID.Valid {
+		id := groupID.String
+		task.GroupID = &id
+	}
+	task.GroupName = groupName.String
 	task.CreatedAt = timeFromMillis(createdAt)
 	task.UpdatedAt = timeFromMillis(updatedAt)
 	task.DeletedAt = timePtrFromNull(deletedAt)
@@ -562,6 +581,8 @@ func scanTaskSummary(scanner rowScanner) (*model.Task, error) {
 		idempotent   int
 		revision     int64
 		paused       int
+		groupID      sql.NullString
+		groupName    sql.NullString
 		createdAt    int64
 		updatedAt    int64
 		deletedAt    sql.NullInt64
@@ -571,7 +592,7 @@ func scanTaskSummary(scanner rowScanner) (*model.Task, error) {
 		&interval, &runAt, &task.Timezone, &enabled, &alertEnabled, &nextRunAt,
 		&misfire, &concurrency, &task.TimeoutSeconds, &task.MaxAttempts,
 		&task.RetryBackoffSeconds, &task.JitterSeconds, &idempotent, &revision, &paused,
-		&createdAt, &updatedAt, &deletedAt,
+		&groupID, &groupName, &createdAt, &updatedAt, &deletedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -589,6 +610,11 @@ func scanTaskSummary(scanner rowScanner) (*model.Task, error) {
 	task.Idempotent = idempotent != 0
 	task.Revision = revision
 	task.Paused = paused != 0
+	if groupID.Valid {
+		id := groupID.String
+		task.GroupID = &id
+	}
+	task.GroupName = groupName.String
 	task.CreatedAt = timeFromMillis(createdAt)
 	task.UpdatedAt = timeFromMillis(updatedAt)
 	task.DeletedAt = timePtrFromNull(deletedAt)
@@ -625,6 +651,13 @@ func nullString(v string) any {
 		return nil
 	}
 	return v
+}
+
+func nullStringPointer(v *string) any {
+	if v == nil {
+		return nil
+	}
+	return *v
 }
 
 func nullInt(v int) any {

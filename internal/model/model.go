@@ -96,11 +96,24 @@ type CheckinSite struct {
 	UpdatedAt time.Time
 }
 
+// TaskGroup is a lightweight logical grouping for tasks. TaskCount is derived
+// from active tasks currently assigned to the group.
+type TaskGroup struct {
+	ID          string
+	Name        string
+	Description string
+	TaskCount   int
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
 // Task is a persisted task definition.
 type Task struct {
 	ID                  string
 	Name                string
 	Description         string
+	GroupID             *string
+	GroupName           string
 	Type                TaskType
 	Config              json.RawMessage
 	ScheduleKind        ScheduleKind

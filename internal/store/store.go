@@ -19,11 +19,13 @@ var (
 	ErrOverlap = errors.New("task already running")
 )
 
-// TaskFilter selects tasks for a paginated listing.
+// TaskFilter selects tasks for a paginated listing. GroupID selects all tasks
+// when empty, ungrouped tasks when "none", or tasks in the exact group ID.
 type TaskFilter struct {
 	Enabled  *bool
 	Type     string
 	Query    string
+	GroupID  string
 	Page     int
 	PageSize int
 }
