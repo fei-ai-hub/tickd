@@ -113,6 +113,29 @@ class CheckReleasePrTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, expected):
                     check_release_pr.validate_release_pr(release_pr_event(**overrides))
 
+    def test_branch_and_title_versions_must_match(self):
+        with self.assertRaisesRegex(ValueError, "title"):
+            check_release_pr.validate_release_pr(
+                release_pr_event(
+                    pull_request__head__ref="release/v0.10.0",
+                    pull_request__title="chore(release): v0.11.0",
+                )
+            )
+
+    def test_rejects_merged_event_without_require_merged(self):
+        with self.assertRaisesRegex(ValueError, "before the PR is merged"):
+            check_release_pr.validate_release_pr(
+                release_pr_event(pull_request__merged=True)
+            )
+
+    def test_rejects_non_string_or_malformed_merge_sha(self):
+        for value in (123, "", "abc123", "A" * 40, ["a" * 40]):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "merge_commit_sha"):
+                    check_release_pr.validate_release_pr(
+                        release_pr_event(pull_request__merge_commit_sha=value)
+                    )
+
     def test_rejects_malformed_labels_or_pr(self):
         for event in (
             {},

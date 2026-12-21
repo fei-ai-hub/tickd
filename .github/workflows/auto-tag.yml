@@ -8,10 +8,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: auto-tag-${{ github.repository }}
-  cancel-in-progress: false
-
 jobs:
   auto-tag:
     if: >-
@@ -19,6 +15,9 @@ jobs:
       contains(github.event.pull_request.labels.*.name, 'release')
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    concurrency:
+      group: auto-tag-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     permissions:
       actions: write
       contents: write
@@ -27,7 +26,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.ref }}
+          ref: main
           fetch-depth: 0
           fetch-tags: true
 
@@ -36,7 +35,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_PATH: ${{ github.event_path }}
-          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          BASE_BRANCH: main
           PR_NUMBER: ${{ github.event.pull_request.number }}
           EVENT_MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
         run: |
@@ -87,32 +86,33 @@ jobs:
             --required-jobs test,ui-e2e \
             --wait-seconds 1800
 
-      - name: Create annotated tag
-        id: tag
+      - name: Ensure annotated tag exists
         env:
           VERSION: ${{ steps.release.outputs.version }}
           MERGE_SHA: ${{ steps.release.outputs.sha }}
         run: |
           set -euo pipefail
+          git fetch --force --tags origin
           if git ls-remote --tags origin "refs/tags/$VERSION" | grep -q .; then
-            git fetch --force --tags origin
+            existing_type=$(git cat-file -t "refs/tags/$VERSION" 2>/dev/null || true)
             existing_target=$(git rev-parse -q --verify "refs/tags/${VERSION}^{commit}" || true)
-            if [ "$existing_target" = "$MERGE_SHA" ]; then
-              echo "Tag $VERSION already exists at $MERGE_SHA; skipping creation"
-              echo "created=false" >> "$GITHUB_OUTPUT"
-              exit 0
+            if [ "$existing_type" != "tag" ]; then
+              echo "::error::existing tag $VERSION is not an annotated tag; refusing to publish"
+              exit 1
             fi
-            echo "::error::tag $VERSION already exists at a different commit; refusing to move it"
-            exit 1
+            if [ "$existing_target" != "$MERGE_SHA" ]; then
+              echo "::error::tag $VERSION already exists at a different commit; refusing to move it"
+              exit 1
+            fi
+            echo "Tag $VERSION already exists as an annotated tag at $MERGE_SHA; reusing it"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$VERSION" -m "tickd $VERSION" "$MERGE_SHA"
+            git push origin "refs/tags/$VERSION"
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$VERSION" -m "tickd $VERSION" "$MERGE_SHA"
-          git push origin "refs/tags/$VERSION"
-          echo "created=true" >> "$GITHUB_OUTPUT"
 
       - name: Dispatch release workflow on tag ref
-        if: steps.tag.outputs.created == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.release.outputs.version }}

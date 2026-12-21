@@ -115,7 +115,22 @@ python3 scripts/check_release_version.py --version vX.Y.Z
 3. 等待 PR CI（`test`、`ui-e2e`）和审查通过后，由维护者或授权 bot 合并发布 PR；合并前不得自行合并或打 tag；
 4. 发布 PR 合并后，等待合并提交的 `main` CI 通过；`auto-tag` workflow 会自动创建 annotated tag 并触发 `release` workflow；查看 `release` workflow 的 `verify`、`release`、`publish` job：`verify` 校验通过后由 `release` job 自动创建 Release，再由 `publish` job 发布镜像。默认 Release notes 由 `scripts/generate_release_notes.py` 从上一个 tag 到当前 tag 的全部 commit 生成，格式符合组织模板；已有 Release 不会被重跑覆盖。
 
-tag 由 `auto-tag` 正常自动创建；如自动流程失败或需要重跑，可在明确发布指令后对已有 tag 或故障分支按组织发布规约人工处理。若要在 tag 上重跑 `release` workflow，可执行 `gh workflow run release.yml --ref vX.Y.Z`。若希望在 Release 尚未创建前使用人工润色稿，可通过 `workflow_dispatch` 传入 `release_notes`，首行必须是 `## tickd vX.Y.Z`：
+tag 由 `auto-tag` 正常自动创建；如自动流程失败或需要重跑，可在明确发布指令后、确认发布 PR 已合并且该合并提交 `main` CI 通过后，由维护者按组织发布规约人工处理：
+
+```bash
+git fetch origin
+git tag -a vX.Y.Z -m "tickd vX.Y.Z" <merged-commit-sha>
+git push origin vX.Y.Z
+gh workflow run release.yml --ref vX.Y.Z
+```
+
+如 tag 已存在，可直接重跑 `release` workflow（不会移动或重打已发布 tag）：
+
+```bash
+gh workflow run release.yml --ref vX.Y.Z
+```
+
+若希望在 Release 尚未创建前使用人工润色稿，可通过 `workflow_dispatch` 传入 `release_notes`，首行必须是 `## tickd vX.Y.Z`：
 
 ```bash
 gh workflow run release.yml --ref vX.Y.Z -f release_notes="$(cat release-notes.md)"
