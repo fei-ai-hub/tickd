@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,9 +25,18 @@ var taskNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$`)
 
 // CreateTask creates and validates a new task.
 func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (*model.Task, error) {
+	groupID := normalizeGroupID(input.GroupID)
+	group, err := s.loadTaskGroupRef(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	input.GroupID = groupID
 	task, err := s.buildTask(input, s.clock.Now().UTC())
 	if err != nil {
 		return nil, err
+	}
+	if group != nil {
+		task.GroupName = group.Name
 	}
 	if err := s.store.CreateTask(ctx, task); err != nil {
 		return nil, err
@@ -36,12 +46,47 @@ func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (*model
 	return task, nil
 }
 
+// normalizeGroupID trims a task group reference and treats empty values as
+// ungrouped.
+func normalizeGroupID(raw *string) *string {
+	if raw == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*raw)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
+}
+
+// loadTaskGroupRef resolves a normalized group reference to an existing group.
+func (s *Service) loadTaskGroupRef(ctx context.Context, groupID *string) (*model.TaskGroup, error) {
+	if groupID == nil {
+		return nil, nil
+	}
+	group, err := s.store.GetTaskGroup(ctx, *groupID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, invalid("group_id", "task group not found")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load task group: %w", err)
+	}
+	return group, nil
+}
+
+// validateTaskGroupRef verifies that a normalized group reference exists.
+func (s *Service) validateTaskGroupRef(ctx context.Context, groupID *string) error {
+	_, err := s.loadTaskGroupRef(ctx, groupID)
+	return err
+}
+
 // buildTask constructs and validates a task without persisting it.
 func (s *Service) buildTask(input CreateTaskInput, now time.Time) (*model.Task, error) {
 	task := &model.Task{
 		ID:                  newID(),
 		Name:                strings.TrimSpace(input.Name),
 		Description:         strings.TrimSpace(input.Description),
+		GroupID:             input.GroupID,
 		Type:                input.Type,
 		Config:              append(json.RawMessage(nil), input.Config...),
 		ScheduleKind:        input.Schedule.Kind,
@@ -172,6 +217,13 @@ func (s *Service) UpdateTask(ctx context.Context, id string, input UpdateTaskInp
 	if input.AlertEnabled != nil {
 		updated.AlertEnabled = *input.AlertEnabled
 	}
+	if input.GroupIDSet {
+		groupID := normalizeGroupID(input.GroupID)
+		if err := s.validateTaskGroupRef(ctx, groupID); err != nil {
+			return nil, err
+		}
+		updated.GroupID = groupID
+	}
 
 	wasEnabled := current.Enabled
 	wasPaused := current.Paused
@@ -198,10 +250,14 @@ func (s *Service) UpdateTask(ctx context.Context, id string, input UpdateTaskInp
 	if err := s.store.UpdateTask(ctx, &updated, current.Revision, current.NextRunAt, skipReason, updated.UpdatedAt); err != nil {
 		return nil, err
 	}
+	result, err := s.store.GetTask(ctx, id)
+	if err != nil {
+		return nil, err
+	}
 	s.logger.Info("task updated", "task_id", updated.ID, "name", updated.Name,
 		"revision", updated.Revision, "enabled", updated.Enabled, "paused", updated.Paused)
 	s.wakeDispatcher()
-	return &updated, nil
+	return result, nil
 }
 
 // GetTask returns one active task.

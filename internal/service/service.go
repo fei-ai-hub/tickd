@@ -93,6 +93,7 @@ type CreateTaskInput struct {
 	MisfirePolicy       *model.MisfirePolicy
 	Idempotent          *bool
 	AlertEnabled        *bool
+	GroupID             *string
 }
 
 // UpdateTaskInput contains optional task updates. A nil field is unchanged.
@@ -111,4 +112,6 @@ type UpdateTaskInput struct {
 	Idempotent          *bool
 	AlertEnabled        *bool
 	Enabled             *bool
+	GroupID             *string
+	GroupIDSet          bool
 }
