@@ -103,17 +103,23 @@ GitHub Actions 的发布流程由特殊发布 PR 和稳定版 annotated tag 驱�
 - 仅校验 tag 存在不会发布；手动在 GitHub Releases 页面创建 Release 不构成发布依据；预发布（prerelease）和草稿（draft）Release 不会发布稳定镜像
 - 不发布 `:main` 开发镜像；生产部署只引用固定 `v*` tag，不使用 `main` 或 `latest`，且只允许在部署节点拉取，不允许构建
 
-镜像同时支持 `linux/amd64` 和 `linux/arm64`。发布新的稳定版本（须先取得明确发布指令）：
+镜像同时支持 `linux/amd64` 和 `linux/arm64`。发布新版本前，仓库 Actions Secrets 需要配置 GitHub App 凭据：
 
-1. 收到明确发布指令后，同步修改 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/design.md` 中的版本声明，并校验：
+- `RELEASE_BOT_APP_ID`：`wangdali-agent-bot` 的 App ID
+- `RELEASE_BOT_PRIVATE_KEY`：`wangdali-agent-bot` 私钥（只配置为 GitHub Actions Secret，不写入仓库）
+
+发布新的稳定版本（须先取得明确发布指令）：
+
+1. 收到明确发布指令后，手动触发版本 PR workflow，输入稳定版本号 `vX.Y.Z`：
 
 ```bash
-python3 scripts/check_release_version.py --version vX.Y.Z
+gh workflow run bump-version.yml --ref main -f version=vX.Y.Z
 ```
 
-2. 从最新 `main` 切出 `release/vX.Y.Z` 分支提交版本变更，推送分支并创建带 `release` 标签、标题为 `chore(release): vX.Y.Z` 的 PR；不能直接推送 `main`；
-3. 等待 PR CI（`test`、`ui-e2e`）和审查通过后，由维护者或授权 bot 合并发布 PR；合并前不得自行合并或打 tag；
-4. 发布 PR 合并后，等待合并提交的 `main` CI 通过；`auto-tag` workflow 会自动创建 annotated tag 并触发 `release` workflow；查看 `release` workflow 的 `verify`、`release`、`publish` job：`verify` 校验通过后由 `release` job 自动创建 Release，再由 `publish` job 发布镜像。默认 Release notes 由 `scripts/generate_release_notes.py` 从上一个 tag 到当前 tag 的全部 commit 生成，格式符合组织模板；已有 Release 不会被重跑覆盖。
+workflow 会调用 `scripts/bump_version.py` 统一更新所有版本声明并运行 `scripts/check_release_version.py` 校验，然后自动创建 `release/vX.Y.Z` 分支和带 `release` 标签、标题为 `chore(release): vX.Y.Z` 的发布 PR；它不会自动 Approve、合并或创建 tag。
+
+2. 等待 PR CI（`test`、`ui-e2e`）通过，由维护者审查、Approve 并使用 Rebase and merge 合并发布 PR；合并前不得自行合并或打 tag；
+3. 发布 PR 合并后，等待合并提交的 `main` CI 通过；`auto-tag` workflow 会自动创建 annotated tag 并触发 `release` workflow；查看 `release` workflow 的 `verify`、`release`、`publish` job：`verify` 校验通过后由 `release` job 自动创建 Release，再由 `publish` job 发布镜像。默认 Release notes 由 `scripts/generate_release_notes.py` 从上一个 tag 到当前 tag 的全部 commit 生成，格式符合组织模板；已有 Release 不会被重跑覆盖。
 
 tag 由 `auto-tag` 正常自动创建；如自动流程失败或需要重跑，可在明确发布指令后、确认发布 PR 已合并且该合并提交 `main` CI 通过后，由维护者按组织发布规约人工处理：
 
