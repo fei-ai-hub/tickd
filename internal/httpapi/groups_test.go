@@ -146,6 +146,72 @@ func TestTaskGroupAPIAndPermissions(t *testing.T) {
 		t.Fatalf("updated group metadata = %+v", updated)
 	}
 
+	for _, tc := range []struct {
+		name  string
+		body  map[string]any
+		field string
+	}{
+		{"empty name", map[string]any{"name": ""}, "name"},
+		{"whitespace name", map[string]any{"name": "   "}, "name"},
+		{"tab name", map[string]any{"name": "bad\tname"}, "name"},
+		{"newline name", map[string]any{"name": "line\nbreak"}, "name"},
+		{"nul name", map[string]any{"name": "bad\x00name"}, "name"},
+		{"65 rune name", map[string]any{"name": strings.Repeat("组", 65)}, "name"},
+		{"description too long", map[string]any{"description": strings.Repeat("a", 4097)}, "description"},
+		{"long description with valid name", map[string]any{
+			"name":        "不应写入",
+			"description": strings.Repeat("a", 4097),
+		}, "description"},
+		{"nul description", map[string]any{"description": "bad\x00description"}, "description"},
+	} {
+		rec := doJSON(t, router, http.MethodPatch, "/api/v1/task-groups/"+created.ID, testAdminKey, tc.body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("patch %s status = %d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+		got := decodeErrorResponseBody(t, rec.Body.Bytes())
+		if got.Error.Code != "invalid_request" || got.Error.Field != tc.field {
+			t.Fatalf("patch %s error = %+v, want invalid_request field=%s", tc.name, got.Error, tc.field)
+		}
+	}
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/task-groups", testAdminKey, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list task groups after invalid patches status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	afterInvalid := decodeTaskGroupList(t, rec.Body.Bytes())
+	if len(afterInvalid.Items) != 1 || afterInvalid.Items[0].ID != created.ID {
+		t.Fatalf("task groups after invalid patches = %+v", afterInvalid.Items)
+	}
+	if afterInvalid.Items[0].Name != updated.Name || afterInvalid.Items[0].Description != updated.Description ||
+		afterInvalid.Items[0].UpdatedAt != updated.UpdatedAt {
+		t.Fatalf("invalid patch changed group: before=%+v after=%+v", updated, afterInvalid.Items[0])
+	}
+
+	conflictGroup := createTaskGroupHTTP(t, router, "冲突任务组", "")
+	rec = doJSON(t, router, http.MethodPatch, "/api/v1/task-groups/"+created.ID, testAdminKey, map[string]any{
+		"name": "  " + conflictGroup.Name + "  ",
+	})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate rename status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := decodeErrorResponseBody(t, rec.Body.Bytes()); got.Error.Code != "conflict" {
+		t.Fatalf("duplicate rename error code = %q, want conflict", got.Error.Code)
+	}
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/task-groups", testAdminKey, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list task groups after conflict status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	afterConflict := decodeTaskGroupList(t, rec.Body.Bytes())
+	var conflicted taskGroupDTO
+	for _, item := range afterConflict.Items {
+		if item.ID == created.ID {
+			conflicted = item
+		}
+	}
+	if conflicted.ID != created.ID || conflicted.Name != updated.Name || conflicted.Description != updated.Description ||
+		conflicted.UpdatedAt != updated.UpdatedAt {
+		t.Fatalf("duplicate rename changed group: before=%+v after=%+v", updated, conflicted)
+	}
+
 	rec = doJSON(t, router, http.MethodPatch, "/api/v1/task-groups/"+created.ID, testAdminKey, map[string]any{})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("empty patch status = %d body=%s", rec.Code, rec.Body.String())

@@ -112,6 +112,11 @@ type UpdateTaskInput struct {
 	Idempotent          *bool
 	AlertEnabled        *bool
 	Enabled             *bool
-	GroupID             *string
-	GroupIDSet          bool
+	// GroupIDSet distinguishes leaving group membership unchanged from clearing
+	// or assigning it: false ignores GroupID and keeps membership unchanged; true
+	// with a nil GroupID clears membership; true with a non-nil GroupID trims and
+	// assigns it (empty or whitespace-only also clears, otherwise the group must
+	// exist).
+	GroupID    *string
+	GroupIDSet bool
 }

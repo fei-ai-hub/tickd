@@ -457,3 +457,25 @@ func TestTaskListFiltersByGroupAndReadsGroupName(t *testing.T) {
 		t.Fatalf("filter renamed group = %+v", page)
 	}
 }
+
+func TestNullStringPointerTreatsBlankValuesAsNull(t *testing.T) {
+	empty := ""
+	blank := " \t\n "
+	groupID := "group-id"
+	for _, tc := range []struct {
+		name  string
+		value *string
+		want  any
+	}{
+		{"nil", nil, nil},
+		{"empty", &empty, nil},
+		{"whitespace", &blank, nil},
+		{"non-empty", &groupID, groupID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nullStringPointer(tc.value); got != tc.want {
+				t.Fatalf("nullStringPointer = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}

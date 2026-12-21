@@ -85,6 +85,7 @@ func TestTaskGroupValidationAndCRUD(t *testing.T) {
 		t.Fatalf("updated description group = %+v", updated)
 	}
 
+	clk.Advance(time.Second)
 	if _, err := svc.UpdateTaskGroup(ctx, created.ID, UpdateTaskGroupInput{Name: &second.Name}); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("duplicate rename error = %v, want ErrConflict", err)
 	}
@@ -92,8 +93,52 @@ func TestTaskGroupValidationAndCRUD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if persisted.Name != created.Name {
-		t.Fatalf("name after conflict = %q, want %q", persisted.Name, created.Name)
+	if persisted.Name != created.Name || persisted.Description != updated.Description ||
+		!persisted.UpdatedAt.Equal(updated.UpdatedAt) {
+		t.Fatalf("duplicate rename changed group: before=%+v after=%+v", updated, persisted)
+	}
+
+	beforeInvalid, err := svc.store.GetTaskGroup(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyName := ""
+	whitespaceName := "   \t "
+	longName := strings.Repeat("组", 65)
+	newlineName := "bad\nname"
+	tabName := "bad\tname"
+	nulName := "bad\x00name"
+	longDescription := strings.Repeat("a", 4097)
+	nulDescription := "bad\x00description"
+	partialName := "不应写入"
+	clk.Advance(time.Minute)
+	for _, tc := range []struct {
+		name  string
+		input UpdateTaskGroupInput
+		field string
+	}{
+		{"empty name", UpdateTaskGroupInput{Name: &emptyName}, "name"},
+		{"whitespace name", UpdateTaskGroupInput{Name: &whitespaceName}, "name"},
+		{"65 rune name", UpdateTaskGroupInput{Name: &longName}, "name"},
+		{"newline name", UpdateTaskGroupInput{Name: &newlineName}, "name"},
+		{"tab name", UpdateTaskGroupInput{Name: &tabName}, "name"},
+		{"nul name", UpdateTaskGroupInput{Name: &nulName}, "name"},
+		{"description too long", UpdateTaskGroupInput{Description: &longDescription}, "description"},
+		{"long description with valid name", UpdateTaskGroupInput{Name: &partialName, Description: &longDescription}, "description"},
+		{"nul description", UpdateTaskGroupInput{Description: &nulDescription}, "description"},
+	} {
+		t.Run("update invalid "+tc.name, func(t *testing.T) {
+			_, err := svc.UpdateTaskGroup(ctx, created.ID, tc.input)
+			requireInvalidField(t, err, tc.field)
+		})
+	}
+	afterInvalid, err := svc.store.GetTaskGroup(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterInvalid.Name != beforeInvalid.Name || afterInvalid.Description != beforeInvalid.Description ||
+		afterInvalid.TaskCount != beforeInvalid.TaskCount || !afterInvalid.UpdatedAt.Equal(beforeInvalid.UpdatedAt) {
+		t.Fatalf("invalid update changed group: before=%+v after=%+v", beforeInvalid, afterInvalid)
 	}
 
 	clk.Advance(time.Minute)

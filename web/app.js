@@ -554,7 +554,6 @@
 
   function renderTaskGroupOptions() {
     const filter = $('tasks-group-filter');
-    filter.style.width = 'auto';
     clear(filter);
     filter.appendChild(new Option('全部任务组', ''));
     filter.appendChild(new Option('未分组', 'none'));

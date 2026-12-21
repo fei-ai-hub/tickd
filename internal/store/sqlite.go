@@ -654,7 +654,7 @@ func nullString(v string) any {
 }
 
 func nullStringPointer(v *string) any {
-	if v == nil {
+	if v == nil || strings.TrimSpace(*v) == "" {
 		return nil
 	}
 	return *v

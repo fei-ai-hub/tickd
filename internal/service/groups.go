@@ -21,7 +21,9 @@ type CreateTaskGroupInput struct {
 }
 
 // UpdateTaskGroupInput contains optional task group updates. A nil field is
-// unchanged.
+// unchanged; when both fields are nil the current group is returned without
+// writing or changing updated_at. Explicit values are trimmed before validation,
+// so an explicit empty name is rejected while an empty description clears it.
 type UpdateTaskGroupInput struct {
 	Name        *string
 	Description *string

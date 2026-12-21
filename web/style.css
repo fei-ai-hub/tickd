@@ -140,6 +140,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .section-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
 .section-head h1 { margin-bottom: 4px; }
 .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#tasks-group-filter { width: auto; }
 
 .panel {
   background: var(--panel);

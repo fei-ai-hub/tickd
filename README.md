@@ -214,7 +214,7 @@ HTTP 任务示例：
 | POST | `/api/v1/runs/{id}/cancel` | 取消运行 |
 | GET | `/healthz`、`/readyz`、`/metrics` | 健康检查与指标 |
 
-API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权。管理员密钥拥有全部权限；可选的运维密钥只能读、触发和取消，不能创建或修改任务。Web UI 使用独立的用户名/密码登录，服务端签发 `HttpOnly` 会话 Cookie，写操作额外校验 CSRF token；API Key 不会出现在浏览器中。
+API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权。管理员密钥拥有全部权限；可选的运维密钥只能读、触发和取消，不能创建或修改任务，也不能创建、修改或删除任务组（只能读取任务组并按组筛选任务）。Web UI 使用独立的用户名/密码登录，服务端签发 `HttpOnly` 会话 Cookie，写操作额外校验 CSRF token；API Key 不会出现在浏览器中。
 
 任务创建和 `PATCH /api/v1/tasks/{id}` 支持可选字段 `alert_enabled`（布尔，默认 `true`），任务对象（列表与详情）始终返回该字段；修改后只影响后续新运行的快照，已有/在途运行沿用其生成时的开关（旧快照缺少该字段按开启处理）。运行列表和详情返回 `alert_status`（`""`/`disabled`/`unconfigured`/`pending`/`sent`/`partial`/`failed`/`dropped`），运行详情额外返回按固定顺序（`webhook`、`notify_hub`）排列的 `alert_deliveries` 数组（`target`/`status`/`error`/`updated_at`），列表不返回明细。
 

@@ -560,11 +560,31 @@ try {
   await page.click('#task-detail-close');
   await page.locator('#task-detail').waitFor({ state: 'hidden' });
 
+  // Select the group filter, then delete that selected group; the filter resets
+  // to all groups and tasks reload with the surviving task shown as ungrouped.
+  const selectedFilterResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/v1/tasks' &&
+      response.request().method() === 'GET' &&
+      url.searchParams.get('group_id') === group.id;
+  });
+  await page.selectOption('#tasks-group-filter', group.id);
+  assert.equal((await selectedFilterResponse).status(), 200,
+    'selected group filter load should return 200');
+  assert.equal(await page.inputValue('#tasks-group-filter'), group.id,
+    'group filter should be selected before deleting the group');
+
   // Delete the group; the task remains and becomes ungrouped.
   const groupDeletePromise = page.waitForResponse(
     (response) => response.url() === `${base}/api/v1/task-groups/${group.id}` &&
       response.request().method() === 'DELETE',
   );
+  const deleteTasksReloadPromise = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/v1/tasks' &&
+      response.request().method() === 'GET' &&
+      !url.searchParams.has('group_id');
+  });
   const deleteDialogPromise = new Promise((resolve, reject) => {
     page.once('dialog', (dialog) => {
       const message = dialog.message();
@@ -578,12 +598,29 @@ try {
   assert.equal(groupDeleteResponse.status(), 204, 'task group deletion should return 204');
   const deletedGroupIndex = createdGroupIDs.indexOf(group.id);
   if (deletedGroupIndex >= 0) createdGroupIDs.splice(deletedGroupIndex, 1);
+  const reloadedTasksResponse = await deleteTasksReloadPromise;
+  assert.equal(reloadedTasksResponse.status(), 200,
+    'tasks should reload after deleting the selected group');
+  const reloadedTasks = await reloadedTasksResponse.json();
+  const reloadedTask = (reloadedTasks.items || []).find((item) => item.id === task.id);
+  assert.ok(reloadedTask, 'reloaded tasks should include the surviving task');
+  assert.equal(reloadedTask.group_id, null, 'reloaded surviving task should be ungrouped');
+  assert.equal(reloadedTask.group_name, '', 'reloaded ungrouped task should have empty group_name');
   await page.waitForFunction((id) => {
     const item = [...document.querySelectorAll('.task-group-item')]
       .some((node) => node.getAttribute('data-group-id') === id);
     const option = document.querySelector(`#tasks-group-filter option[value="${id}"]`);
-    return !item && !option;
+    const filter = document.querySelector('#tasks-group-filter');
+    return !item && !option && filter && filter.value === '';
   }, group.id);
+  assert.equal(await page.inputValue('#tasks-group-filter'), '',
+    'deleting the selected group should reset the filter to all groups');
+  assert.equal(
+    await page.locator('#tasks-group-filter').evaluate((select) =>
+      select.selectedOptions[0]?.textContent.trim() ?? ''),
+    '全部任务组',
+    'deleted group filter should display all task groups',
+  );
   await page.waitForFunction((name) => {
     const task = [...document.querySelectorAll('#tasks-body tr')]
       .find((node) => node.textContent.includes(name));
