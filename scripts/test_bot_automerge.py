@@ -97,12 +97,22 @@ class StaticPrTest(unittest.TestCase):
         )
         self.assertEqual(decision, "ignore")
 
-    def test_requires_automerge_label(self):
+    def test_missing_automerge_label_is_eligible(self):
         decision, reason = bot_automerge.evaluate_static_pr(
             make_pr(labels=[]), BOT, REPO, "main", []
         )
-        self.assertEqual(decision, "ignore")
-        self.assertIn("automerge", reason)
+        self.assertEqual(decision, "eligible")
+        self.assertEqual(reason, "eligible")
+
+    def test_existing_automerge_label_does_not_change_eligibility(self):
+        decision, _ = bot_automerge.evaluate_static_pr(
+            make_pr(labels=[{"name": "automerge"}]),
+            BOT,
+            REPO,
+            "main",
+            [],
+        )
+        self.assertEqual(decision, "eligible")
 
     def test_manual_label_is_ignored(self):
         decision, _ = bot_automerge.evaluate_static_pr(

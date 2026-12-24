@@ -46,7 +46,7 @@ make release-check  # 校验仓库版本声明与 VERSION/tag 一致
 
 - 从 `main` 切出 `feat/...`、`fix/...`、`ci/...`、`docs/...` 分支，推送后开 PR；不得直接向 `main` 推送，也不得 force push 或删除 `main`。
 - PR 必须通过必需检查 `test`、`ui-e2e`，分支必须基于最新 `main`，并取得 1 次人工 Approve；仓库只允许 Rebase and merge。
-- 指定 GitHub App（`fei-ai-hub-review-bot`）自己创建、带 `automerge` 标签的受控 PR 可由 `.github/workflows/bot-automerge.yml` 免人工 Approve 自动合并，但必须同时满足：PR 自身 `ci.yml` 全部通过、`main` 最新提交的 `ci.yml` 同样通过且 PR 分支不落后；否则添加 `needs-human-approval` 标签并评论转人工 Approve。发布 PR（`release` 标签/分支/标题）、修改 `.github/workflows/**`、`.github/actions/**` 或发布/CI/自动合并脚本（如 `scripts/bot_automerge.py`、`scripts/verify_release_ci.py` 等）的 PR 不自动合并。
+- 指定 GitHub App（`fei-ai-hub-review-bot`）自己创建的受控 PR（无需人工打标）由 `.github/workflows/bot-automerge.yml` 在门禁全部通过后自动加上 `automerge` 标签并免人工 Approve 自动合并，必须同时满足：PR 自身 `ci.yml` 全部通过、`main` 最新提交的 `ci.yml` 同样通过且 PR 分支不落后；否则添加 `needs-human-approval` 标签并评论转人工 Approve。发布 PR（`release` 标签/分支/标题）、修改 `.github/workflows/**`、`.github/actions/**` 或发布/CI/自动合并脚本（如 `scripts/bot_automerge.py`、`scripts/verify_release_ci.py` 等）的 PR 不自动合并。`automerge` 是门禁通过后的审计标记而非前置条件，存在 `needs-human-approval` 标签时禁止自动合并。
 - Bot 不执行 Approve，不能绕过必需 CI、线性历史、禁止 force push 或删除限制；自动合并只调用 API 以 Rebase and merge 合并。仓库 Actions Secrets 需配置 `REVIEW_BOT_APP_ID`、`REVIEW_BOT_PRIVATE_KEY`（`fei-ai-hub-review-bot` 的 App ID 与私钥，私钥不得写入仓库或日志）。
 - 除上述受控 bot 自动合并外，Agent 不得自行批准或合并 PR，除非用户明确授权并符合分支保护规则；普通 PR 合并后只运行 `main` CI，不创建 tag、GitHub Release 或镜像。
 - 只有特殊发布 PR 被合并且合并提交的 `main` CI 成功后，才允许进入自动打 tag 和发布流程。发布 PR 必须同时满足：带 `release` 标签、分支为 `release/vX.Y.Z`、标题为 `chore(release): vX.Y.Z`；发布 PR 必须更新版本声明文件（至少包括 `compose.dev.yaml`）。
