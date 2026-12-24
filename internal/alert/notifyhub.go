@@ -29,17 +29,18 @@ const (
 // NotifyHubChannel is one channel returned by notify-hub for the configured
 // send key. It intentionally excludes channel configuration.
 type NotifyHubChannel struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Type string `json:"type"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Type        string `json:"type"`
+	MinSeverity string `json:"min_severity,omitempty"`
 }
 
-// NotifyHubConfig configures the notify-hub alert target.
+// NotifyHubConfig configures the notify-hub alert target. Target channels are
+// selected by notify-hub from the task route bound to the send key.
 type NotifyHubConfig struct {
-	BaseURL  string
-	SendKey  string
-	Channels []string
-	Timeout  time.Duration
+	BaseURL string
+	SendKey string
+	Timeout time.Duration
 }
 
 type notifyHubNotification struct {
@@ -47,7 +48,6 @@ type notifyHubNotification struct {
 	Content  string         `json:"content"`
 	Severity string         `json:"severity"`
 	Metadata map[string]any `json:"metadata"`
-	Channels []string       `json:"channels"`
 }
 
 // ConfigureNotifyHub atomically replaces the notify-hub target configuration.
@@ -61,15 +61,13 @@ func (d *Dispatcher) ConfigureNotifyHub(cfg *NotifyHubConfig) {
 		return
 	}
 	stored := *cfg
-	stored.Channels = make([]string, len(cfg.Channels))
-	copy(stored.Channels, cfg.Channels)
 	if stored.Timeout <= 0 {
 		stored.Timeout = defaultNotifyHubTimeout
 	}
 	d.notifyHub.Store(&stored)
 }
 
-func buildNotifyHubNotification(payload Payload, channels []string) notifyHubNotification {
+func buildNotifyHubNotification(payload Payload) notifyHubNotification {
 	title := truncateRunes("[tickd] "+payload.Task.Name+" "+payload.Event, notifyHubTitleMaxRunes)
 
 	var content strings.Builder
@@ -113,15 +111,11 @@ func buildNotifyHubNotification(payload Payload, channels []string) notifyHubNot
 		metadata["http_status"] = *payload.Run.HTTPStatus
 	}
 
-	channelsCopy := make([]string, len(channels))
-	copy(channelsCopy, channels)
-
 	return notifyHubNotification{
 		Title:    title,
 		Content:  truncateRunes(content.String(), notifyHubContentMaxRunes),
 		Severity: notifyHubSeverity(payload.Event),
 		Metadata: metadata,
-		Channels: channelsCopy,
 	}
 }
 
@@ -187,7 +181,7 @@ func ListNotifyHubChannels(ctx context.Context, baseURL, sendKey string, timeout
 		return nil, errors.New("notify-hub channels response too large")
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("notify-hub returned HTTP %d", resp.StatusCode)
+		return nil, notifyHubHTTPError(resp.StatusCode, body)
 	}
 	var payload struct {
 		Items *[]NotifyHubChannel `json:"items"`
@@ -200,6 +194,7 @@ func ListNotifyHubChannels(ctx context.Context, baseURL, sendKey string, timeout
 		channel.ID = strings.TrimSpace(channel.ID)
 		channel.Name = strings.TrimSpace(channel.Name)
 		channel.Type = strings.TrimSpace(channel.Type)
+		channel.MinSeverity = strings.TrimSpace(channel.MinSeverity)
 		if channel.ID == "" && channel.Name == "" {
 			continue
 		}
@@ -208,11 +203,34 @@ func ListNotifyHubChannels(ctx context.Context, baseURL, sendKey string, timeout
 	return channels, nil
 }
 
+var notifyHubSanitizedErrorCodes = map[string]struct{}{
+	"route_not_configured": {},
+	"route_unavailable":    {},
+	"route_disabled":       {},
+}
+
+// notifyHubHTTPError preserves only whitelisted routing error codes from a
+// notify-hub error response and never echoes arbitrary response content.
+func notifyHubHTTPError(status int, body []byte) error {
+	var payload struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &payload); err == nil {
+		code := strings.TrimSpace(payload.Error.Code)
+		if _, ok := notifyHubSanitizedErrorCodes[code]; ok {
+			return fmt.Errorf("notify-hub returned %s (HTTP %d)", code, status)
+		}
+	}
+	return fmt.Errorf("notify-hub returned HTTP %d", status)
+}
+
 func (d *Dispatcher) deliverNotifyHub(ctx context.Context, payload Payload, cfg NotifyHubConfig) error {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = defaultNotifyHubTimeout
 	}
-	notification := buildNotifyHubNotification(payload, cfg.Channels)
+	notification := buildNotifyHubNotification(payload)
 	body, err := json.Marshal(notification)
 	if err != nil {
 		return fmt.Errorf("marshal notify-hub notification: %w", err)
@@ -296,7 +314,7 @@ func sendNotifyHubRequest(ctx context.Context, client *http.Client, endpoint str
 			return false, 0, fmt.Errorf("notify-hub returned invalid response body")
 		}
 		switch result.Status {
-		case "success":
+		case "success", "skipped":
 			return false, 0, nil
 		case "partial", "failed", "processing":
 			return false, 0, fmt.Errorf("notify-hub returned %s status", result.Status)
@@ -309,9 +327,9 @@ func sendNotifyHubRequest(ctx context.Context, client *http.Client, endpoint str
 		resp.StatusCode == http.StatusTooManyRequests ||
 		(resp.StatusCode >= 500 && resp.StatusCode <= 599)
 	if retryable {
-		return true, parseRetryAfter(resp.Header.Get("Retry-After")), fmt.Errorf("notify-hub returned HTTP %d", resp.StatusCode)
+		return true, parseRetryAfter(resp.Header.Get("Retry-After")), notifyHubHTTPError(resp.StatusCode, respBody)
 	}
-	return false, 0, fmt.Errorf("notify-hub returned HTTP %d", resp.StatusCode)
+	return false, 0, notifyHubHTTPError(resp.StatusCode, respBody)
 }
 
 func parseRetryAfter(value string) time.Duration {

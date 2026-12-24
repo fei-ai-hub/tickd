@@ -33,7 +33,6 @@
     pollHandle: null,
     loading: false,
     alertChannelOptions: [],
-    alertSelectedChannels: [],
     alertHasSavedKey: false,
     alertSavedURL: '',
     alertSettingsRequestId: 0,
@@ -245,14 +244,12 @@
     $('alert-settings-error').hidden = true;
     $('alert-settings-error').textContent = '';
     state.alertChannelOptions = [];
-    state.alertSelectedChannels = [];
     state.alertHasSavedKey = false;
     state.alertSavedURL = '';
     state.alertSettingsRequestId += 1;
     state.alertChannelsRequestId += 1;
-    clear($('alert-notify-hub-channels-options'));
-    $('alert-notify-hub-channels-summary').textContent = '请选择渠道';
-    closeAlertChannelDropdown();
+    clear($('alert-notify-hub-channels-list'));
+    $('alert-notify-hub-channels-list').hidden = true;
     setAlertChannelMessage('', false);
     $('toast').hidden = true;
     window.clearTimeout(toast.timer);
@@ -1464,105 +1461,30 @@
     node.classList.toggle('error-text', !!isError);
   }
 
-  function closeAlertChannelDropdown() {
-    const dropdown = $('alert-notify-hub-channels-dropdown');
-    if (dropdown) dropdown.hidden = true;
-    const toggle = $('alert-notify-hub-channels-toggle');
-    if (toggle) toggle.setAttribute('aria-expanded', 'false');
-  }
-
-  function alertChannelValue(channel) {
-    return String((channel && (channel.name || channel.id)) || '').trim();
-  }
-
-  function updateAlertChannelSummary() {
-    const selected = state.alertSelectedChannels;
-    const summary = $('alert-notify-hub-channels-summary');
-    if (!selected.length) {
-      summary.textContent = '请选择渠道';
-    } else if (selected.length <= 2) {
-      summary.textContent = selected.join('、');
-    } else {
-      summary.textContent = `${selected.slice(0, 2).join('、')} 等 ${selected.length} 个`;
-    }
-  }
-
-  function renderAlertChannelOptions() {
-    const container = $('alert-notify-hub-channels-options');
+  function renderAlertChannelList() {
+    const container = $('alert-notify-hub-channels-list');
     clear(container);
-
-    const options = [];
-    const seen = new Set();
-    for (const channel of state.alertChannelOptions) {
-      const value = alertChannelValue(channel);
-      if (!value) continue;
-      const key = value.toLowerCase();
-      if (seen.has(key)) continue;
-      const meta = [channel.type || '', channel.id ? `ID: ${channel.id}` : '']
-        .filter(Boolean)
-        .join(' · ');
-      options.push({ value, meta, unavailable: false });
-      seen.add(key);
+    const channels = Array.isArray(state.alertChannelOptions) ? state.alertChannelOptions : [];
+    for (const channel of channels) {
+      const name = String((channel && (channel.name || channel.id)) || '').trim();
+      if (!name) continue;
+      const item = el('div', 'alert-channel-item');
+      item.appendChild(el('span', 'alert-channel-name', name));
+      const meta = [];
+      if (channel.type) meta.push(String(channel.type));
+      if (channel.min_severity) meta.push(`最低级别 ${channel.min_severity}`);
+      if (channel.id && channel.id !== name) meta.push(`ID: ${channel.id}`);
+      if (meta.length) item.appendChild(el('span', 'alert-channel-meta', meta.join(' · ')));
+      container.appendChild(item);
     }
-
-    const canonicalSelected = [];
-    const selectedKeys = new Set();
-    for (const raw of state.alertSelectedChannels) {
-      const trimmed = String(raw || '').trim();
-      if (!trimmed) continue;
-      const low = trimmed.toLowerCase();
-      let matched = '';
-      for (const channel of state.alertChannelOptions) {
-        const value = alertChannelValue(channel);
-        if (!value) continue;
-        const id = String(channel.id || '').trim().toLowerCase();
-        if (low === value.toLowerCase() || (id && low === id)) {
-          matched = value;
-          break;
-        }
-      }
-      const finalValue = matched || trimmed;
-      const key = finalValue.toLowerCase();
-      if (selectedKeys.has(key)) continue;
-      selectedKeys.add(key);
-      canonicalSelected.push(finalValue);
-      if (!matched && !seen.has(key)) {
-        options.push({ value: finalValue, meta: '当前不可用', unavailable: true });
-        seen.add(key);
-      }
-    }
-    state.alertSelectedChannels = canonicalSelected;
-
-    for (const option of options) {
-      const label = el('label', 'multi-select-option');
-      const checkbox = document.createElement('input');
-      checkbox.type = 'checkbox';
-      checkbox.value = option.value;
-      checkbox.setAttribute('value', option.value);
-      checkbox.checked = selectedKeys.has(option.value.toLowerCase());
-      checkbox.addEventListener('change', () => {
-        const key = option.value.toLowerCase();
-        const next = state.alertSelectedChannels.filter((value) => value.toLowerCase() !== key);
-        if (checkbox.checked) next.push(option.value);
-        state.alertSelectedChannels = next;
-        updateAlertChannelSummary();
-      });
-      const text = el('span', 'multi-select-option-text');
-      text.appendChild(el('span', '', option.value));
-      if (option.meta) text.appendChild(el('span', 'multi-select-option-meta', option.meta));
-      label.append(checkbox, text);
-      container.appendChild(label);
-    }
-    $('alert-notify-hub-channels-empty').hidden = options.length > 0;
-    updateAlertChannelSummary();
+    container.hidden = !container.childElementCount;
   }
 
   async function loadAlertChannelList() {
-    closeAlertChannelDropdown();
     const requestId = ++state.alertChannelsRequestId;
     if (!state.alertHasSavedKey || !state.alertSavedURL) {
       state.alertChannelOptions = [];
-      renderAlertChannelOptions();
+      renderAlertChannelList();
       setAlertChannelMessage('保存 notify-hub 地址和发送密钥后可加载渠道列表', false);
       return;
     }
@@ -1571,23 +1493,22 @@
       const data = await api('/settings/alerts/notify-hub/channels');
       if (requestId !== state.alertChannelsRequestId) return;
       state.alertChannelOptions = Array.isArray(data && data.items) ? data.items : [];
-      renderAlertChannelOptions();
+      renderAlertChannelList();
       if (!state.alertChannelOptions.length) {
-        setAlertChannelMessage('notify-hub 未返回可用渠道', false);
+        setAlertChannelMessage('notify-hub 任务路由未返回可用渠道', false);
       } else {
         setAlertChannelMessage('', false);
       }
     } catch (err) {
       if (requestId !== state.alertChannelsRequestId || err.message === 'unauthorized') return;
       state.alertChannelOptions = [];
-      renderAlertChannelOptions();
+      renderAlertChannelList();
       setAlertChannelMessage(`加载渠道失败：${err.message}`, true);
     }
   }
 
   async function loadAlertSettings() {
     setAlertSettingsError('');
-    closeAlertChannelDropdown();
     const requestId = ++state.alertSettingsRequestId;
     state.alertChannelsRequestId += 1;
     try {
@@ -1605,8 +1526,7 @@
       state.alertHasSavedKey = saved;
       state.alertSavedURL = config.url || '';
       state.alertChannelOptions = [];
-      state.alertSelectedChannels = Array.isArray(config.channels) ? config.channels.slice() : [];
-      renderAlertChannelOptions();
+      renderAlertChannelList();
       await loadAlertChannelList();
     } catch (err) {
       if (requestId !== state.alertSettingsRequestId) return;
@@ -1620,21 +1540,10 @@
     event.preventDefault();
     if (!isAdmin()) return;
     setAlertSettingsError('');
-    const channels = [];
-    const seenChannels = new Set();
-    for (const raw of state.alertSelectedChannels) {
-      const value = String(raw || '').trim();
-      if (!value) continue;
-      const key = value.toLowerCase();
-      if (seenChannels.has(key)) continue;
-      seenChannels.add(key);
-      channels.push(value);
-    }
     const body = {
       notify_hub: {
         enabled: $('alert-notify-hub-enabled').checked,
         url: $('alert-notify-hub-url').value.trim(),
-        channels,
         timeout_seconds: Number($('alert-notify-hub-timeout').value),
         send_key: $('alert-notify-hub-send-key').value,
       },
@@ -1668,22 +1577,8 @@
     }));
     $('refresh-alerts-btn').addEventListener('click', () => loadAlertSettings());
     $('alert-settings-form').addEventListener('submit', submitAlertSettings);
-    $('alert-notify-hub-channels-toggle').addEventListener('click', (event) => {
-      event.stopPropagation();
-      const dropdown = $('alert-notify-hub-channels-dropdown');
-      const willOpen = dropdown.hidden;
-      dropdown.hidden = !willOpen;
-      $('alert-notify-hub-channels-toggle').setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-    });
     $('alert-notify-hub-channels-refresh').addEventListener('click', () => {
       loadAlertChannelList();
-    });
-    document.addEventListener('click', (event) => {
-      const picker = $('alert-notify-hub-channels');
-      if (picker && !picker.contains(event.target)) closeAlertChannelDropdown();
-    });
-    document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') closeAlertChannelDropdown();
     });
     $('refresh-tasks-btn').addEventListener('click', () => {
       loadTaskGroups()

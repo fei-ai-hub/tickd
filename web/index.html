@@ -282,24 +282,11 @@
             </div>
             <div class="field span-2">
               <div class="field-head">
-                <label for="alert-notify-hub-channels-toggle" id="alert-notify-hub-channels-label">渠道</label>
+                <span id="alert-notify-hub-channels-label" class="field-label">notify-hub 路由渠道</span>
                 <button id="alert-notify-hub-channels-refresh" class="ghost small" type="button">刷新渠道</button>
               </div>
-              <div class="multi-select" id="alert-notify-hub-channels">
-                <button id="alert-notify-hub-channels-toggle" class="multi-select-toggle" type="button"
-                  aria-expanded="false"
-                  aria-controls="alert-notify-hub-channels-dropdown"
-                  aria-labelledby="alert-notify-hub-channels-label alert-notify-hub-channels-summary">
-                  <span id="alert-notify-hub-channels-summary">请选择渠道</span>
-                  <span class="multi-select-caret" aria-hidden="true">▾</span>
-                </button>
-                <div id="alert-notify-hub-channels-dropdown" class="multi-select-dropdown" hidden>
-                  <div id="alert-notify-hub-channels-options" class="multi-select-options"
-                    role="group" aria-labelledby="alert-notify-hub-channels-label"></div>
-                  <p id="alert-notify-hub-channels-empty" class="multi-select-empty" hidden>暂无可用渠道</p>
-                </div>
-              </div>
-              <div id="alert-notify-hub-channels-help" class="checkin-help">渠道列表基于已保存的地址和发送密钥加载；请先保存配置后刷新。</div>
+              <p class="checkin-help">渠道及最低接收级别由 notify-hub 任务路由决定；这里只读展示当前发送密钥绑定的可用渠道。</p>
+              <div id="alert-notify-hub-channels-list" class="alert-channel-list" hidden></div>
               <div id="alert-notify-hub-channels-message" class="checkin-help" hidden></div>
             </div>
             <div class="field">

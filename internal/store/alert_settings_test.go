@@ -25,7 +25,6 @@ func TestAlertSettingsEncryptedAtRest(t *testing.T) {
 	in := &model.AlertSettings{
 		NotifyHubEnabled:        true,
 		NotifyHubURL:            "https://notify.pfei.online",
-		NotifyHubChannels:       []string{"ops-mail", "ops-webhook"},
 		NotifyHubSendKey:        "nh_send_plain_secret",
 		NotifyHubTimeoutSeconds: 25,
 		UpdatedAt:               now,
@@ -42,7 +41,7 @@ func TestAlertSettingsEncryptedAtRest(t *testing.T) {
 	}
 	got, err := st.GetAlertSettings(ctx)
 	if err != nil || got.NotifyHubSendKey != "nh_send_plain_secret" ||
-		len(got.NotifyHubChannels) != 2 || !got.NotifyHubEnabled || !got.UpdatedAt.Equal(now) {
+		!got.NotifyHubEnabled || !got.UpdatedAt.Equal(now) {
 		t.Fatalf("got=%+v err=%v", got, err)
 	}
 }
@@ -61,9 +60,6 @@ func TestAlertSettingsDefaults(t *testing.T) {
 	if got.NotifyHubEnabled || got.NotifyHubURL != "" || got.NotifyHubSendKey != "" {
 		t.Fatalf("unexpected defaults: %+v", got)
 	}
-	if got.NotifyHubChannels == nil || len(got.NotifyHubChannels) != 0 {
-		t.Fatalf("channels = %#v, want non-nil empty slice", got.NotifyHubChannels)
-	}
 	if got.NotifyHubTimeoutSeconds != 25 {
 		t.Fatalf("timeout = %d, want 25", got.NotifyHubTimeoutSeconds)
 	}
@@ -80,7 +76,6 @@ func TestAlertSettingsSaveUpdatesAndStoresEmptyKey(t *testing.T) {
 	if err := st.SaveAlertSettings(ctx, &model.AlertSettings{
 		NotifyHubEnabled:        true,
 		NotifyHubURL:            "https://notify.pfei.online",
-		NotifyHubChannels:       []string{"ops-mail"},
 		NotifyHubSendKey:        "nh_send_plain_secret",
 		NotifyHubTimeoutSeconds: 25,
 		UpdatedAt:               now,
@@ -91,7 +86,6 @@ func TestAlertSettingsSaveUpdatesAndStoresEmptyKey(t *testing.T) {
 	want := &model.AlertSettings{
 		NotifyHubEnabled:        false,
 		NotifyHubURL:            "https://notify.example.com",
-		NotifyHubChannels:       []string{"ops-webhook"},
 		NotifyHubSendKey:        "",
 		NotifyHubTimeoutSeconds: 10,
 		UpdatedAt:               updatedAt,
@@ -112,8 +106,42 @@ func TestAlertSettingsSaveUpdatesAndStoresEmptyKey(t *testing.T) {
 	}
 	if got.NotifyHubEnabled != want.NotifyHubEnabled || got.NotifyHubURL != want.NotifyHubURL ||
 		got.NotifyHubTimeoutSeconds != want.NotifyHubTimeoutSeconds || !got.UpdatedAt.Equal(updatedAt) ||
-		got.NotifyHubSendKey != "" || len(got.NotifyHubChannels) != 1 || got.NotifyHubChannels[0] != "ops-webhook" {
+		got.NotifyHubSendKey != "" {
 		t.Fatalf("got=%+v want=%+v", got, want)
+	}
+}
+
+func TestAlertSettingsIgnoresLegacyChannelsColumn(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir()+"/alerts.db", alertTestKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 24, 8, 0, 0, 0, time.UTC)
+	if err := st.SaveAlertSettings(ctx, &model.AlertSettings{
+		NotifyHubEnabled:        true,
+		NotifyHubURL:            "https://notify.pfei.online",
+		NotifyHubSendKey:        "nh_send_plain_secret",
+		NotifyHubTimeoutSeconds: 25,
+		UpdatedAt:               now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx,
+		`UPDATE alert_settings SET notify_hub_channels = '["legacy-channel"]' WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetAlertSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.NotifyHubEnabled || got.NotifyHubURL != "https://notify.pfei.online" ||
+		got.NotifyHubSendKey != "nh_send_plain_secret" || got.NotifyHubTimeoutSeconds != 25 {
+		t.Fatalf("got=%+v", got)
+	}
+	if err := st.SaveAlertSettings(ctx, got); err != nil {
+		t.Fatalf("save after legacy column value: %v", err)
 	}
 }
 
@@ -129,7 +157,6 @@ func TestOpenRejectsPlaintextOrMismatchedAlertSecret(t *testing.T) {
 		if err := st.SaveAlertSettings(ctx, &model.AlertSettings{
 			NotifyHubEnabled:        true,
 			NotifyHubURL:            "https://notify.pfei.online",
-			NotifyHubChannels:       []string{"ops-mail"},
 			NotifyHubSendKey:        "nh_send_plain_secret",
 			NotifyHubTimeoutSeconds: 25,
 			UpdatedAt:               now,

@@ -9,12 +9,11 @@ import (
 )
 
 type notifyHubSettingsDTO struct {
-	Enabled        bool     `json:"enabled"`
-	URL            string   `json:"url"`
-	Channels       []string `json:"channels"`
-	TimeoutSeconds int      `json:"timeout_seconds"`
-	SendKey        string   `json:"send_key"`
-	UpdatedAt      string   `json:"updated_at,omitempty"`
+	Enabled        bool   `json:"enabled"`
+	URL            string `json:"url"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+	SendKey        string `json:"send_key"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
 }
 
 type alertSettingsDTO struct {
@@ -22,11 +21,10 @@ type alertSettingsDTO struct {
 }
 
 type notifyHubSettingsRequest struct {
-	Enabled        bool     `json:"enabled"`
-	URL            string   `json:"url"`
-	Channels       []string `json:"channels"`
-	TimeoutSeconds int      `json:"timeout_seconds"`
-	SendKey        string   `json:"send_key"`
+	Enabled        bool   `json:"enabled"`
+	URL            string `json:"url"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+	SendKey        string `json:"send_key"`
 }
 
 type saveAlertSettingsRequest struct {
@@ -34,9 +32,10 @@ type saveAlertSettingsRequest struct {
 }
 
 type notifyHubChannelDTO struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Type string `json:"type"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Type        string `json:"type"`
+	MinSeverity string `json:"min_severity,omitempty"`
 }
 
 func (h *Handlers) getAlertSettings(c *gin.Context) {
@@ -57,7 +56,6 @@ func (h *Handlers) saveAlertSettings(c *gin.Context) {
 	view, err := h.service.SaveAlertSettings(c.Request.Context(), service.SaveAlertSettingsInput{
 		NotifyHubEnabled:        req.NotifyHub.Enabled,
 		NotifyHubURL:            req.NotifyHub.URL,
-		NotifyHubChannels:       req.NotifyHub.Channels,
 		NotifyHubTimeoutSeconds: req.NotifyHub.TimeoutSeconds,
 		NotifyHubSendKey:        req.NotifyHub.SendKey,
 	})
@@ -68,7 +66,6 @@ func (h *Handlers) saveAlertSettings(c *gin.Context) {
 	h.logger.Info("alert settings updated",
 		"auth_scope", authScopeFrom(c),
 		"notify_hub_enabled", view.NotifyHubEnabled,
-		"notify_hub_channel_count", len(view.NotifyHubChannels),
 		"notify_hub_has_send_key", view.NotifyHubHasSendKey,
 		"request_id", requestIDFrom(c),
 	)
@@ -84,17 +81,16 @@ func (h *Handlers) listNotifyHubChannels(c *gin.Context) {
 	items := make([]notifyHubChannelDTO, 0, len(channels))
 	for _, channel := range channels {
 		items = append(items, notifyHubChannelDTO{
-			ID:   channel.ID,
-			Name: channel.Name,
-			Type: channel.Type,
+			ID:          channel.ID,
+			Name:        channel.Name,
+			Type:        channel.Type,
+			MinSeverity: channel.MinSeverity,
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items})
 }
 
 func alertSettingsToDTO(view *service.AlertSettingsView) alertSettingsDTO {
-	channels := make([]string, len(view.NotifyHubChannels))
-	copy(channels, view.NotifyHubChannels)
 	sendKey := ""
 	if view.NotifyHubHasSendKey {
 		sendKey = "***"
@@ -107,7 +103,6 @@ func alertSettingsToDTO(view *service.AlertSettingsView) alertSettingsDTO {
 		NotifyHub: notifyHubSettingsDTO{
 			Enabled:        view.NotifyHubEnabled,
 			URL:            view.NotifyHubURL,
-			Channels:       channels,
 			TimeoutSeconds: view.NotifyHubTimeoutSeconds,
 			SendKey:        sendKey,
 			UpdatedAt:      updatedAt,

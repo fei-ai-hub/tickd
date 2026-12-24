@@ -32,9 +32,8 @@ func TestDispatcherTargetsOrder(t *testing.T) {
 	t.Run("webhook and notify hub", func(t *testing.T) {
 		d := New(config.Config{AlertWebhookURL: "http://example.invalid/"}, nil, nil)
 		d.ConfigureNotifyHub(&NotifyHubConfig{
-			BaseURL:  "http://example.invalid",
-			SendKey:  "nh_send_test",
-			Channels: []string{"ops-mail"},
+			BaseURL: "http://example.invalid",
+			SendKey: "nh_send_test",
 		})
 		if got, want := d.Targets(), []string{"webhook", "notify_hub"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("Targets() = %v, want %v", got, want)
@@ -44,9 +43,8 @@ func TestDispatcherTargetsOrder(t *testing.T) {
 	t.Run("notify hub only", func(t *testing.T) {
 		d := New(config.Config{}, nil, nil)
 		d.ConfigureNotifyHub(&NotifyHubConfig{
-			BaseURL:  "http://example.invalid",
-			SendKey:  "nh_send_test",
-			Channels: []string{"ops-mail"},
+			BaseURL: "http://example.invalid",
+			SendKey: "nh_send_test",
 		})
 		if got, want := d.Targets(), []string{"notify_hub"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("Targets() = %v, want %v", got, want)
@@ -78,10 +76,9 @@ func TestSetResultHandlerReceivesDeliveryOutcomes(t *testing.T) {
 			AlertTimeout:    2 * time.Second,
 		}, nil, nil)
 		d.ConfigureNotifyHub(&NotifyHubConfig{
-			BaseURL:  notify.URL,
-			SendKey:  "nh_send_test",
-			Channels: []string{"ops-mail"},
-			Timeout:  2 * time.Second,
+			BaseURL: notify.URL,
+			SendKey: "nh_send_test",
+			Timeout: 2 * time.Second,
 		})
 		outcomes := make(chan Outcome, 1)
 		d.SetResultHandler(func(o Outcome) {
@@ -136,10 +133,9 @@ func TestSetResultHandlerReceivesDeliveryOutcomes(t *testing.T) {
 			AlertTimeout:    2 * time.Second,
 		}, nil, nil)
 		d.ConfigureNotifyHub(&NotifyHubConfig{
-			BaseURL:  notify.URL,
-			SendKey:  "nh_send_test",
-			Channels: []string{"ops-mail"},
-			Timeout:  2 * time.Second,
+			BaseURL: notify.URL,
+			SendKey: "nh_send_test",
+			Timeout: 2 * time.Second,
 		})
 		outcomes := make(chan Outcome, 1)
 		d.SetResultHandler(func(o Outcome) {
@@ -195,10 +191,9 @@ func TestQueueDropOutcome(t *testing.T) {
 			AlertTimeout:    time.Second,
 		}, nil, m)
 		d.ConfigureNotifyHub(&NotifyHubConfig{
-			BaseURL:  "http://example.invalid",
-			SendKey:  "nh_send_test",
-			Channels: []string{"ops-mail"},
-			Timeout:  time.Second,
+			BaseURL: "http://example.invalid",
+			SendKey: "nh_send_test",
+			Timeout: time.Second,
 		})
 		outcomes := make(chan Outcome, 4)
 		d.SetResultHandler(func(o Outcome) {
@@ -248,10 +243,9 @@ func TestQueueDropOutcome(t *testing.T) {
 			AlertTimeout:    time.Second,
 		}, nil, m)
 		d.ConfigureNotifyHub(&NotifyHubConfig{
-			BaseURL:  "http://example.invalid",
-			SendKey:  "nh_send_test",
-			Channels: []string{"ops-mail"},
-			Timeout:  time.Second,
+			BaseURL: "http://example.invalid",
+			SendKey: "nh_send_test",
+			Timeout: time.Second,
 		})
 		outcomes := make(chan Outcome, 4)
 		d.SetResultHandler(func(o Outcome) {

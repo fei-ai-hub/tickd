@@ -64,7 +64,7 @@ tickd 的目标是提供一个**单机自托管、API 优先**的定时任务执
 - 独立前端容器、跨域部署或依赖外部 CDN 的 UI（v0.2 起提供同源内置 UI）
 - 指定容器/镜像内执行任务（v1 只在 tickd 容器内执行）
 - 跨机器分发任务
-- notify-hub 管理能力（不创建/查询渠道、不自动发现渠道、不管理发送密钥生命周期）
+- notify-hub 配置/管理能力（不创建渠道、任务路由或发送密钥，不管理其生命周期；仅通过只读渠道查询展示当前发送密钥绑定路由可用渠道）
 
 ## 3. 技术选型
 
@@ -545,13 +545,14 @@ Maintenance 每小时执行一次：
 | `content` | 任务与运行摘要（task id/name/type、run id、status、attempt、duration_ms、misfire、occurred_at，有值时包含 exit_code/http_status），日志尾部非空时追加 `log tail:` 与最多 4 KiB 日志尾部；按 rune 截断到 100000 字符 |
 | `severity` | `run_failed` → `critical`；`run_interrupted` → `warning`；其他事件 → `warning` |
 | `metadata` | JSON 对象：`source: "tickd"`、`event`、`occurred_at`、`task_id`、`task_name`、`task_type`、`run_id`、`status`、`attempt`、`duration_ms`、`misfire`，有值时包含 `exit_code`、`http_status`；不包含日志正文 |
-| `channels` | 告警设置中保存的渠道列表（至少 1 个、最多 100 个） |
+
+请求体不包含 `channels`；notify-hub v0.12 起发送密钥请求携带 `channels` 会返回 `400 invalid_request`，目标渠道和最低级别完全由发送密钥绑定的任务路由决定。
 
 响应与重试规则：
 
-- 只有 HTTP `201` 且响应 JSON 的 `status == "success"` 视为成功。
+- HTTP `201` 且响应 JSON 的 `status` 为 `success` 或 `skipped` 视为成功：`skipped` 表示路由绑定的渠道全部按策略被跳过（如低于 `min_severity`、渠道禁用或不可用），不重新投递。
 - HTTP `201` 但 `status` 为 `partial` / `failed` / `processing`、缺失或响应不可解析：记录失败，不重试（相同幂等键重放不会重新投递）。
-- `400/401/403/404/405/409/413` 及其他 4xx（除 `408`、`429`）为永久失败，不重试。
+- `400/401/403/404/405/409/413` 及其他 4xx（除 `408`、`429`）为永久失败，不重试；`403` 响应体中的已知路由错误码 `route_not_configured`、`route_unavailable`、`route_disabled` 以脱敏形式保留为 `notify-hub returned <code> (HTTP 403)`，不回显响应正文。
 - `408`、`429`、`5xx`、网络错误和超时为可重试错误，单个目标最多尝试 3 次（含首次），同一事件复用同一幂等键：首次重试前退避 1s，第二次前退避 2s；响应带数字 `Retry-After` 且大于当前退避时采用 `Retry-After`（上限 30s）；等待可被上下文取消。
 
 #### 管理员设置 API 与 Web UI
@@ -562,7 +563,7 @@ Maintenance 每小时执行一次：
 |---|---|---|
 | GET | `/api/v1/settings/alerts` | 读取 notify-hub 告警设置 |
 | PUT | `/api/v1/settings/alerts` | 校验、保存并立即应用 notify-hub 告警设置 |
-| GET | `/api/v1/settings/alerts/notify-hub/channels` | 使用已保存地址和发送密钥拉取 notify-hub 可用渠道 |
+| GET | `/api/v1/settings/alerts/notify-hub/channels` | 使用已保存地址和发送密钥只读查询 notify-hub 当前路由可用渠道 |
 
 GET 响应（保存后包含 `updated_at`）：
 
@@ -571,7 +572,6 @@ GET 响应（保存后包含 `updated_at`）：
   "notify_hub": {
     "enabled": true,
     "url": "https://notify.pfei.online",
-    "channels": ["ops-mail"],
     "timeout_seconds": 25,
     "send_key": "***",
     "updated_at": "2026-12-16T08:00:00Z"
@@ -579,19 +579,18 @@ GET 响应（保存后包含 `updated_at`）：
 }
 ```
 
-PUT 请求体字段与 GET 相同（不含 `updated_at`）。`send_key` 省略、空字符串或 `***` 表示保留已有密钥；非空且不是 `***` 表示替换。响应中 `send_key` 已保存时固定返回 `***`，未保存时返回 `""`，永不返回真实密钥；保存成功返回 `200` 和更新后的同一 GET 结构，参数校验失败返回 `400 invalid_request`（错误信息不回显密钥）。
+PUT 请求体字段与 GET 相同（不含 `updated_at`，且不接受 `channels`）。`send_key` 省略、空字符串或 `***` 表示保留已有密钥；非空且不是 `***` 表示替换。响应中 `send_key` 已保存时固定返回 `***`，未保存时返回 `""`，永不返回真实密钥；保存成功返回 `200` 和更新后的同一 GET 结构，参数校验失败返回 `400 invalid_request`（错误信息不回显密钥）。
 
 校验规则：
 
-- `enabled=true` 时：基础地址必填，必须是绝对 `http`/`https` URL，且不含 userinfo、查询串或 fragment；非 loopback 的 HTTP 地址必须显式设置 `TICKD_ALERT_ALLOW_INSECURE_HTTP=true`；渠道至少 1 个、最多 100 个；必须存在已保存或新提供的发送密钥。
-- `enabled=false` 时允许空地址/空渠道，但非空字段仍做格式校验；超时范围 5~300 秒，默认 25 秒。
-- 渠道列表去空白、去重（忽略大小写，保留首次出现的写法），不允许空项，单项不超过 200 字节，最多 100 项。
+- `enabled=true` 时：基础地址必填，必须是绝对 `http`/`https` URL，且不含 userinfo、查询串或 fragment；非 loopback 的 HTTP 地址必须显式设置 `TICKD_ALERT_ALLOW_INSECURE_HTTP=true`；必须存在已保存或新提供的发送密钥。
+- `enabled=false` 时允许空地址，但非空地址仍做格式校验；超时范围 5~300 秒，默认 25 秒。
 - 基础地址保存时去掉尾部 `/`，投递时拼接 `/api/v1/notifications`。
-- 审计日志记录设置变更事件、启用状态、渠道数量、是否存在发送密钥、操作者角色和 `request_id`，不记录发送密钥、URL 查询串或配置内容。
+- 审计日志记录设置变更事件、启用状态、是否存在发送密钥、操作者角色和 `request_id`，不记录发送密钥、URL 查询串或配置内容。
 
-渠道列表接口 `GET /api/v1/settings/alerts/notify-hub/channels`（管理员）使用已保存并解密的 notify-hub 基础地址和发送密钥请求 notify-hub `GET /api/v1/send/channels`，请求携带 `X-API-Key`、`Accept: application/json`；超时使用已保存的 5~300 秒设置但单次列表请求最多等待 25 秒，以保证在 HTTP 服务器 30 秒写超时前返回脱敏错误（实际告警投递仍使用保存的超时）。禁止跟随重定向，响应体上限 1 MiB，响应必须包含非 null 的 `items` 数组。成功返回 `{"items":[{"id":"...","name":"...","type":"..."}]}`，不包含渠道配置、发送密钥或基础地址；未保存基础地址或发送密钥返回 `400 invalid_request`（字段 `notify_hub`），上游网络/状态/解析失败返回 `502 upstream_error`，错误文本只包含脱敏分类（超时/请求失败）或状态码，不包含地址、凭据或响应体。该接口不修改设置和 dispatcher。
+渠道查询接口 `GET /api/v1/settings/alerts/notify-hub/channels`（管理员）使用已保存并解密的 notify-hub 基础地址和发送密钥请求 notify-hub `GET /api/v1/send/channels`，请求携带 `X-API-Key`、`Accept: application/json`；超时使用已保存的 5~300 秒设置但单次列表请求最多等待 25 秒，以保证在 HTTP 服务器 30 秒写超时前返回脱敏错误（实际告警投递仍使用保存的超时）。禁止跟随重定向，响应体上限 1 MiB，响应必须包含非 null 的 `items` 数组。成功返回 `{"items":[{"id":"...","name":"...","type":"...","min_severity":"warning"}]}`，不包含渠道配置、发送密钥或基础地址；`min_severity` 是该渠道在绑定路由中的最低接收级别；未保存基础地址或发送密钥返回 `400 invalid_request`（字段 `notify_hub`），上游网络/状态/解析失败返回 `502 upstream_error`，错误文本只包含脱敏分类（超时/请求失败）、状态码或白名单路由错误码（`route_not_configured`/`route_unavailable`/`route_disabled`），不包含地址、凭据或响应体。该接口不修改设置和 dispatcher。
 
-Web UI 顶部导航为管理员显示「告警设置」页（运维不可见）：表单包含启用 notify-hub 复选框、基础地址、渠道多选下拉框、刷新渠道按钮、超时和发送密钥 password 输入框。渠道列表在页面打开和保存成功后基于已保存配置自动加载，也可点击「刷新渠道」重新拉取；选项展示渠道名称、类型和 ID，提交值为渠道名称（缺失时退回 ID）。已保存但不在当前可用列表中的渠道仍以选中项保留并标注「当前不可用」。未保存基础地址或发送密钥时在渠道区域提示先保存；加载失败只显示脱敏错误，不清除已选渠道。密钥输入框始终不预填已有值，已保存时显示「已保存；留空保持不变」提示；保存成功或失败后不在页面持久显示，不写入 `localStorage`/`sessionStorage`，DOM 错误中不回显密钥。页面通过 `GET`/`PUT /api/v1/settings/alerts` 与 `GET /api/v1/settings/alerts/notify-hub/channels` 加载和保存，沿用 Cookie 会话 + CSRF。
+Web UI 顶部导航为管理员显示「告警设置」页（运维不可见）：表单包含启用 notify-hub 复选框、基础地址、超时和发送密钥 password 输入框；渠道区域为只读提示和「刷新渠道」按钮，不再提供渠道多选或保存渠道字段。只读列表在页面打开和保存成功后基于已保存配置自动加载，也可点击「刷新渠道」重新拉取；展示渠道名称、类型、最低级别和 ID。未保存基础地址或发送密钥时提示先保存；加载失败只显示脱敏错误并清空只读列表，避免展示过期渠道。密钥输入框始终不预填已有值，已保存时显示「已保存；留空保持不变」提示；保存成功或失败后不在页面持久显示，不写入 `localStorage`/`sessionStorage`，DOM 错误中不回显密钥。页面通过 `GET`/`PUT /api/v1/settings/alerts` 与 `GET /api/v1/settings/alerts/notify-hub/channels` 加载和保存，沿用 Cookie 会话 + CSRF。
 
 ## 7. 数据模型
 
@@ -631,7 +630,7 @@ CREATE TABLE alert_settings (
     id                          INTEGER PRIMARY KEY CHECK (id = 1),
     notify_hub_enabled          INTEGER NOT NULL DEFAULT 0,
     notify_hub_url              TEXT NOT NULL DEFAULT '',
-    notify_hub_channels         TEXT NOT NULL DEFAULT '[]',
+    notify_hub_channels         TEXT NOT NULL DEFAULT '[]', -- legacy, ignored
     notify_hub_send_key         TEXT NOT NULL DEFAULT '',
     notify_hub_timeout_seconds  INTEGER NOT NULL DEFAULT 25,
     updated_at                  INTEGER NOT NULL
@@ -752,7 +751,7 @@ CREATE TABLE run_alert_deliveries (
 - `revision` 每次任务写入递增；API 更新使用 revision + next_run_at 双 CAS，避免并发 PATCH 丢更新或把暂停任务重新启用。
 - `paused` 表示显式暂停；一次性任务执行完成后是 `enabled=0, paused=0`，显式暂停是 `enabled=0, paused=1`，两者不能混用。
 - `dispatch_when_disabled` 标记“计划耗尽后的最后一次运行”或手动运行；Dispatcher 允许这类运行在任务因计划耗尽而禁用时执行，但显式暂停仍会阻止非手动运行。
-- `alert_settings` 是单例表（`id = 1`，迁移 `007_alert_settings.sql`），无记录时返回默认关闭配置和 25 秒超时；`notify_hub_channels` 保存 JSON 字符串数组；`notify_hub_send_key` 只允许空字符串或 `enc:v1:` 密文，启动时校验非空密文必须能被当前主密钥解密。
+- `alert_settings` 是单例表（`id = 1`，迁移 `007_alert_settings.sql`），无记录时返回默认关闭配置和 25 秒超时；`notify_hub_channels` 是历史遗留列，升级后不再读写，保存设置时保持数据库兼容不删除/不更新该列；`notify_hub_send_key` 只允许空字符串或 `enc:v1:` 密文，启动时校验非空密文必须能被当前主密钥解密。
 - 任务告警字段和明细表由迁移 `008_task_alerts.sql` 新增：`tasks.alert_enabled` 默认 `1`，已有任务迁移后保持开启；`task_runs.alert_status` 默认空字符串，取值为 `""`/`disabled`/`unconfigured`/`pending`/`sent`/`partial`/`failed`/`dropped`；`run_alert_deliveries` 以 `(run_id, target)` 为主键，`target` 固定为 `webhook`/`notify_hub`，`status` 为 `success`/`failed`/`dropped`，`error` 写库前截断到最多 1024 个字符，运行删除时 `ON DELETE CASCADE` 清理明细。
 - 任务组由迁移 `009_task_groups.sql` 新增：`task_groups` 保存 `id`、`name`（精确匹配唯一索引 `ux_task_groups_name`）、`description`、`created_at`、`updated_at`；`tasks.group_id` 为可空外键，引用 `task_groups(id)` 并带 `ON DELETE SET NULL`，配合 `ix_tasks_group`（仅未删除任务）支持按组筛选。已有任务迁移后 `group_id` 为 `NULL`（未分组）。删除任务组时在单个事务中先将组内任务（含软删除任务，保持外键一致）的 `group_id` 置空再删除组记录；`task_count` 仅统计未删除任务。分组不写入 `task_runs.config_snapshot_json` 运行快照或运行记录，也不修改调度器查询。
 
@@ -923,7 +922,7 @@ Web UI 使用独立的用户名/密码登录：
 | POST/GET/DELETE | `/api/v1/session` | 浏览器会话（v0.2） |
 | POST | `/api/v1/session/password` | 登录后修改密码（首次登录/重置后强制） |
 | GET/PUT | `/api/v1/settings/alerts` | 管理员读取/保存 notify-hub 告警设置（见 6.11） |
-| GET | `/api/v1/settings/alerts/notify-hub/channels` | 管理员使用已保存配置拉取 notify-hub 可用渠道（见 6.11） |
+| GET | `/api/v1/settings/alerts/notify-hub/channels` | 管理员只读查询 notify-hub 当前路由可用渠道及 `min_severity`（见 6.11） |
 
 `/metrics` 需要管理员或运维 API Key；如果绑定公网，必须在反向代理层限制。
 
@@ -1007,7 +1006,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 | `TICKD_LOG_FORMAT` | `text` | `json/text`；Compose 默认 JSON |
 | `TZ` | `UTC` | 容器默认时区，任务仍按自身时区计算 |
 
-启动时做完整配置校验，任何非法值直接失败，避免带病运行。notify-hub 基础地址、渠道、超时和发送密钥不使用环境变量配置，而是保存在 `alert_settings` 表中，通过管理员设置 API/Web UI 修改；启动时同时校验已有发送密钥密文，主密钥缺失、非法或无法解密密文都会导致启动失败。
+启动时做完整配置校验，任何非法值直接失败，避免带病运行。notify-hub 基础地址、超时和发送密钥不使用环境变量配置，而是保存在 `alert_settings` 表中，通过管理员设置 API/Web UI 修改；启动时同时校验已有发送密钥密文，主密钥缺失、非法或无法解密密文都会导致启动失败。
 
 ## 10. 安全设计
 
@@ -1245,7 +1244,7 @@ tickd/
 - 浏览器会话、Cookie 属性、CSRF 校验、登录限流（v0.2）。
 - AES-256-GCM 加解密、随机 nonce、篡改/错误密钥/格式校验；主密钥 hex/base64/文件解析与启动校验。
 - 告警设置校验、发送密钥保留/替换、数据库仅保存 `enc:v1:` 密文、启动拒绝明文或错误主密钥密文。
-- notify-hub 请求映射、响应与重试分类、`Retry-After`、幂等键、与 Webhook 独立投递及运行时启停。
+- notify-hub 请求映射（不含 `channels`）、`success`/`skipped` 响应判定、路由错误码脱敏、`Retry-After`、幂等键、与 Webhook 独立投递及运行时启停。
 - 任务组名称/描述校验、唯一冲突、任务分组与 `group_id` 部分更新语义、删除任务组仅解除归属与按组/未分组筛选。
 
 ### 14.2 集成测试
@@ -1315,4 +1314,4 @@ v0.1 已实现 M1 + M2；v0.2 已实现 M3 中的 Web UI 部分（任务管理�
 6. **后续范围**：Web UI 已纳入 v0.2；DAG 暂定不排期。如果 DAG 要做，是否接受单独的 `workflows` / `workflow_runs` 模型，而不是改造现有任务表？
 7. **Web UI 技术栈**：已选择原生 ES2020 + HTML/CSS，零框架、零构建链，源码在 `web/` 并通过 `go:embed` 发布。
 
-v0.1 已按本设计实现；v0.2 已实现 Web UI；v0.3.0 已实现 Web UI 首次登录强制改密/密码重置，并在镜像中内置 Python 3 和 git；v0.4.0 已实现插件化签到页面、签到任务映射和敏感输入 secret 文件；v0.4.1 补充 NodeSeek 签到插件和插件开发规范；v0.4.2 完成代码审查修复与安全加固；v0.5.0 完成可选的 notify-hub 告警设置、主密钥加密发送密钥与多目标告警投递；v0.6.0 增加任务级告警开关、运行告警汇总状态与逐目标投递明细，并实现删除任务时同步删除运行记录与日志；v0.6.1 修复为仅在重试耗尽后的最终终态发送告警，中断恢复排入自动重试时延迟告警，并发重叠时延后执行排队重试以避免丢失告警；v0.7.0 新增告警设置渠道自动加载与多选下拉框（后端代理 notify-hub 可用渠道接口，保留不可用的已保存渠道并保持发送密钥不出后端）；v0.8.0 将 Shell 任务默认工作目录隔离为 `<TICKD_WORK_DIR>/tasks/<task-id>`，兼容旧根目录 `workdir`，删除任务清理自动工作目录并保留显式自定义目录；v0.9.0 为签到插件增加 `select`/`checkbox` 类型、`options` 和 `default` 支持，NodeSeek 随机奖励改为下拉选择。当前开发分支已实现任务组（纯分组管理）：独立 `task_groups` 表与 `tasks.group_id` 单组归属、管理员任务组 CRUD、任务列表按组/未分组筛选及 Web UI 管理，设计见 `docs/superpowers/specs/2026-12-21-task-groups-design.md`；尚未指定发布版本号，以维护者发布指令为准。以上其余条目为后续版本或运维决策的待确认项。
+v0.1 已按本设计实现；v0.2 已实现 Web UI；v0.3.0 已实现 Web UI 首次登录强制改密/密码重置，并在镜像中内置 Python 3 和 git；v0.4.0 已实现插件化签到页面、签到任务映射和敏感输入 secret 文件；v0.4.1 补充 NodeSeek 签到插件和插件开发规范；v0.4.2 完成代码审查修复与安全加固；v0.5.0 完成可选的 notify-hub 告警设置、主密钥加密发送密钥与多目标告警投递；v0.6.0 增加任务级告警开关、运行告警汇总状态与逐目标投递明细，并实现删除任务时同步删除运行记录与日志；v0.6.1 修复为仅在重试耗尽后的最终终态发送告警，中断恢复排入自动重试时延迟告警，并发重叠时延后执行排队重试以避免丢失告警；v0.7.0 新增告警设置渠道自动加载与多选下拉框（后端代理 notify-hub 可用渠道接口，保留不可用的已保存渠道并保持发送密钥不出后端）；v0.8.0 将 Shell 任务默认工作目录隔离为 `<TICKD_WORK_DIR>/tasks/<task-id>`，兼容旧根目录 `workdir`，删除任务清理自动工作目录并保留显式自定义目录；v0.9.0 为签到插件增加 `select`/`checkbox` 类型、`options` 和 `default` 支持，NodeSeek 随机奖励改为下拉选择；v0.10.0 实现任务组（纯分组管理）：独立 `task_groups` 表与 `tasks.group_id` 单组归属、管理员任务组 CRUD、任务列表按组/未分组筛选及 Web UI 管理；v0.11.0 适配 notify-hub v0.12 任务路由接口：移除 tickd 渠道配置，告警请求不再提交 `channels`，接受 `skipped` 响应并保留路由错误码，告警设置页改为只读展示当前路由可用渠道及 `min_severity`。以上其余条目为后续版本或运维决策的待确认项。

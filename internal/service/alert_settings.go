@@ -17,15 +17,12 @@ const (
 	minNotifyHubTimeoutSeconds            = 5
 	maxNotifyHubTimeoutSeconds            = 300
 	maxNotifyHubChannelListTimeoutSeconds = 25
-	maxNotifyHubChannelBytes              = 200
-	maxNotifyHubChannels                  = 100
 )
 
 // AlertSettingsView is the redacted alert configuration returned by the API.
 type AlertSettingsView struct {
 	NotifyHubEnabled        bool
 	NotifyHubURL            string
-	NotifyHubChannels       []string
 	NotifyHubTimeoutSeconds int
 	NotifyHubHasSendKey     bool
 	UpdatedAt               time.Time
@@ -36,7 +33,6 @@ type AlertSettingsView struct {
 type SaveAlertSettingsInput struct {
 	NotifyHubEnabled        bool
 	NotifyHubURL            string
-	NotifyHubChannels       []string
 	NotifyHubTimeoutSeconds int
 	NotifyHubSendKey        string
 }
@@ -50,7 +46,8 @@ type UpstreamError struct {
 func (e *UpstreamError) Error() string { return e.Message }
 
 // ListNotifyHubChannels loads the channels available to the stored notify-hub
-// send key without exposing the key or changing stored settings.
+// send key without exposing the key or changing stored settings. Channels and
+// minimum severities are determined by the task route bound to the key.
 func (s *Service) ListNotifyHubChannels(ctx context.Context) ([]alert.NotifyHubChannel, error) {
 	settings, err := s.store.GetAlertSettings(ctx)
 	if err != nil {
@@ -108,8 +105,8 @@ func (s *Service) SaveAlertSettings(ctx context.Context, input SaveAlertSettings
 	if sendKey == "" || sendKey == "***" {
 		sendKey = existing.NotifyHubSendKey
 	}
-	normalizedURL, channels, timeout, err := validateNotifyHubSettings(
-		input.NotifyHubEnabled, input.NotifyHubURL, input.NotifyHubChannels,
+	normalizedURL, timeout, err := validateNotifyHubSettings(
+		input.NotifyHubEnabled, input.NotifyHubURL,
 		sendKey, input.NotifyHubTimeoutSeconds, s.cfg.AlertAllowInsecureHTTP,
 	)
 	if err != nil {
@@ -118,7 +115,6 @@ func (s *Service) SaveAlertSettings(ctx context.Context, input SaveAlertSettings
 	settings := &model.AlertSettings{
 		NotifyHubEnabled:        input.NotifyHubEnabled,
 		NotifyHubURL:            normalizedURL,
-		NotifyHubChannels:       channels,
 		NotifyHubSendKey:        sendKey,
 		NotifyHubTimeoutSeconds: timeout,
 		UpdatedAt:               s.clock.Now().UTC(),
@@ -129,10 +125,9 @@ func (s *Service) SaveAlertSettings(ctx context.Context, input SaveAlertSettings
 	if s.alerts != nil {
 		if settings.NotifyHubEnabled {
 			s.alerts.ConfigureNotifyHub(&alert.NotifyHubConfig{
-				BaseURL:  normalizedURL,
-				SendKey:  sendKey,
-				Channels: channels,
-				Timeout:  time.Duration(timeout) * time.Second,
+				BaseURL: normalizedURL,
+				SendKey: sendKey,
+				Timeout: time.Duration(timeout) * time.Second,
 			})
 		} else {
 			s.alerts.ConfigureNotifyHub(nil)
@@ -140,7 +135,6 @@ func (s *Service) SaveAlertSettings(ctx context.Context, input SaveAlertSettings
 	}
 	s.logger.Info("alert settings saved",
 		"notify_hub_enabled", settings.NotifyHubEnabled,
-		"notify_hub_channels", len(settings.NotifyHubChannels),
 		"notify_hub_has_send_key", settings.NotifyHubSendKey != "",
 	)
 	return alertSettingsView(settings), nil
@@ -153,8 +147,8 @@ func (s *Service) ConfigureAlerts(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("load alert settings: %w", err)
 	}
-	normalizedURL, channels, timeout, err := validateNotifyHubSettings(
-		settings.NotifyHubEnabled, settings.NotifyHubURL, settings.NotifyHubChannels,
+	normalizedURL, timeout, err := validateNotifyHubSettings(
+		settings.NotifyHubEnabled, settings.NotifyHubURL,
 		settings.NotifyHubSendKey, settings.NotifyHubTimeoutSeconds, s.cfg.AlertAllowInsecureHTTP,
 	)
 	if err != nil {
@@ -165,10 +159,9 @@ func (s *Service) ConfigureAlerts(ctx context.Context) error {
 	}
 	if settings.NotifyHubEnabled {
 		s.alerts.ConfigureNotifyHub(&alert.NotifyHubConfig{
-			BaseURL:  normalizedURL,
-			SendKey:  settings.NotifyHubSendKey,
-			Channels: channels,
-			Timeout:  time.Duration(timeout) * time.Second,
+			BaseURL: normalizedURL,
+			SendKey: settings.NotifyHubSendKey,
+			Timeout: time.Duration(timeout) * time.Second,
 		})
 	} else {
 		s.alerts.ConfigureNotifyHub(nil)
@@ -177,52 +170,41 @@ func (s *Service) ConfigureAlerts(ctx context.Context) error {
 }
 
 func alertSettingsView(settings *model.AlertSettings) *AlertSettingsView {
-	channels := make([]string, len(settings.NotifyHubChannels))
-	copy(channels, settings.NotifyHubChannels)
 	return &AlertSettingsView{
 		NotifyHubEnabled:        settings.NotifyHubEnabled,
 		NotifyHubURL:            settings.NotifyHubURL,
-		NotifyHubChannels:       channels,
 		NotifyHubTimeoutSeconds: settings.NotifyHubTimeoutSeconds,
 		NotifyHubHasSendKey:     settings.NotifyHubSendKey != "",
 		UpdatedAt:               settings.UpdatedAt,
 	}
 }
 
-func validateNotifyHubSettings(enabled bool, rawURL string, channels []string, sendKey string,
-	timeoutSeconds int, allowInsecure bool) (string, []string, int, error) {
+func validateNotifyHubSettings(enabled bool, rawURL string, sendKey string,
+	timeoutSeconds int, allowInsecure bool) (string, int, error) {
 	normalizedURL, err := normalizeNotifyHubURL(rawURL, allowInsecure)
 	if err != nil {
-		return "", nil, 0, err
-	}
-	cleanChannels, err := cleanNotifyHubChannels(channels)
-	if err != nil {
-		return "", nil, 0, err
+		return "", 0, err
 	}
 	timeout := timeoutSeconds
 	if timeout == 0 {
 		timeout = defaultNotifyHubTimeoutSeconds
 	}
 	if timeout < minNotifyHubTimeoutSeconds || timeout > maxNotifyHubTimeoutSeconds {
-		return "", nil, 0, invalid("notify_hub.timeout_seconds",
+		return "", 0, invalid("notify_hub.timeout_seconds",
 			fmt.Sprintf("notify_hub.timeout_seconds must be between %d and %d",
 				minNotifyHubTimeoutSeconds, maxNotifyHubTimeoutSeconds))
 	}
 	if enabled {
 		if normalizedURL == "" {
-			return "", nil, 0, invalid("notify_hub.url",
+			return "", 0, invalid("notify_hub.url",
 				"notify_hub.url is required when notify_hub is enabled")
 		}
-		if len(cleanChannels) == 0 {
-			return "", nil, 0, invalid("notify_hub.channels",
-				"notify_hub.channels must contain at least one channel when notify_hub is enabled")
-		}
 		if sendKey == "" {
-			return "", nil, 0, invalid("notify_hub.send_key",
+			return "", 0, invalid("notify_hub.send_key",
 				"notify_hub.send_key is required when notify_hub is enabled")
 		}
 	}
-	return normalizedURL, cleanChannels, timeout, nil
+	return normalizedURL, timeout, nil
 }
 
 func normalizeNotifyHubURL(rawURL string, allowInsecure bool) (string, error) {
@@ -249,31 +231,4 @@ func normalizeNotifyHubURL(rawURL string, allowInsecure bool) (string, error) {
 			"notify_hub.url must use https unless TICKD_ALERT_ALLOW_INSECURE_HTTP=true (loopback is allowed)")
 	}
 	return trimmed, nil
-}
-
-func cleanNotifyHubChannels(channels []string) ([]string, error) {
-	clean := make([]string, 0, len(channels))
-	seen := make(map[string]struct{}, len(channels))
-	for _, raw := range channels {
-		channel := strings.TrimSpace(raw)
-		if channel == "" {
-			return nil, invalid("notify_hub.channels",
-				"notify_hub.channels must not contain empty entries")
-		}
-		key := strings.ToLower(channel)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		if len([]byte(channel)) > maxNotifyHubChannelBytes {
-			return nil, invalid("notify_hub.channels",
-				fmt.Sprintf("notify_hub.channels entries must not exceed %d bytes", maxNotifyHubChannelBytes))
-		}
-		seen[key] = struct{}{}
-		clean = append(clean, channel)
-	}
-	if len(clean) > maxNotifyHubChannels {
-		return nil, invalid("notify_hub.channels",
-			fmt.Sprintf("notify_hub.channels must not exceed %d entries", maxNotifyHubChannels))
-	}
-	return clean, nil
 }

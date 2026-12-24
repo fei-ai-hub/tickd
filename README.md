@@ -221,7 +221,7 @@ HTTP 任务示例：
 | POST/GET/DELETE | `/api/v1/session` | 浏览器用户名/密码登录、查询会话、退出登录 |
 | POST | `/api/v1/session/password` | 登录后修改密码（首次登录强制） |
 | GET/PUT | `/api/v1/settings/alerts` | 读取 / 保存 notify-hub 告警设置（管理员） |
-| GET | `/api/v1/settings/alerts/notify-hub/channels` | 使用已保存配置拉取 notify-hub 可用渠道（管理员） |
+| GET | `/api/v1/settings/alerts/notify-hub/channels` | 只读查询 notify-hub 当前路由可用渠道（管理员，含 `min_severity`） |
 | POST | `/api/v1/tasks` | 创建任务（管理员） |
 | GET | `/api/v1/tasks` | 任务列表（支持 `enabled`、`type`、`group_id`、`q` 筛选） |
 | GET/PATCH/DELETE | `/api/v1/tasks/{id}` | 详情 / 修改 / 软删除并删除运行记录与日志（运行中返回 409） |
@@ -288,9 +288,9 @@ Shell 任务默认在独立持久目录 `<TICKD_WORK_DIR>/tasks/<task_id>` 执�
 
 tickd 可以选择启用原生 notify-hub 告警，与现有环境变量配置的通用 Webhook 互不影响，也可以同时启用。
 
-1. 先在 notify-hub 管理台创建通知渠道和发送密钥（tickd 不负责创建或查询渠道）。
+1. 先在 notify-hub 管理台创建通知渠道和应用，在应用下创建任务路由（配置渠道绑定及各渠道最低接收级别 `min_severity`），再创建绑定该任务路由的发送密钥（tickd 不负责创建或管理渠道、任务路由和发送密钥）。
 2. 登录 tickd Web 管理界面（管理员账号），打开顶部导航的「告警设置」。
-3. 填写 notify-hub 基础地址（例如 `https://notify.pfei.online`）、请求超时（5~300 秒，默认 25 秒）和发送密钥并保存后，页面会通过 tickd 后端自动加载当前发送密钥可用的 notify-hub 渠道；在「渠道」多选下拉框中选择渠道（至少 1 个、最多 100 个），勾选「启用 notify-hub 告警」后再次保存即可立即生效，无需重启。首次配置可先保持未启用保存地址和发送密钥，再点击「刷新渠道」并选择渠道。
+3. 填写 notify-hub 基础地址（例如 `https://notify.pfei.online`）、请求超时（5~300 秒，默认 25 秒）和发送密钥，勾选「启用 notify-hub 告警」并保存即可立即生效，无需重启。tickd 不再选择或保存渠道，目标渠道和最低级别完全由 notify-hub 任务路由决定；页面会自动通过 tickd 后端只读展示当前发送密钥绑定的路由可用渠道及其 `min_severity`，也可点击「刷新渠道」重新查询。
 
 说明：
 
@@ -298,8 +298,10 @@ tickd 可以选择启用原生 notify-hub 告警，与现有环境变量配置�
 - 留空发送密钥或提交 `***` 表示保留已保存的密钥；输入新密钥表示替换。启用 notify-hub 时至少需要一个已保存或新提交的发送密钥。
 - 非 loopback 的 HTTP 基础地址默认拒绝，需显式设置 `TICKD_ALERT_ALLOW_INSECURE_HTTP=true`；基础地址不能包含 userinfo、查询串或 fragment。
 - 生产环境推荐把主密钥放入权限 600 的文件或 Docker Secret，并设置 `TICKD_SECRET_KEY_FILE=/run/secrets/tickd_secret_key`（与 `TICKD_SECRET_KEY` 二选一）。主密钥不要与数据库备份放在一起；丢失主密钥后无法解密已保存的发送密钥，需要重新录入。
-- 渠道下拉列表由 tickd 后端使用已保存并解密的发送密钥请求 notify-hub `GET /api/v1/send/channels` 获取，不把发送密钥返回浏览器；列表请求最多等待 25 秒（低于 HTTP 写超时；实际告警投递仍使用保存的超时）。已保存但当前不可用的渠道会保留并标注「当前不可用」，避免保存时静默丢失。渠道列表自动加载失败时会在页面提示，但不会清除已选渠道。
-- 告警设置 API 仅管理员可访问：`GET /api/v1/settings/alerts` 读取设置，`PUT /api/v1/settings/alerts` 保存设置，`GET /api/v1/settings/alerts/notify-hub/channels` 使用已保存的 notify-hub 地址和发送密钥拉取可用渠道（未保存配置返回 400，上游失败返回 502 `upstream_error`）；运维角色和未认证请求会被拒绝。
+- tickd 向 notify-hub 发送告警时只提交 `title`、`content`、`severity` 和 `metadata`，不提交 `channels`；`run_failed` 使用 `critical`，`run_interrupted` 及其他事件使用 `warning`。目标渠道按 notify-hub 任务路由和 `min_severity` 过滤；全部渠道被跳过时 notify-hub 返回 `201` 且 `status=skipped`，tickd 将其视为已按路由策略处理成功，不会重试。
+- 渠道只读列表由 tickd 后端使用已保存并解密的发送密钥请求 notify-hub `GET /api/v1/send/channels` 获取，不把发送密钥返回浏览器；列表请求最多等待 25 秒（低于 HTTP 写超时；实际告警投递仍使用保存的超时）。返回项包含 `id`、`name`、`type` 和 `min_severity`；如果发送密钥未绑定或绑定的路由不可用/已禁用，notify-hub 返回 `403`，页面显示脱敏的路由错误码（如 `route_not_configured`）。查询失败时只读列表会清空并提示错误，不会保留过期渠道。
+- 升级兼容：旧数据库 `alert_settings.notify_hub_channels` 列保留但不再读写，历史保存的渠道选择不参与投递；升级后渠道以 notify-hub 任务路由为准。
+- 告警设置 API 仅管理员可访问：`GET /api/v1/settings/alerts` 读取设置，`PUT /api/v1/settings/alerts` 保存设置（字段仅 `enabled`/`url`/`timeout_seconds`/`send_key`，不再接受 `channels`），`GET /api/v1/settings/alerts/notify-hub/channels` 使用已保存的 notify-hub 地址和发送密钥只读拉取当前路由可用渠道（未保存配置返回 400，上游失败返回 502 `upstream_error`）；运维角色和未认证请求会被拒绝。
 
 ## 任务告警开关与运行告警状态
 
@@ -419,5 +421,6 @@ node ui_test.mjs
 - `v0.7.0`：告警设置新增 notify-hub 渠道自动加载与多选下拉框，保留不可用的已保存渠道并防止发送密钥泄露
 - `v0.8.0`：Shell 任务默认使用独立持久工作目录 `<TICKD_WORK_DIR>/tasks/<task-id>`，删除任务清理自动工作目录，兼容旧 `/data/work` 配置
 - `v0.9.0`：签到插件支持 `select`/`checkbox` 字段、`options` 和 `default`，NodeSeek 随机奖励改为下拉选择
-- 任务组（纯分组管理，待发布）：独立 `task_groups` 表与 `tasks.group_id` 单组归属、任务组 CRUD API、任务列表按组/未分组筛选及 Web UI 任务组管理与筛选
+- `v0.10.0`：新增任务组（纯分组管理）：独立 `task_groups` 表与 `tasks.group_id` 单组归属、任务组 CRUD API、任务列表按组/未分组筛选及 Web UI 任务组管理与筛选
+- `v0.11.0`：适配 notify-hub v0.12 任务路由接口：告警请求不再提交 `channels`、接受 `skipped` 响应并保留路由错误码；移除 tickd 渠道选择与保存，告警设置页改为只读展示 notify-hub 当前路由可用渠道及 `min_severity`
 - DAG / 任务依赖：暂不排期，若后续确认将使用独立的工作流模型
