@@ -1,0 +1,44 @@
+name: test-review-bot-token
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  test-token:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3.5.0
+        with:
+          app-id: ${{ secrets.REVIEW_BOT_APP_ID }}
+          private-key: ${{ secrets.REVIEW_BOT_PRIVATE_KEY }}
+          owner: fei-ai-hub
+          repositories: tickd
+
+      - name: Verify token and permissions
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          INSTALLATION_ID: ${{ steps.app-token.outputs.installation-id }}
+        run: |
+          set -euo pipefail
+          echo "app-slug=${APP_SLUG}"
+          echo "bot-login=${APP_SLUG}[bot]"
+          echo "installation-id=${INSTALLATION_ID}"
+          echo "== installation repositories =="
+          gh api /installation/repositories --jq '.repositories[].full_name'
+          echo "== repository access =="
+          gh api "repos/${GITHUB_REPOSITORY}" --jq '{full_name,default_branch,permissions}'
+          echo "== actions read check =="
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?per_page=1" --jq '.workflow_runs[0] | {id,status,conclusion,head_sha,event}'
+          echo "== checks read check =="
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs?per_page=1" --jq '.total_count'
+          echo "== bot user lookup =="
+          gh api "/users/${APP_SLUG}%5Bbot%5D" --jq '{login,type,html_url}'
