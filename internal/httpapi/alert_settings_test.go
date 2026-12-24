@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 
@@ -19,12 +18,11 @@ type alertSettingsTestDTO struct {
 }
 
 type alertNotifyHubTestDTO struct {
-	Enabled        bool     `json:"enabled"`
-	URL            string   `json:"url"`
-	Channels       []string `json:"channels"`
-	TimeoutSeconds int      `json:"timeout_seconds"`
-	SendKey        string   `json:"send_key"`
-	UpdatedAt      string   `json:"updated_at"`
+	Enabled        bool   `json:"enabled"`
+	URL            string `json:"url"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+	SendKey        string `json:"send_key"`
+	UpdatedAt      string `json:"updated_at"`
 }
 
 func validAlertSettingsBody() map[string]any {
@@ -32,7 +30,6 @@ func validAlertSettingsBody() map[string]any {
 		"notify_hub": map[string]any{
 			"enabled":         true,
 			"url":             "https://notify.pfei.online/",
-			"channels":        []string{"ops-mail", "ops-webhook"},
 			"timeout_seconds": 25,
 			"send_key":        "nh_send_plain_secret",
 		},
@@ -83,8 +80,14 @@ func TestAlertSettingsGetDefaultsAndAuthorization(t *testing.T) {
 	if nh.Enabled || nh.URL != "" || nh.TimeoutSeconds != 25 || nh.SendKey != "" {
 		t.Fatalf("default alert settings = %+v", nh)
 	}
-	if nh.Channels == nil || len(nh.Channels) != 0 {
-		t.Fatalf("default channels = %#v, want non-null empty array", nh.Channels)
+	var rawNotifyHub map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &struct {
+		NotifyHub *map[string]json.RawMessage `json:"notify_hub"`
+	}{NotifyHub: &rawNotifyHub}); err != nil {
+		t.Fatalf("decode raw alert settings: %v", err)
+	}
+	if _, ok := rawNotifyHub["channels"]; ok {
+		t.Fatalf("default alert settings must not include channels: %s", raw)
 	}
 	if nh.UpdatedAt != "" {
 		t.Fatalf("default updated_at = %q, want empty", nh.UpdatedAt)
@@ -110,9 +113,6 @@ func TestAlertSettingsSaveRedactsAndPreservesSendKey(t *testing.T) {
 	nh := got.NotifyHub
 	if !nh.Enabled || nh.URL != "https://notify.pfei.online" || nh.TimeoutSeconds != 25 {
 		t.Fatalf("saved alert settings = %+v", nh)
-	}
-	if !slices.Equal(nh.Channels, []string{"ops-mail", "ops-webhook"}) {
-		t.Fatalf("saved channels = %#v", nh.Channels)
 	}
 	if nh.SendKey != "***" || nh.UpdatedAt == "" {
 		t.Fatalf("saved send_key=%q updated_at=%q, want *** and non-empty", nh.SendKey, nh.UpdatedAt)
@@ -211,6 +211,17 @@ func TestAlertSettingsValidationErrors(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), assumedSecret) {
 		t.Fatalf("unknown field error leaked assumed key: %s", rec.Body.String())
+	}
+
+	removed := validAlertSettingsBody()
+	removed["notify_hub"].(map[string]any)["channels"] = []string{"ops-mail"}
+	rec = doJSON(t, router, http.MethodPut, "/api/v1/settings/alerts", testAdminKey, removed)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("removed channels field status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	errResp = decodeErrorResponseBody(t, rec.Body.Bytes())
+	if errResp.Error.Code != "invalid_request" || errResp.Error.Field != "body" {
+		t.Fatalf("removed channels field error = %+v", errResp.Error)
 	}
 
 	cases := []struct {
@@ -333,8 +344,13 @@ func TestAlertSettingsAuditLogRedactsSecrets(t *testing.T) {
 		}
 		found = true
 		if entry["auth_scope"] != "admin" || entry["notify_hub_enabled"] != true ||
-			entry["notify_hub_channel_count"] != float64(2) || entry["notify_hub_has_send_key"] != true {
+			entry["notify_hub_has_send_key"] != true {
 			t.Fatalf("audit log entry = %+v", entry)
+		}
+		for _, removed := range []string{"notify_hub_channel_count", "notify_hub_channels"} {
+			if _, ok := entry[removed]; ok {
+				t.Fatalf("audit log entry unexpectedly has %s: %+v", removed, entry)
+			}
 		}
 		if requestID, _ := entry["request_id"].(string); requestID == "" {
 			t.Fatalf("audit log entry missing request_id: %+v", entry)
@@ -370,14 +386,13 @@ func TestAlertSettingsListNotifyHubChannels(t *testing.T) {
 			t.Errorf("unexpected notify-hub request method=%s path=%s key=%q", r.Method, r.URL.Path, r.Header.Get("X-API-Key"))
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[{"id":"ch-1","name":"ops-mail","type":"email"},{"id":"ch-2","name":"ops-webhook","type":"webhook"}]}`))
+		_, _ = w.Write([]byte(`{"items":[{"id":"ch-1","name":"ops-mail","type":"email","min_severity":"warning"},{"id":"ch-2","name":"ops-webhook","type":"webhook","min_severity":"info"}]}`))
 	}))
 	defer notifyHub.Close()
 	ctx := context.Background()
 	if _, err := svc.SaveAlertSettings(ctx, service.SaveAlertSettingsInput{
 		NotifyHubEnabled:        false,
 		NotifyHubURL:            notifyHub.URL,
-		NotifyHubChannels:       []string{},
 		NotifyHubTimeoutSeconds: 25,
 		NotifyHubSendKey:        sendKey,
 	}); err != nil {
@@ -392,16 +407,18 @@ func TestAlertSettingsListNotifyHubChannels(t *testing.T) {
 	}
 	var got struct {
 		Items []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-			Type string `json:"type"`
+			ID          string `json:"id"`
+			Name        string `json:"name"`
+			Type        string `json:"type"`
+			MinSeverity string `json:"min_severity"`
 		} `json:"items"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
 	if len(got.Items) != 2 || got.Items[0].ID != "ch-1" || got.Items[0].Name != "ops-mail" ||
-		got.Items[0].Type != "email" || got.Items[1].Name != "ops-webhook" {
+		got.Items[0].Type != "email" || got.Items[0].MinSeverity != "warning" ||
+		got.Items[1].Name != "ops-webhook" || got.Items[1].MinSeverity != "info" {
 		t.Fatalf("channels response = %+v", got.Items)
 	}
 }
@@ -417,7 +434,6 @@ func TestAlertSettingsListNotifyHubChannelsUpstreamFailure(t *testing.T) {
 	if _, err := svc.SaveAlertSettings(context.Background(), service.SaveAlertSettingsInput{
 		NotifyHubEnabled:        false,
 		NotifyHubURL:            notifyHub.URL,
-		NotifyHubChannels:       []string{},
 		NotifyHubTimeoutSeconds: 25,
 		NotifyHubSendKey:        sendKey,
 	}); err != nil {

@@ -49,8 +49,8 @@ const mockNotifyHub = createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       items: [
-        { id: 'ch-ui-mail', name: 'ops-mail', type: 'email' },
-        { id: 'ch-ui-webhook', name: 'ops-webhook', type: 'webhook' },
+        { id: 'ch-ui-mail', name: 'ops-mail', type: 'email', min_severity: 'warning' },
+        { id: 'ch-ui-webhook', name: 'ops-webhook', type: 'webhook', min_severity: 'info' },
       ],
     }));
     return;
@@ -176,11 +176,12 @@ try {
     'notify-hub should start disabled');
   assert.equal(await page.inputValue('#alert-notify-hub-timeout'), '25', 'notify-hub timeout should default to 25');
   assert.equal(await page.inputValue('#alert-notify-hub-send-key'), '', 'send key input must start empty');
-  assert.equal(await page.locator('#alert-notify-hub-channels-summary').textContent(), '请选择渠道');
+  assert.equal(await page.locator('#alert-notify-hub-channels-list').isHidden(), true,
+    'route channel list should start empty');
   await page.locator('#alert-notify-hub-channels-message').waitFor({ state: 'visible' });
   assert.match(await page.locator('#alert-notify-hub-channels-message').textContent(), /发送密钥/);
 
-  // First save the URL/key as a disabled draft; channels are loaded afterwards.
+  // First save the URL/key as a disabled draft; route channels load afterwards.
   await page.fill('#alert-notify-hub-url', mockNotifyHubURL);
   await page.fill('#alert-notify-hub-send-key', 'nh_send_ui_test_secret');
   const alertDraftSavePromise = page.waitForResponse(
@@ -194,33 +195,29 @@ try {
   assert.equal(alertDraftSaveResponse.status(), 200, 'draft alert settings save should return 200');
   const alertDraft = await alertDraftSaveResponse.json();
   assert.equal(alertDraft.notify_hub.send_key, '***', 'saved send key must be masked');
-  assert.deepEqual(alertDraft.notify_hub.channels, [], 'draft save should have no channels yet');
+  assert.equal(Object.hasOwn(alertDraft.notify_hub, 'channels'), false,
+    'alert settings must not include channel selection');
   assert.equal((await alertChannelsLoadPromise).status(), 200, 'channel list load should return 200');
   await page.waitForFunction(
-    () => document.querySelectorAll('#alert-notify-hub-channels-options input[type=checkbox]').length === 2,
+    () => document.querySelectorAll('#alert-notify-hub-channels-list .alert-channel-item').length === 2,
     null,
     { timeout: 10000 },
   );
+  const channelListText = await page.locator('#alert-notify-hub-channels-list').textContent();
+  assert.match(channelListText, /ops-mail/);
+  assert.match(channelListText, /最低级别 warning/);
+  assert.match(channelListText, /ops-webhook/);
+  assert.match(channelListText, /最低级别 info/);
+  assert.equal(await page.locator('#alert-notify-hub-channels-list input').count(), 0,
+    'route channel list must be read-only');
   await page.waitForFunction(
     () => document.querySelector('#alert-notify-hub-send-key')?.value === '',
     null,
     { timeout: 10000 },
   );
   await page.locator('#alert-notify-hub-key-help').waitFor({ state: 'visible' });
-  await page.click('#alert-notify-hub-channels-toggle');
-  await page.locator('#alert-notify-hub-channels-dropdown').waitFor({ state: 'visible' });
-  await page.keyboard.press('Escape');
-  assert.equal(await page.locator('#alert-notify-hub-channels-dropdown').isHidden(), true,
-    'Escape should close the channel dropdown');
-  await page.click('#alert-notify-hub-channels-toggle');
-  await page.click('#view-alerts h1');
-  assert.equal(await page.locator('#alert-notify-hub-channels-dropdown').isHidden(), true,
-    'clicking outside should close the channel dropdown');
-  await page.click('#alert-notify-hub-channels-toggle');
-  await page.locator('#alert-notify-hub-channels-dropdown').waitFor({ state: 'visible' });
-  await page.check('#alert-notify-hub-channels-options input[value="ops-mail"]');
-  await page.check('#alert-notify-hub-channels-options input[value="ops-webhook"]');
-  assert.match(await page.locator('#alert-notify-hub-channels-summary').textContent(), /ops-mail/);
+
+  // Enable notify-hub without selecting channels; routing stays in notify-hub.
   await page.check('#alert-notify-hub-enabled');
   const alertSavePromise = page.waitForResponse(
     (response) => response.url() === `${base}/api/v1/settings/alerts` && response.request().method() === 'PUT',
@@ -230,7 +227,8 @@ try {
   assert.equal(alertSaveResponse.status(), 200, 'alert settings save should return 200');
   const savedAlerts = await alertSaveResponse.json();
   assert.equal(savedAlerts.notify_hub.send_key, '***', 'saved send key must be masked');
-  assert.deepEqual(savedAlerts.notify_hub.channels, ['ops-mail', 'ops-webhook']);
+  assert.equal(Object.hasOwn(savedAlerts.notify_hub, 'channels'), false,
+    'saved alert settings must not include channels');
   assert.equal(savedAlerts.notify_hub.enabled, true);
   await page.waitForFunction(
     () => document.querySelector('#alert-notify-hub-send-key')?.value === '',
@@ -241,41 +239,9 @@ try {
     'alert settings must not be written to browser storage');
   assert.ok(mockNotifyHubRequests.some((req) =>
     req.method === 'GET' && req.url === '/api/v1/send/channels' && req.key === 'nh_send_ui_test_secret'),
-    'backend must request notify-hub channels with the stored send key');
+    'backend must request notify-hub route channels with the stored send key');
 
-  // Saved channels missing from the live list stay selected and are marked unavailable.
-  const legacySave = await api('PUT', '/api/v1/settings/alerts', {
-    notify_hub: {
-      enabled: true,
-      url: mockNotifyHubURL,
-      channels: ['ch-ui-mail', 'legacy-offline'],
-      timeout_seconds: 25,
-      send_key: '',
-    },
-  });
-  assert.equal(legacySave.status, 200);
-  const legacyReloadPromise = page.waitForResponse(
-    (response) => response.url() === `${base}/api/v1/settings/alerts` && response.request().method() === 'GET',
-  );
-  const legacyChannelsPromise = page.waitForResponse(
-    (response) => response.url() === `${base}/api/v1/settings/alerts/notify-hub/channels` && response.request().method() === 'GET',
-  );
-  await page.click('#refresh-alerts-btn');
-  await legacyReloadPromise;
-  await legacyChannelsPromise;
-  await page.waitForFunction(
-    () => document.querySelectorAll('#alert-notify-hub-channels-options input[type=checkbox]').length === 3,
-    null,
-    { timeout: 10000 },
-  );
-  assert.equal(await page.locator('#alert-notify-hub-channels-options input[value="ops-mail"]').isChecked(), true);
-  assert.equal(await page.locator('#alert-notify-hub-channels-options input[value="legacy-offline"]').isChecked(), true);
-  assert.match(
-    await page.locator('#alert-notify-hub-channels-options label', { hasText: 'legacy-offline' }).textContent(),
-    /当前不可用/,
-  );
-
-  // A failed channel reload keeps the saved selections and shows a sanitized error.
+  // A failed channel reload clears the read-only list and shows a sanitized error.
   mockNotifyHubFail = true;
   const failReloadPromise = page.waitForResponse(
     (response) => response.url() === `${base}/api/v1/settings/alerts` && response.request().method() === 'GET',
@@ -297,17 +263,30 @@ try {
   const failMessage = await page.locator('#alert-notify-hub-channels-message').textContent();
   assert.doesNotMatch(failMessage, /nh_send_ui_test_secret/);
   assert.equal(
-    await page.locator('#alert-notify-hub-channels-options input[type=checkbox]').count(), 2,
-    'saved channels should remain after a failed channel reload',
+    await page.locator('#alert-notify-hub-channels-list .alert-channel-item').count(), 0,
+    'read-only route channel list should clear after a failed reload',
   );
-  assert.equal(await page.locator('#alert-notify-hub-channels-options input[value="ch-ui-mail"]').isChecked(), true);
-  assert.equal(await page.locator('#alert-notify-hub-channels-options input[value="legacy-offline"]').isChecked(), true);
+  assert.equal(await page.locator('#alert-notify-hub-channels-list').isHidden(), true,
+    'empty route channel list should be hidden');
+
+  // Manual refresh recovers the read-only route channel list.
+  mockNotifyHubFail = false;
+  const retryChannelsPromise = page.waitForResponse(
+    (response) => response.url() === `${base}/api/v1/settings/alerts/notify-hub/channels` && response.request().method() === 'GET',
+  );
+  await page.click('#alert-notify-hub-channels-refresh');
+  assert.equal((await retryChannelsPromise).status(), 200, 'channel refresh should recover');
+  await page.waitForFunction(
+    () => document.querySelectorAll('#alert-notify-hub-channels-list .alert-channel-item').length === 2,
+    null,
+    { timeout: 10000 },
+  );
+  assert.equal(await page.locator('#alert-notify-hub-channels-list').isVisible(), true);
 
   const alertCleanup = await api('PUT', '/api/v1/settings/alerts', {
     notify_hub: {
       enabled: false,
       url: '',
-      channels: [],
       timeout_seconds: 25,
       send_key: '',
     },

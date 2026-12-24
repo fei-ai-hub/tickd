@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -23,9 +22,19 @@ import (
 )
 
 type capturedNotifyHubCall struct {
-	apiKey   string
-	path     string
-	channels []string
+	apiKey string
+	path   string
+	body   []byte
+}
+
+func requestHasChannels(t *testing.T, body []byte) bool {
+	t.Helper()
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("unmarshal notify-hub request: %v body=%s", err, body)
+	}
+	_, ok := raw["channels"]
+	return ok
 }
 
 func requireInvalidField(t *testing.T, err error, field string) *ValidationError {
@@ -80,6 +89,23 @@ func waitNotifyHubDeliveries(t *testing.T, m *metrics.Metrics, want float64) {
 	}
 }
 
+func TestAlertSettingsEnabledWithoutChannels(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newTestService(t)
+	view, err := svc.SaveAlertSettings(ctx, SaveAlertSettingsInput{
+		NotifyHubEnabled:        true,
+		NotifyHubURL:            "https://notify.pfei.online",
+		NotifyHubTimeoutSeconds: 25,
+		NotifyHubSendKey:        "nh_send_key_without_channels",
+	})
+	if err != nil {
+		t.Fatalf("SaveAlertSettings() error = %v", err)
+	}
+	if !view.NotifyHubEnabled || view.NotifyHubURL != "https://notify.pfei.online" || !view.NotifyHubHasSendKey {
+		t.Fatalf("view = %+v", view)
+	}
+}
+
 func TestAlertSettingsSaveEncryptsAndRedacts(t *testing.T) {
 	ctx := context.Background()
 	svc, clk := newTestService(t)
@@ -88,13 +114,12 @@ func TestAlertSettingsSaveEncryptsAndRedacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	if view.NotifyHubEnabled || view.NotifyHubURL != "" || view.NotifyHubTimeoutSeconds != 25 ||
-		view.NotifyHubHasSendKey || view.NotifyHubChannels == nil || len(view.NotifyHubChannels) != 0 {
+		view.NotifyHubHasSendKey {
 		t.Fatalf("default view=%+v err=%v", view, err)
 	}
 	saved, err := svc.SaveAlertSettings(ctx, SaveAlertSettingsInput{
 		NotifyHubEnabled:        true,
 		NotifyHubURL:            "https://notify.pfei.online/",
-		NotifyHubChannels:       []string{"ops-mail", "OPS-MAIL", " ops-webhook "},
 		NotifyHubTimeoutSeconds: 25,
 		NotifyHubSendKey:        "nh_send_plain_secret",
 	})
@@ -102,8 +127,7 @@ func TestAlertSettingsSaveEncryptsAndRedacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !saved.NotifyHubEnabled || saved.NotifyHubURL != "https://notify.pfei.online" ||
-		len(saved.NotifyHubChannels) != 2 || saved.NotifyHubChannels[0] != "ops-mail" ||
-		saved.NotifyHubChannels[1] != "ops-webhook" || saved.NotifyHubTimeoutSeconds != 25 ||
+		saved.NotifyHubTimeoutSeconds != 25 ||
 		!saved.NotifyHubHasSendKey || !saved.UpdatedAt.Equal(clk.T) {
 		t.Fatalf("saved=%+v", saved)
 	}
@@ -119,7 +143,7 @@ func TestAlertSettingsSaveEncryptsAndRedacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !got.NotifyHubEnabled || got.NotifyHubURL != saved.NotifyHubURL ||
-		len(got.NotifyHubChannels) != 2 || !got.NotifyHubHasSendKey ||
+		!got.NotifyHubHasSendKey ||
 		got.NotifyHubTimeoutSeconds != 25 || !got.UpdatedAt.Equal(clk.T) {
 		t.Fatalf("got=%+v", got)
 	}
@@ -148,7 +172,6 @@ func TestAlertSettingsPreservesAndReplacesSendKey(t *testing.T) {
 		return SaveAlertSettingsInput{
 			NotifyHubEnabled:        true,
 			NotifyHubURL:            "https://notify.pfei.online",
-			NotifyHubChannels:       []string{"ops-mail"},
 			NotifyHubTimeoutSeconds: 25,
 			NotifyHubSendKey:        key,
 		}
@@ -187,7 +210,6 @@ func TestAlertSettingsPreservesAndReplacesSendKey(t *testing.T) {
 	disabled, err := svc.SaveAlertSettings(ctx, SaveAlertSettingsInput{
 		NotifyHubEnabled:        false,
 		NotifyHubURL:            "",
-		NotifyHubChannels:       []string{},
 		NotifyHubTimeoutSeconds: 25,
 		NotifyHubSendKey:        "",
 	})
@@ -205,11 +227,6 @@ func TestAlertSettingsPreservesAndReplacesSendKey(t *testing.T) {
 func TestAlertSettingsValidation(t *testing.T) {
 	ctx := context.Background()
 	secret := "nh_send_key_secret"
-	validChannels := []string{"ops-mail"}
-	tooManyChannels := make([]string, 101)
-	for i := range tooManyChannels {
-		tooManyChannels[i] = fmt.Sprintf("channel-%03d", i)
-	}
 	cases := []struct {
 		name          string
 		input         SaveAlertSettingsInput
@@ -217,29 +234,20 @@ func TestAlertSettingsValidation(t *testing.T) {
 		wantField     string
 		wantURL       string
 		wantTimeout   int
-		wantChannels  int
 	}{
 		{
 			name: "enabled requires url",
 			input: SaveAlertSettingsInput{
-				NotifyHubEnabled: true, NotifyHubChannels: validChannels,
+				NotifyHubEnabled:        true,
 				NotifyHubTimeoutSeconds: 25, NotifyHubSendKey: secret,
 			},
 			wantField: "notify_hub.url",
 		},
 		{
-			name: "enabled requires channels",
-			input: SaveAlertSettingsInput{
-				NotifyHubEnabled: true, NotifyHubURL: "https://notify.example.com",
-				NotifyHubTimeoutSeconds: 25, NotifyHubSendKey: secret,
-			},
-			wantField: "notify_hub.channels",
-		},
-		{
 			name: "enabled requires send key",
 			input: SaveAlertSettingsInput{
 				NotifyHubEnabled: true, NotifyHubURL: "https://notify.example.com",
-				NotifyHubChannels: validChannels, NotifyHubTimeoutSeconds: 25,
+				NotifyHubTimeoutSeconds: 25,
 			},
 			wantField: "notify_hub.send_key",
 		},
@@ -247,7 +255,7 @@ func TestAlertSettingsValidation(t *testing.T) {
 			name: "enabled treats masked key as missing when no key stored",
 			input: SaveAlertSettingsInput{
 				NotifyHubEnabled: true, NotifyHubURL: "https://notify.example.com",
-				NotifyHubChannels: validChannels, NotifyHubTimeoutSeconds: 25, NotifyHubSendKey: "***",
+				NotifyHubTimeoutSeconds: 25, NotifyHubSendKey: "***",
 			},
 			wantField: "notify_hub.send_key",
 		},
@@ -319,63 +327,34 @@ func TestAlertSettingsValidation(t *testing.T) {
 			name: "loopback http allowed",
 			input: SaveAlertSettingsInput{
 				NotifyHubEnabled: true, NotifyHubURL: "http://127.0.0.1:8081/",
-				NotifyHubChannels: validChannels, NotifyHubTimeoutSeconds: 25, NotifyHubSendKey: secret,
+				NotifyHubTimeoutSeconds: 25, NotifyHubSendKey: secret,
 			},
-			wantURL: "http://127.0.0.1:8081", wantTimeout: 25, wantChannels: 1,
+			wantURL: "http://127.0.0.1:8081", wantTimeout: 25,
 		},
 		{
 			name: "localhost http allowed",
 			input: SaveAlertSettingsInput{
 				NotifyHubEnabled: true, NotifyHubURL: "http://localhost:8081",
-				NotifyHubChannels: validChannels, NotifyHubTimeoutSeconds: 25, NotifyHubSendKey: secret,
+				NotifyHubTimeoutSeconds: 25, NotifyHubSendKey: secret,
 			},
-			wantURL: "http://localhost:8081", wantTimeout: 25, wantChannels: 1,
+			wantURL: "http://localhost:8081", wantTimeout: 25,
 		},
 		{
 			name: "non-loopback http allowed with insecure flag",
 			input: SaveAlertSettingsInput{
 				NotifyHubEnabled: true, NotifyHubURL: "http://notify.example.com/",
-				NotifyHubChannels: validChannels, NotifyHubTimeoutSeconds: 25, NotifyHubSendKey: secret,
+				NotifyHubTimeoutSeconds: 25, NotifyHubSendKey: secret,
 			},
 			allowInsecure: true,
-			wantURL:       "http://notify.example.com", wantTimeout: 25, wantChannels: 1,
+			wantURL:       "http://notify.example.com", wantTimeout: 25,
 		},
 		{
 			name: "trailing slashes trimmed",
 			input: SaveAlertSettingsInput{
 				NotifyHubEnabled: true, NotifyHubURL: "https://notify.example.com///",
-				NotifyHubChannels: validChannels, NotifyHubTimeoutSeconds: 25, NotifyHubSendKey: secret,
+				NotifyHubTimeoutSeconds: 25, NotifyHubSendKey: secret,
 			},
-			wantURL: "https://notify.example.com", wantTimeout: 25, wantChannels: 1,
-		},
-		{
-			name: "channels over 100 rejected",
-			input: SaveAlertSettingsInput{
-				NotifyHubChannels: tooManyChannels, NotifyHubTimeoutSeconds: 25,
-			},
-			wantField: "notify_hub.channels",
-		},
-		{
-			name: "channel over 200 bytes rejected",
-			input: SaveAlertSettingsInput{
-				NotifyHubChannels: []string{strings.Repeat("a", 201)}, NotifyHubTimeoutSeconds: 25,
-			},
-			wantField: "notify_hub.channels",
-		},
-		{
-			name: "channel of 200 bytes accepted",
-			input: SaveAlertSettingsInput{
-				NotifyHubEnabled: true, NotifyHubURL: "https://notify.example.com",
-				NotifyHubChannels: []string{strings.Repeat("a", 200)}, NotifyHubTimeoutSeconds: 25, NotifyHubSendKey: secret,
-			},
-			wantURL: "https://notify.example.com", wantTimeout: 25, wantChannels: 1,
-		},
-		{
-			name: "empty channel entry rejected",
-			input: SaveAlertSettingsInput{
-				NotifyHubChannels: []string{"ops-mail", "  "}, NotifyHubTimeoutSeconds: 25,
-			},
-			wantField: "notify_hub.channels",
+			wantURL: "https://notify.example.com", wantTimeout: 25,
 		},
 		{
 			name: "timeout 4 rejected",
@@ -444,12 +423,6 @@ func TestAlertSettingsValidation(t *testing.T) {
 			if view.NotifyHubURL != tc.wantURL || view.NotifyHubTimeoutSeconds != tc.wantTimeout {
 				t.Fatalf("view=%+v, want url=%q timeout=%d", view, tc.wantURL, tc.wantTimeout)
 			}
-			if len(view.NotifyHubChannels) != tc.wantChannels {
-				t.Fatalf("channels = %v, want %d", view.NotifyHubChannels, tc.wantChannels)
-			}
-			if tc.wantChannels == 0 && view.NotifyHubChannels == nil {
-				t.Fatal("channels must be a non-nil empty slice")
-			}
 		})
 	}
 }
@@ -464,7 +437,6 @@ func TestAlertSettingsSaveLogsWithoutSecret(t *testing.T) {
 	if _, err := svc.SaveAlertSettings(ctx, SaveAlertSettingsInput{
 		NotifyHubEnabled:        true,
 		NotifyHubURL:            "https://notify.pfei.online",
-		NotifyHubChannels:       []string{"ops-mail", "ops-webhook"},
 		NotifyHubTimeoutSeconds: 25,
 		NotifyHubSendKey:        "nh_send_log_secret",
 	}); err != nil {
@@ -476,7 +448,6 @@ func TestAlertSettingsSaveLogsWithoutSecret(t *testing.T) {
 	}
 	for _, want := range []string{
 		"notify_hub_enabled=true",
-		"notify_hub_channels=2",
 		"notify_hub_has_send_key=true",
 	} {
 		if !strings.Contains(out, want) {
@@ -493,7 +464,6 @@ func TestAlertSettingsSaveLogsWithoutSecret(t *testing.T) {
 	_, err := svc.SaveAlertSettings(ctx, SaveAlertSettingsInput{
 		NotifyHubEnabled:        true,
 		NotifyHubURL:            "notify.example.com",
-		NotifyHubChannels:       []string{"ops-mail"},
 		NotifyHubTimeoutSeconds: 25,
 		NotifyHubSendKey:        "nh_send_log_secret",
 	})
@@ -518,15 +488,11 @@ func TestAlertSettingsUpdatesDispatcher(t *testing.T) {
 	requests := make(chan capturedNotifyHubCall, 4)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		var payload struct {
-			Channels []string `json:"channels"`
-		}
-		_ = json.Unmarshal(body, &payload)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"status":"success"}`))
 		requests <- capturedNotifyHubCall{
-			apiKey: r.Header.Get("X-API-Key"), path: r.URL.Path, channels: payload.Channels,
+			apiKey: r.Header.Get("X-API-Key"), path: r.URL.Path, body: body,
 		}
 	}))
 	defer server.Close()
@@ -538,7 +504,6 @@ func TestAlertSettingsUpdatesDispatcher(t *testing.T) {
 	if _, err := svc.SaveAlertSettings(ctx, SaveAlertSettingsInput{
 		NotifyHubEnabled:        true,
 		NotifyHubURL:            server.URL + "/",
-		NotifyHubChannels:       []string{"ops-mail"},
 		NotifyHubTimeoutSeconds: 25,
 		NotifyHubSendKey:        "nh_send_key_one",
 	}); err != nil {
@@ -566,31 +531,28 @@ func TestAlertSettingsUpdatesDispatcher(t *testing.T) {
 	}
 	first := enqueueAndReceive(t, "run-1")
 	if first.apiKey != "nh_send_key_one" || first.path != "/api/v1/notifications" ||
-		!reflect.DeepEqual(first.channels, []string{"ops-mail"}) {
-		t.Fatalf("first request = %+v", first)
+		requestHasChannels(t, first.body) {
+		t.Fatalf("first request = %+v body=%s", first, first.body)
 	}
 	waitNotifyHubDeliveries(t, m, 1)
 
 	if _, err := svc.SaveAlertSettings(ctx, SaveAlertSettingsInput{
 		NotifyHubEnabled:        true,
 		NotifyHubURL:            server.URL,
-		NotifyHubChannels:       []string{"ops-mail", "ops-webhook"},
 		NotifyHubTimeoutSeconds: 30,
 		NotifyHubSendKey:        "***",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	second := enqueueAndReceive(t, "run-2")
-	if second.apiKey != "nh_send_key_one" ||
-		!reflect.DeepEqual(second.channels, []string{"ops-mail", "ops-webhook"}) {
-		t.Fatalf("second request = %+v", second)
+	if second.apiKey != "nh_send_key_one" || requestHasChannels(t, second.body) {
+		t.Fatalf("second request = %+v body=%s", second, second.body)
 	}
 	waitNotifyHubDeliveries(t, m, 2)
 
 	if _, err := svc.SaveAlertSettings(ctx, SaveAlertSettingsInput{
 		NotifyHubEnabled:        false,
 		NotifyHubURL:            "",
-		NotifyHubChannels:       []string{},
 		NotifyHubTimeoutSeconds: 25,
 		NotifyHubSendKey:        "",
 	}); err != nil {
@@ -607,7 +569,6 @@ func TestAlertSettingsUpdatesDispatcher(t *testing.T) {
 		if _, err := subSvc.SaveAlertSettings(ctx, SaveAlertSettingsInput{
 			NotifyHubEnabled:        false,
 			NotifyHubURL:            "",
-			NotifyHubChannels:       []string{},
 			NotifyHubTimeoutSeconds: 25,
 		}); err != nil {
 			t.Fatal(err)
@@ -624,15 +585,11 @@ func TestConfigureAlertsLoadsStoredSettings(t *testing.T) {
 	requests := make(chan capturedNotifyHubCall, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		var payload struct {
-			Channels []string `json:"channels"`
-		}
-		_ = json.Unmarshal(body, &payload)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"status":"success"}`))
 		requests <- capturedNotifyHubCall{
-			apiKey: r.Header.Get("X-API-Key"), path: r.URL.Path, channels: payload.Channels,
+			apiKey: r.Header.Get("X-API-Key"), path: r.URL.Path, body: body,
 		}
 	}))
 	defer server.Close()
@@ -640,7 +597,6 @@ func TestConfigureAlertsLoadsStoredSettings(t *testing.T) {
 	if _, err := svc.SaveAlertSettings(ctx, SaveAlertSettingsInput{
 		NotifyHubEnabled:        true,
 		NotifyHubURL:            server.URL,
-		NotifyHubChannels:       []string{"ops-mail", "ops-webhook"},
 		NotifyHubTimeoutSeconds: 7,
 		NotifyHubSendKey:        "nh_send_stored_secret",
 	}); err != nil {
@@ -672,8 +628,8 @@ func TestConfigureAlertsLoadsStoredSettings(t *testing.T) {
 	select {
 	case got := <-requests:
 		if got.apiKey != "nh_send_stored_secret" || got.path != "/api/v1/notifications" ||
-			!reflect.DeepEqual(got.channels, []string{"ops-mail", "ops-webhook"}) {
-			t.Fatalf("request = %+v", got)
+			requestHasChannels(t, got.body) {
+			t.Fatalf("request = %+v body=%s", got, got.body)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("notify-hub server did not receive request")
@@ -683,7 +639,6 @@ func TestConfigureAlertsLoadsStoredSettings(t *testing.T) {
 	if _, err := svc.SaveAlertSettings(ctx, SaveAlertSettingsInput{
 		NotifyHubEnabled:        false,
 		NotifyHubURL:            "",
-		NotifyHubChannels:       []string{},
 		NotifyHubTimeoutSeconds: 25,
 	}); err != nil {
 		t.Fatal(err)
@@ -699,10 +654,6 @@ func TestConfigureAlertsLoadsStoredSettings(t *testing.T) {
 func TestConfigureAlertsRejectsInvalidStoredSettings(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)
-	tooManyChannels := make([]string, 101)
-	for i := range tooManyChannels {
-		tooManyChannels[i] = fmt.Sprintf("channel-%03d", i)
-	}
 	cases := []struct {
 		name      string
 		settings  *model.AlertSettings
@@ -712,7 +663,6 @@ func TestConfigureAlertsRejectsInvalidStoredSettings(t *testing.T) {
 			name: "disabled invalid url rejected",
 			settings: &model.AlertSettings{
 				NotifyHubURL:            "https://notify.example.com/?token=query-secret",
-				NotifyHubChannels:       []string{},
 				NotifyHubTimeoutSeconds: 25,
 				UpdatedAt:               now,
 			},
@@ -723,7 +673,6 @@ func TestConfigureAlertsRejectsInvalidStoredSettings(t *testing.T) {
 			settings: &model.AlertSettings{
 				NotifyHubEnabled:        true,
 				NotifyHubURL:            "http://notify.example.com",
-				NotifyHubChannels:       []string{"ops-mail"},
 				NotifyHubSendKey:        "nh_send_secret",
 				NotifyHubTimeoutSeconds: 25,
 				UpdatedAt:               now,
@@ -731,35 +680,10 @@ func TestConfigureAlertsRejectsInvalidStoredSettings(t *testing.T) {
 			wantField: "notify_hub.url",
 		},
 		{
-			name: "enabled missing channels rejected",
-			settings: &model.AlertSettings{
-				NotifyHubEnabled:        true,
-				NotifyHubURL:            "https://notify.example.com",
-				NotifyHubChannels:       []string{},
-				NotifyHubSendKey:        "nh_send_secret",
-				NotifyHubTimeoutSeconds: 25,
-				UpdatedAt:               now,
-			},
-			wantField: "notify_hub.channels",
-		},
-		{
-			name: "enabled too many channels rejected",
-			settings: &model.AlertSettings{
-				NotifyHubEnabled:        true,
-				NotifyHubURL:            "https://notify.example.com",
-				NotifyHubChannels:       tooManyChannels,
-				NotifyHubSendKey:        "nh_send_secret",
-				NotifyHubTimeoutSeconds: 25,
-				UpdatedAt:               now,
-			},
-			wantField: "notify_hub.channels",
-		},
-		{
 			name: "enabled missing send key rejected",
 			settings: &model.AlertSettings{
 				NotifyHubEnabled:        true,
 				NotifyHubURL:            "https://notify.example.com",
-				NotifyHubChannels:       []string{"ops-mail"},
 				NotifyHubTimeoutSeconds: 25,
 				UpdatedAt:               now,
 			},
@@ -768,7 +692,6 @@ func TestConfigureAlertsRejectsInvalidStoredSettings(t *testing.T) {
 		{
 			name: "invalid timeout rejected",
 			settings: &model.AlertSettings{
-				NotifyHubChannels:       []string{},
 				NotifyHubTimeoutSeconds: 4,
 				UpdatedAt:               now,
 			},
@@ -812,14 +735,13 @@ func TestListNotifyHubChannelsUsesStoredSettings(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests <- captured{method: r.Method, path: r.URL.Path, key: r.Header.Get("X-API-Key")}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[{"id":"ch-1","name":" ops-mail ","type":"email"},{"id":"ch-2","name":"ops-webhook","type":"webhook"}]}`))
+		_, _ = w.Write([]byte(`{"items":[{"id":"ch-1","name":" ops-mail ","type":"email","min_severity":"warning"},{"id":"ch-2","name":"ops-webhook","type":"webhook","min_severity":"info"}]}`))
 	}))
 	defer server.Close()
 
 	if _, err := svc.SaveAlertSettings(ctx, SaveAlertSettingsInput{
 		NotifyHubEnabled:        false,
 		NotifyHubURL:            server.URL + "/",
-		NotifyHubChannels:       []string{},
 		NotifyHubTimeoutSeconds: 7,
 		NotifyHubSendKey:        "nh_send_stored_list_secret",
 	}); err != nil {
@@ -830,8 +752,8 @@ func TestListNotifyHubChannelsUsesStoredSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []alert.NotifyHubChannel{
-		{ID: "ch-1", Name: "ops-mail", Type: "email"},
-		{ID: "ch-2", Name: "ops-webhook", Type: "webhook"},
+		{ID: "ch-1", Name: "ops-mail", Type: "email", MinSeverity: "warning"},
+		{ID: "ch-2", Name: "ops-webhook", Type: "webhook", MinSeverity: "info"},
 	}
 	if !reflect.DeepEqual(channels, want) {
 		t.Fatalf("channels = %+v, want %+v", channels, want)
@@ -860,7 +782,6 @@ func TestListNotifyHubChannelsErrors(t *testing.T) {
 		if _, err := svc.SaveAlertSettings(ctx, SaveAlertSettingsInput{
 			NotifyHubEnabled:        false,
 			NotifyHubURL:            server.URL,
-			NotifyHubChannels:       []string{},
 			NotifyHubTimeoutSeconds: 7,
 			NotifyHubSendKey:        secret,
 		}); err != nil {
@@ -876,6 +797,27 @@ func TestListNotifyHubChannelsErrors(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), secret) {
 			t.Fatalf("upstream error leaked secret: %v", err)
+		}
+	})
+	t.Run("route binding error code preserved", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":"route_not_configured","message":"no route"}}`))
+		}))
+		defer server.Close()
+		svc, _ := newTestService(t)
+		if _, err := svc.SaveAlertSettings(ctx, SaveAlertSettingsInput{
+			NotifyHubEnabled:        false,
+			NotifyHubURL:            server.URL,
+			NotifyHubTimeoutSeconds: 7,
+			NotifyHubSendKey:        "nh_send_route_secret",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := svc.ListNotifyHubChannels(ctx)
+		if err == nil || !strings.Contains(err.Error(), "route_not_configured") ||
+			!strings.Contains(err.Error(), "HTTP 403") {
+			t.Fatalf("err = %v, want route_not_configured HTTP 403", err)
 		}
 	})
 }

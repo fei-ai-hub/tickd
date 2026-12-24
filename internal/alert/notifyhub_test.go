@@ -49,10 +49,9 @@ func TestNotifyHubRequestFormat(t *testing.T) {
 	defer server.Close()
 
 	cfg := &NotifyHubConfig{
-		BaseURL:  server.URL,
-		SendKey:  "nh_send_test",
-		Channels: []string{"ops-mail", "ops-webhook"},
-		Timeout:  2 * time.Second,
+		BaseURL: server.URL,
+		SendKey: "nh_send_test",
+		Timeout: 2 * time.Second,
 	}
 	d := New(config.Config{}, nil, nil)
 	d.ConfigureNotifyHub(cfg)
@@ -109,13 +108,16 @@ func TestNotifyHubRequestFormat(t *testing.T) {
 	if err := json.Unmarshal(captured.body, &raw); err != nil {
 		t.Fatalf("unmarshal request body: %v (body=%s)", err, captured.body)
 	}
-	for _, key := range []string{"title", "content", "severity", "metadata", "channels"} {
+	for _, key := range []string{"title", "content", "severity", "metadata"} {
 		if _, ok := raw[key]; !ok {
 			t.Errorf("request body missing %q field", key)
 		}
 	}
-	if len(raw) != 5 {
-		t.Errorf("request body has %d fields, want 5: %s", len(raw), captured.body)
+	if _, ok := raw["channels"]; ok {
+		t.Errorf("request body must not include channels: %s", captured.body)
+	}
+	if len(raw) != 4 {
+		t.Errorf("request body has %d fields, want 4: %s", len(raw), captured.body)
 	}
 
 	var got struct {
@@ -123,7 +125,6 @@ func TestNotifyHubRequestFormat(t *testing.T) {
 		Content  string         `json:"content"`
 		Severity string         `json:"severity"`
 		Metadata map[string]any `json:"metadata"`
-		Channels []string       `json:"channels"`
 	}
 	if err := json.Unmarshal(captured.body, &got); err != nil {
 		t.Fatalf("unmarshal request body: %v", err)
@@ -133,9 +134,6 @@ func TestNotifyHubRequestFormat(t *testing.T) {
 	}
 	if got.Severity != "critical" {
 		t.Errorf("severity = %q, want critical", got.Severity)
-	}
-	if !reflect.DeepEqual(got.Channels, []string{"ops-mail", "ops-webhook"}) {
-		t.Errorf("channels = %v, want [ops-mail ops-webhook]", got.Channels)
 	}
 	for _, want := range []string{
 		"task-1", "backup", "shell",
@@ -177,7 +175,7 @@ func TestNotifyHubSeverityAndTruncation(t *testing.T) {
 		{event: "unknown_event", want: "warning"},
 	}
 	for _, tc := range severityCases {
-		n := buildNotifyHubNotification(Payload{Event: tc.event}, []string{"ops-mail"})
+		n := buildNotifyHubNotification(Payload{Event: tc.event})
 		if n.Severity != tc.want {
 			t.Errorf("event %q severity = %q, want %q", tc.event, n.Severity, tc.want)
 		}
@@ -200,7 +198,7 @@ func TestNotifyHubSeverityAndTruncation(t *testing.T) {
 		},
 		LogTail: strings.Repeat("日", 100001),
 	}
-	n := buildNotifyHubNotification(longPayload, []string{"ops-mail"})
+	n := buildNotifyHubNotification(longPayload)
 	if got := utf8.RuneCountInString(n.Title); got != 200 {
 		t.Errorf("title rune count = %d, want 200", got)
 	}
@@ -223,11 +221,11 @@ func TestNotifyHubSeverityAndTruncation(t *testing.T) {
 		t.Errorf("metadata misfire = %#v, want true", n.Metadata["misfire"])
 	}
 
-	short := buildNotifyHubNotification(Payload{Event: "run_failed", LogTail: "line1\nline2"}, []string{"ops-mail"})
+	short := buildNotifyHubNotification(Payload{Event: "run_failed", LogTail: "line1\nline2"})
 	if !strings.Contains(short.Content, "\nlog tail:\nline1\nline2") {
 		t.Errorf("content missing appended log tail: %q", short.Content)
 	}
-	noTail := buildNotifyHubNotification(Payload{Event: "run_failed"}, []string{"ops-mail"})
+	noTail := buildNotifyHubNotification(Payload{Event: "run_failed"})
 	if strings.Contains(noTail.Content, "log tail:") {
 		t.Errorf("content unexpectedly has log tail: %q", noTail.Content)
 	}
@@ -247,6 +245,7 @@ func TestNotifyHubResponseHandling(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "201 success", status: http.StatusCreated, body: `{"status":"success"}`, wantErr: false},
+		{name: "201 skipped", status: http.StatusCreated, body: `{"status":"skipped"}`, wantErr: false},
 		{name: "201 partial", status: http.StatusCreated, body: `{"status":"partial"}`, wantErr: true},
 		{name: "201 failed", status: http.StatusCreated, body: `{"status":"failed"}`, wantErr: true},
 		{name: "201 processing", status: http.StatusCreated, body: `{"status":"processing"}`, wantErr: true},
@@ -275,10 +274,9 @@ func TestNotifyHubResponseHandling(t *testing.T) {
 
 			d := New(config.Config{}, nil, nil)
 			cfg := NotifyHubConfig{
-				BaseURL:  server.URL,
-				SendKey:  "nh_send_test",
-				Channels: []string{"ops-mail"},
-				Timeout:  2 * time.Second,
+				BaseURL: server.URL,
+				SendKey: "nh_send_test",
+				Timeout: 2 * time.Second,
 			}
 			err := d.deliverNotifyHub(context.Background(), Payload{
 				Event: "run_failed",
@@ -321,10 +319,9 @@ func TestNotifyHubErrorsDoNotLeakSecretsOrResponseBody(t *testing.T) {
 				Event: "run_failed",
 				Run:   RunInfo{ID: "run-1", Status: "failed"},
 			}, NotifyHubConfig{
-				BaseURL:  server.URL,
-				SendKey:  "nh_send_test",
-				Channels: []string{"ops-mail"},
-				Timeout:  2 * time.Second,
+				BaseURL: server.URL,
+				SendKey: "nh_send_test",
+				Timeout: 2 * time.Second,
 			})
 			if err == nil {
 				t.Fatal("deliverNotifyHub() error = nil, want error")
@@ -337,6 +334,46 @@ func TestNotifyHubErrorsDoNotLeakSecretsOrResponseBody(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), "nh_send_test") {
 				t.Errorf("error leaked send key: %v", err)
+			}
+		})
+	}
+}
+
+func TestNotifyHubRouteErrorCodeIsSanitized(t *testing.T) {
+	cases := []struct {
+		code string
+	}{
+		{code: "route_not_configured"},
+		{code: "route_unavailable"},
+		{code: "route_disabled"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.code, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"code":"` + tc.code + `","message":"secret route detail nh_send_test"}}`))
+			}))
+			defer server.Close()
+
+			d := New(config.Config{}, nil, nil)
+			err := d.deliverNotifyHub(context.Background(), Payload{
+				Event: "run_failed",
+				Run:   RunInfo{ID: "run-1", Status: "failed"},
+			}, NotifyHubConfig{
+				BaseURL: server.URL,
+				SendKey: "nh_send_test",
+				Timeout: 2 * time.Second,
+			})
+			if err == nil {
+				t.Fatal("deliverNotifyHub() error = nil, want error")
+			}
+			if !strings.Contains(err.Error(), tc.code) || !strings.Contains(err.Error(), "HTTP 403") {
+				t.Fatalf("error = %v, want route code and HTTP 403", err)
+			}
+			for _, leaked := range []string{"secret route detail", "nh_send_test"} {
+				if strings.Contains(err.Error(), leaked) {
+					t.Fatalf("error leaked %q: %v", leaked, err)
+				}
 			}
 		})
 	}
@@ -369,10 +406,9 @@ func TestNotifyHubRetriesAndRetryAfter(t *testing.T) {
 
 		d := New(config.Config{}, nil, nil)
 		cfg := NotifyHubConfig{
-			BaseURL:  server.URL,
-			SendKey:  "nh_send_test",
-			Channels: []string{"ops-mail"},
-			Timeout:  2 * time.Second,
+			BaseURL: server.URL,
+			SendKey: "nh_send_test",
+			Timeout: 2 * time.Second,
 		}
 		err := d.deliverNotifyHub(context.Background(), Payload{
 			Event: "run_failed",
@@ -436,10 +472,9 @@ func TestNotifyHubRedirectNotFollowed(t *testing.T) {
 
 	d := New(config.Config{}, nil, nil)
 	cfg := NotifyHubConfig{
-		BaseURL:  source.URL,
-		SendKey:  "nh_send_test",
-		Channels: []string{"ops-mail"},
-		Timeout:  2 * time.Second,
+		BaseURL: source.URL,
+		SendKey: "nh_send_test",
+		Timeout: 2 * time.Second,
 	}
 	if err := d.deliverNotifyHub(context.Background(), Payload{
 		Event: "run_failed",
@@ -458,14 +493,11 @@ func TestNotifyHubRedirectNotFollowed(t *testing.T) {
 
 func TestConfigureNotifyHubCopiesAndDefaults(t *testing.T) {
 	d := New(config.Config{}, nil, nil)
-	channels := []string{"ops-mail"}
 	cfg := &NotifyHubConfig{
-		BaseURL:  "https://notify.example",
-		SendKey:  "nh_send_test",
-		Channels: channels,
+		BaseURL: "https://notify.example",
+		SendKey: "nh_send_test",
 	}
 	d.ConfigureNotifyHub(cfg)
-	channels[0] = "mutated"
 	cfg.BaseURL = "https://mutated.example"
 
 	stored := d.notifyHub.Load()
@@ -474,9 +506,6 @@ func TestConfigureNotifyHubCopiesAndDefaults(t *testing.T) {
 	}
 	if stored.BaseURL != "https://notify.example" {
 		t.Errorf("stored BaseURL = %q, want original value", stored.BaseURL)
-	}
-	if !reflect.DeepEqual(stored.Channels, []string{"ops-mail"}) {
-		t.Errorf("stored Channels = %v, want [ops-mail]", stored.Channels)
 	}
 	if stored.Timeout != 25*time.Second {
 		t.Errorf("stored Timeout = %v, want 25s", stored.Timeout)
@@ -517,10 +546,9 @@ func TestNotifyHubRuntimeEnableAndBothTargets(t *testing.T) {
 		defer server.Close()
 
 		d.ConfigureNotifyHub(&NotifyHubConfig{
-			BaseURL:  server.URL,
-			SendKey:  "nh_send_test",
-			Channels: []string{"ops-mail"},
-			Timeout:  2 * time.Second,
+			BaseURL: server.URL,
+			SendKey: "nh_send_test",
+			Timeout: 2 * time.Second,
 		})
 		if !d.Enabled() {
 			t.Fatal("dispatcher with notify-hub config should be enabled")
@@ -574,10 +602,9 @@ func TestNotifyHubRuntimeEnableAndBothTargets(t *testing.T) {
 			AlertTimeout:       2 * time.Second,
 		}, nil, nil)
 		d.ConfigureNotifyHub(&NotifyHubConfig{
-			BaseURL:  notify.URL,
-			SendKey:  "nh_send_test",
-			Channels: []string{"ops-mail"},
-			Timeout:  2 * time.Second,
+			BaseURL: notify.URL,
+			SendKey: "nh_send_test",
+			Timeout: 2 * time.Second,
 		})
 		if !d.Enabled() {
 			t.Fatal("dispatcher with both targets should be enabled")
@@ -613,7 +640,7 @@ func TestListNotifyHubChannels(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests <- captured{method: r.Method, path: r.URL.Path, key: r.Header.Get("X-API-Key"), accept: r.Header.Get("Accept")}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[{"id":"ch-1","name":"ops-mail","type":"email"},{"id":"ch-2","name":"ops-webhook","type":"webhook"}]}`))
+		_, _ = w.Write([]byte(`{"items":[{"id":"ch-1","name":"ops-mail","type":"email","min_severity":"warning"},{"id":"ch-2","name":"ops-webhook","type":"webhook","min_severity":"info"}]}`))
 	}))
 	defer server.Close()
 
@@ -622,8 +649,8 @@ func TestListNotifyHubChannels(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []NotifyHubChannel{
-		{ID: "ch-1", Name: "ops-mail", Type: "email"},
-		{ID: "ch-2", Name: "ops-webhook", Type: "webhook"},
+		{ID: "ch-1", Name: "ops-mail", Type: "email", MinSeverity: "warning"},
+		{ID: "ch-2", Name: "ops-webhook", Type: "webhook", MinSeverity: "info"},
 	}
 	if !reflect.DeepEqual(channels, want) {
 		t.Fatalf("channels = %+v, want %+v", channels, want)
@@ -669,6 +696,8 @@ func TestListNotifyHubChannelsErrorsAreSanitized(t *testing.T) {
 		wantErrSub string
 	}{
 		{name: "http 401", status: http.StatusUnauthorized, body: `{"error":"bad key ` + secret + `"}`, wantErrSub: "HTTP 401"},
+		{name: "http 403 route code", status: http.StatusForbidden, body: `{"error":{"code":"route_not_configured","message":"` + secret + `"}}`, wantErrSub: "route_not_configured (HTTP 403)"},
+		{name: "http 403 unknown code", status: http.StatusForbidden, body: `{"error":{"code":"secret_` + secret + `"}}`, wantErrSub: "HTTP 403"},
 		{name: "invalid json", status: http.StatusOK, body: `not-json`, wantErrSub: "invalid response body"},
 		{name: "missing items", status: http.StatusOK, body: `{}`, wantErrSub: "invalid response body"},
 		{name: "null body", status: http.StatusOK, body: `null`, wantErrSub: "invalid response body"},

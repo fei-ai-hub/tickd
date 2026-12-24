@@ -543,7 +543,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
     {
       "target": "notify_hub",
       "status": "failed",
-      "error": "notify-hub returned status 401",
+      "error": "notify-hub returned HTTP 401",
       "updated_at": "2026-12-12T13:45:32Z"
     }
   ],
@@ -590,6 +590,34 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 - 运行中：请求取消，返回 `202`；最终状态为 `canceled`。
 - 已终态：返回 `409 conflict`。
 - 取消后不进入重试。
+
+## 告警设置接口
+
+告警设置仅管理员可访问（管理员 API Key，或管理员会话 + CSRF）；通用 Webhook 仍由 `TICKD_ALERT_WEBHOOK_*` 环境变量配置。notify-hub 的目标渠道及最低级别由发送密钥绑定的任务路由决定，tickd 不再保存或提交 `channels`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/settings/alerts` | 读取 notify-hub 告警设置（发送密钥脱敏为 `***`） |
+| PUT | `/api/v1/settings/alerts` | 校验、保存并立即应用 notify-hub 告警设置 |
+| GET | `/api/v1/settings/alerts/notify-hub/channels` | 使用已保存配置只读查询 notify-hub 当前路由可用渠道及 `min_severity` |
+
+设置对象与保存请求：
+
+```json
+{
+  "notify_hub": {
+    "enabled": true,
+    "url": "https://notify.pfei.online",
+    "timeout_seconds": 25,
+    "send_key": "***"
+  }
+}
+```
+
+- GET 响应额外包含 `updated_at`；未配置发送密钥时 `send_key` 为空字符串。
+- PUT 中 `send_key` 省略、为空或 `***` 保留已有密钥；提供非空且不是 `***` 的值表示替换。请求体不接受 `channels` 字段（返回 `400 invalid_request`）。
+- `enabled=true` 时 `url` 和发送密钥必填；`timeout_seconds` 范围 5~300，省略或 0 默认 25。
+- 渠道查询响应：`{"items":[{"id":"...","name":"...","type":"...","min_severity":"warning"}]}`。未保存地址或发送密钥返回 `400 invalid_request`；上游失败返回 `502 upstream_error`，消息仅包含脱敏分类/状态码或路由错误码（`route_not_configured`、`route_unavailable`、`route_disabled`），不包含发送密钥、地址或响应体。
 
 ## 系统接口
 

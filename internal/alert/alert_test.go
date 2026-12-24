@@ -226,10 +226,9 @@ func TestAlertDeliveryMetricsPerTarget(t *testing.T) {
 		AlertTimeout:    2 * time.Second,
 	}, nil, m)
 	d.ConfigureNotifyHub(&NotifyHubConfig{
-		BaseURL:  notify.URL,
-		SendKey:  "nh_send_test",
-		Channels: []string{"ops-mail"},
-		Timeout:  2 * time.Second,
+		BaseURL: notify.URL,
+		SendKey: "nh_send_test",
+		Timeout: 2 * time.Second,
 	})
 	d.deliver(context.Background(), Payload{
 		Event: "run_failed",
@@ -252,10 +251,9 @@ func TestQueueDropMetricsPerEnabledTarget(t *testing.T) {
 		AlertTimeout:    time.Second,
 	}, nil, m)
 	d.ConfigureNotifyHub(&NotifyHubConfig{
-		BaseURL:  "http://example.invalid",
-		SendKey:  "nh_send_test",
-		Channels: []string{"ops-mail"},
-		Timeout:  time.Second,
+		BaseURL: "http://example.invalid",
+		SendKey: "nh_send_test",
+		Timeout: time.Second,
 	})
 	for i := 0; i < queueSize; i++ {
 		if !d.Enqueue(Payload{Run: RunInfo{ID: strconv.Itoa(i)}}) {

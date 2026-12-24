@@ -214,53 +214,20 @@ tbody tr:hover { background: #fafcff; }
 .alert-settings-panel { max-width: 760px; }
 .field-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 5px; }
 .field .field-head label { margin-bottom: 0; }
-.multi-select { position: relative; }
-.multi-select-toggle {
-  width: 100%;
-  min-height: 40px;
+.field-label { display: block; font-size: 13px; font-weight: 600; }
+.alert-channel-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.alert-channel-item {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 9px 11px;
-  text-align: left;
-  background: #fff;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
+  background: #fafbfc;
 }
-.multi-select-toggle:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(34, 87, 217, .12); }
-.multi-select-toggle span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.multi-select-caret { flex: none; color: var(--muted); }
-.multi-select-dropdown {
-  position: absolute;
-  z-index: 20;
-  left: 0;
-  right: 0;
-  top: calc(100% + 4px);
-  max-height: 260px;
-  overflow: auto;
-  padding: 6px;
-  background: #fff;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  box-shadow: var(--shadow);
-}
-.multi-select-options { display: flex; flex-direction: column; gap: 2px; }
-.field .multi-select-option {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  margin: 0;
-  padding: 7px 8px;
-  border-radius: 6px;
-  cursor: pointer;
-  font-weight: 500;
-}
-.multi-select-option:hover { background: #f2f4f7; }
-.field .multi-select-option input { width: auto; margin-top: 2px; flex: none; }
-.multi-select-option-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.multi-select-option-meta { color: var(--muted); font-size: 11px; font-weight: 400; overflow-wrap: anywhere; }
-.multi-select-empty { margin: 0; padding: 10px; color: var(--muted); font-size: 13px; }
+.alert-channel-name { font-weight: 600; }
+.alert-channel-meta { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .checkin-help.error-text { color: var(--danger); }
 
 /* Status + meta */
