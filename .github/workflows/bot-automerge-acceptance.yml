@@ -1,0 +1,69 @@
+name: bot-automerge-acceptance
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  create-bot-test-pr:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'test/bot-automerge-acceptance'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Create review bot token
+        id: app-token
+        uses: actions/create-github-app-token@v3.5.0
+        with:
+          app-id: ${{ secrets.REVIEW_BOT_APP_ID }}
+          private-key: ${{ secrets.REVIEW_BOT_PRIVATE_KEY }}
+          owner: fei-ai-hub
+          repositories: tickd
+
+      - name: Create or clean up bot acceptance PR
+        env:
+          APP_GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
+          BOT_LOGIN: ${{ steps.app-token.outputs.app-slug }}[bot]
+        run: |
+          set -euo pipefail
+          FILE="docs/bot-automerge-acceptance.md"
+          open_existing=$(GH_TOKEN="$APP_GH_TOKEN" gh pr list --repo "$GITHUB_REPOSITORY" --state open --json headRefName --jq '[.[] | select(.headRefName | startswith("bot/automerge-test-"))] | length')
+          if [ "$open_existing" != "0" ]; then
+            echo "open bot acceptance PR already exists; skipping"
+            exit 0
+          fi
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          if gh api "repos/$GITHUB_REPOSITORY/contents/$FILE?ref=main" >/dev/null 2>&1; then
+            action="remove"
+            title="docs: remove bot auto-merge acceptance marker"
+            branch="bot/automerge-test-cleanup-$(date +%s)"
+          else
+            action="add"
+            title="docs: add bot auto-merge acceptance marker"
+            branch="bot/automerge-test-add-$(date +%s)"
+          fi
+          GH_TOKEN="$APP_GH_TOKEN" gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$branch" -f sha="$main_sha" >/dev/null
+          if [ "$action" = "add" ]; then
+            content_b64=$(printf '%s\n' "Temporary file for bot auto-merge acceptance test." | base64 -w0)
+            GH_TOKEN="$APP_GH_TOKEN" gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/$FILE" \
+              -f message="$title" -f content="$content_b64" -f branch="$branch" >/dev/null
+          else
+            file_sha=$(gh api "repos/$GITHUB_REPOSITORY/contents/$FILE?ref=main" --jq '.sha')
+            GH_TOKEN="$APP_GH_TOKEN" gh api -X DELETE "repos/$GITHUB_REPOSITORY/contents/$FILE" \
+              -f message="$title" -f sha="$file_sha" -f branch="$branch" >/dev/null
+          fi
+          pr_url=$(GH_TOKEN="$APP_GH_TOKEN" gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base main \
+            --head "$branch" \
+            --title "$title" \
+            --body "Automated acceptance test PR created by $BOT_LOGIN. Temporary file operation for bot auto-merge validation; expected to be auto-merged after PR CI and main CI pass.")
+          gh api -X POST "repos/$GITHUB_REPOSITORY/labels" -f name=automerge -f color=0e8a16 -f description="Controlled bot auto-merge" >/dev/null 2>&1 || true
+          gh pr edit "$pr_url" --repo "$GITHUB_REPOSITORY" --add-label automerge >/dev/null
+          echo "created $action PR: $pr_url"
