@@ -106,6 +106,119 @@ func TestRunnerMaybeAlertHonorsTaskAlertSetting(t *testing.T) {
 	}
 }
 
+func TestRunnerSendsSuccessAlertOnlyWhenConfigured(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var webhookCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webhookCalls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	r, st, clk := newRunnerTest(t)
+	d := alert.New(config.Config{
+		AlertWebhookURL: server.URL,
+		AlertTimeout:    2 * time.Second,
+	}, r.logger, nil)
+	d.Start(ctx)
+	r.alerts = d
+
+	outcomes := make(chan alert.Outcome, 4)
+	d.SetResultHandler(func(outcome alert.Outcome) {
+		now := r.clock.Now().UTC()
+		deliveries := make([]model.RunAlertDelivery, 0, len(outcome.Results))
+		for _, result := range outcome.Results {
+			deliveries = append(deliveries, model.RunAlertDelivery{
+				RunID:     outcome.Payload.Run.ID,
+				Target:    result.Target,
+				Status:    model.AlertDeliveryStatus(result.Status),
+				Error:     result.Error,
+				UpdatedAt: now,
+			})
+		}
+		_ = st.RecordRunAlertOutcome(context.Background(), outcome.Payload.Run.ID, outcome.Reason, deliveries)
+		outcomes <- outcome
+	})
+
+	successTask := runnerTask(t, "true", 1, 5)
+	successTask.AlertOnSuccess = true
+	if err := st.CreateTask(ctx, successTask); err != nil {
+		t.Fatal(err)
+	}
+	successRun := claimNewRun(t, st, successTask, clk.T)
+	r.execute(successRun)
+
+	select {
+	case outcome := <-outcomes:
+		if outcome.Payload.Event != "run_succeeded" {
+			t.Fatalf("outcome event = %q, want run_succeeded", outcome.Payload.Event)
+		}
+		if outcome.Payload.Run.ID != successRun.ID || outcome.Payload.Run.Status != string(model.RunSucceeded) {
+			t.Fatalf("outcome run = %+v, want succeeded run %s", outcome.Payload.Run, successRun.ID)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for success alert outcome")
+	}
+	if calls := webhookCalls.Load(); calls != 1 {
+		t.Fatalf("webhook calls for success alert task = %d, want 1", calls)
+	}
+	got, err := st.GetRun(ctx, successRun.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.RunSucceeded || got.AlertStatus != model.AlertStatusSent {
+		t.Fatalf("success run = status %q alert %q, want succeeded/sent", got.Status, got.AlertStatus)
+	}
+
+	// Default tasks do not notify on success.
+	defaultTask := runnerTask(t, "true", 1, 5)
+	if err := st.CreateTask(ctx, defaultTask); err != nil {
+		t.Fatal(err)
+	}
+	defaultRun := claimNewRun(t, st, defaultTask, clk.T)
+	r.maybeAlert(defaultRun, model.RunSucceeded, executor.Result{}, store.RunFinish{DurationMS: 1}, "")
+	if got, err := st.GetRun(ctx, defaultRun.ID); err != nil || got.AlertStatus != model.AlertStatusNone {
+		t.Fatalf("default success run alert = %q err=%v, want empty", got.AlertStatus, err)
+	}
+	if calls := webhookCalls.Load(); calls != 1 {
+		t.Fatalf("webhook calls after default success = %d, want 1", calls)
+	}
+
+	// Legacy snapshots without alert_on_success do not notify on success.
+	legacyTask := runnerTask(t, "true", 1, 5)
+	if err := st.CreateTask(ctx, legacyTask); err != nil {
+		t.Fatal(err)
+	}
+	legacyRun := claimNewRun(t, st, legacyTask, clk.T)
+	legacyRun.ConfigSnapshot = []byte(`{"task_id":"` + legacyTask.ID + `","task_name":"legacy","task_type":"shell","alert_enabled":true}`)
+	r.maybeAlert(legacyRun, model.RunSucceeded, executor.Result{}, store.RunFinish{DurationMS: 1}, "")
+	if got, err := st.GetRun(ctx, legacyRun.ID); err != nil || got.AlertStatus != model.AlertStatusNone {
+		t.Fatalf("legacy success run alert = %q err=%v, want empty", got.AlertStatus, err)
+	}
+
+	// Success alerts still honor the master alert_enabled switch.
+	masterOffTask := runnerTask(t, "true", 1, 5)
+	masterOffTask.AlertEnabled = false
+	masterOffTask.AlertOnSuccess = true
+	if err := st.CreateTask(ctx, masterOffTask); err != nil {
+		t.Fatal(err)
+	}
+	masterOffRun := claimNewRun(t, st, masterOffTask, clk.T)
+	r.maybeAlert(masterOffRun, model.RunSucceeded, executor.Result{}, store.RunFinish{DurationMS: 1}, "")
+	got, err = st.GetRun(ctx, masterOffRun.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.AlertStatus != model.AlertStatusDisabled {
+		t.Fatalf("master-off success run alert = %q, want disabled", got.AlertStatus)
+	}
+	if calls := webhookCalls.Load(); calls != 1 {
+		t.Fatalf("webhook calls after master-off success = %d, want 1", calls)
+	}
+}
+
 func TestRunnerAlertsOnlyAfterRetriesExhausted(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -30,6 +30,38 @@ func TestTaskAlertEnabledRoundTrip(t *testing.T) {
 	}
 }
 
+func TestTaskAlertOnSuccessRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	task := newTestTask(t, now.Add(time.Minute))
+	if task.AlertOnSuccess {
+		t.Fatal("new test task AlertOnSuccess = true, want false")
+	}
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetTask(ctx, task.ID)
+	if err != nil || got.AlertOnSuccess {
+		t.Fatalf("got=%+v err=%v", got, err)
+	}
+	got.AlertOnSuccess = true
+	if err := st.UpdateTask(ctx, got, got.Revision, got.NextRunAt, "", now); err != nil {
+		t.Fatal(err)
+	}
+	again, err := st.GetTask(ctx, task.ID)
+	if err != nil || !again.AlertOnSuccess {
+		t.Fatalf("again=%+v err=%v", again, err)
+	}
+	page, err := st.ListTasks(ctx, TaskFilter{Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || !page.Items[0].AlertOnSuccess {
+		t.Fatalf("list tasks = %+v, want alert_on_success true", page.Items)
+	}
+}
+
 func TestListTasksIncludesAlertEnabled(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
@@ -107,6 +139,13 @@ func TestTaskAlertMigrationSchema(t *testing.T) {
 	}
 	if !alertCol.notNull || !alertCol.defaultValue.Valid || alertCol.defaultValue.String != "1" {
 		t.Fatalf("tasks.alert_enabled = %+v", alertCol)
+	}
+	successCol, ok := taskCols["alert_on_success"]
+	if !ok {
+		t.Fatal("tasks.alert_on_success column missing")
+	}
+	if !successCol.notNull || !successCol.defaultValue.Valid || successCol.defaultValue.String != "0" {
+		t.Fatalf("tasks.alert_on_success = %+v", successCol)
 	}
 
 	runCols := tableColumns(t, st, "task_runs")

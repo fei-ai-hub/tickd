@@ -134,6 +134,9 @@ func (s *Service) buildTask(input CreateTaskInput, now time.Time) (*model.Task, 
 	if input.AlertEnabled != nil {
 		task.AlertEnabled = *input.AlertEnabled
 	}
+	if input.AlertOnSuccess != nil {
+		task.AlertOnSuccess = *input.AlertOnSuccess
+	}
 	if task.RunAt != nil {
 		t := task.RunAt.UTC()
 		task.RunAt = &t
@@ -216,6 +219,9 @@ func (s *Service) UpdateTask(ctx context.Context, id string, input UpdateTaskInp
 	}
 	if input.AlertEnabled != nil {
 		updated.AlertEnabled = *input.AlertEnabled
+	}
+	if input.AlertOnSuccess != nil {
+		updated.AlertOnSuccess = *input.AlertOnSuccess
 	}
 	if input.GroupIDSet {
 		groupID := normalizeGroupID(input.GroupID)

@@ -11,7 +11,7 @@
 - 镜像内置 Python 3 和 git，可直接调度 Python 脚本和需要拉取仓库的任务
 - `checkins/` 目录附带可由 tickd 调度的网站每日签到脚本（V2EX、NodeSeek）
 - 内置同源 Web 管理界面：任务创建/编辑/暂停/触发、任务组管理与按组筛选、运行列表、日志查看、取消和告警设置
-- 任务级「失败/中断时发送告警」开关（默认开启）；运行列表「告警」列展示汇总状态，运行详情展示 Webhook / notify-hub 逐目标投递结果
+- 任务级「失败/中断时发送告警」与「成功时也发送通知」开关（前者默认开启，后者默认关闭）；运行列表「告警」列展示汇总状态，运行详情展示 Webhook / notify-hub 逐目标投递结果
 - 调度方式：5 字段 cron、固定间隔、一次性
 - 任务时区、misfire（错过触发）策略
 - 全局 worker 池、任务级并发策略、队列上限
@@ -179,7 +179,8 @@ curl -s -X POST "$TICKD_API/api/v1/tasks" \
     "retry_backoff_seconds": 10,
     "concurrency_policy": "forbid",
     "misfire_policy": "skip",
-    "alert_enabled": true
+    "alert_enabled": true,
+    "alert_on_success": false
   }'
 ```
 
@@ -241,7 +242,7 @@ HTTP 任务示例：
 
 API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权。管理员密钥拥有全部权限；可选的运维密钥只能读、触发和取消，不能创建或修改任务，也不能创建、修改或删除任务组（只能读取任务组并按组筛选任务）。Web UI 使用独立的用户名/密码登录，服务端签发 `HttpOnly` 会话 Cookie，写操作额外校验 CSRF token；API Key 不会出现在浏览器中。
 
-任务创建和 `PATCH /api/v1/tasks/{id}` 支持可选字段 `alert_enabled`（布尔，默认 `true`），任务对象（列表与详情）始终返回该字段；修改后只影响后续新运行的快照，已有/在途运行沿用其生成时的开关（旧快照缺少该字段按开启处理）。运行列表和详情返回 `alert_status`（`""`/`disabled`/`unconfigured`/`pending`/`sent`/`partial`/`failed`/`dropped`），运行详情额外返回按固定顺序（`webhook`、`notify_hub`）排列的 `alert_deliveries` 数组（`target`/`status`/`error`/`updated_at`），列表不返回明细。
+任务创建和 `PATCH /api/v1/tasks/{id}` 支持可选字段 `alert_enabled`（布尔，默认 `true`）与 `alert_on_success`（布尔，默认 `false`），任务对象（列表与详情）始终返回这两个字段；`alert_enabled` 是告警总开关，关闭时失败/中断/成功通知均不发送；`alert_on_success` 仅在总开关开启时控制成功终态是否发送通知。修改后只影响后续新运行的快照，已有/在途运行沿用其生成时的开关（旧快照缺少 `alert_enabled` 按开启处理，缺少 `alert_on_success` 按关闭处理）。运行列表和详情返回 `alert_status`（`""`/`disabled`/`unconfigured`/`pending`/`sent`/`partial`/`failed`/`dropped`），运行详情额外返回按固定顺序（`webhook`、`notify_hub`）排列的 `alert_deliveries` 数组（`target`/`status`/`error`/`updated_at`），列表不返回明细。
 
 任务对象始终返回 `group_id` 和 `group_name`（未分组为 `null` 和 `""`）；创建和 `PATCH /api/v1/tasks/{id}` 支持可选 `group_id`（PATCH 省略保持不变，`null` 或空字符串解除分组，非空值必须指向已存在的任务组），任务列表支持 `group_id=<任务组 ID>` 或 `group_id=none` 筛选。任务组写接口仅管理员可用，运维可读取任务组和任务分组字段。
 
@@ -298,15 +299,15 @@ tickd 可以选择启用原生 notify-hub 告警，与现有环境变量配置�
 - 留空发送密钥或提交 `***` 表示保留已保存的密钥；输入新密钥表示替换。启用 notify-hub 时至少需要一个已保存或新提交的发送密钥。
 - 非 loopback 的 HTTP 基础地址默认拒绝，需显式设置 `TICKD_ALERT_ALLOW_INSECURE_HTTP=true`；基础地址不能包含 userinfo、查询串或 fragment。
 - 生产环境推荐把主密钥放入权限 600 的文件或 Docker Secret，并设置 `TICKD_SECRET_KEY_FILE=/run/secrets/tickd_secret_key`（与 `TICKD_SECRET_KEY` 二选一）。主密钥不要与数据库备份放在一起；丢失主密钥后无法解密已保存的发送密钥，需要重新录入。
-- tickd 向 notify-hub 发送告警时只提交 `title`、`content`、`severity` 和 `metadata`，不提交 `channels`；`run_failed` 使用 `critical`，`run_interrupted` 及其他事件使用 `warning`。目标渠道按 notify-hub 任务路由和 `min_severity` 过滤；全部渠道被跳过时 notify-hub 返回 `201` 且 `status=skipped`，tickd 将其视为已按路由策略处理成功，不会重试。
+- tickd 向 notify-hub 发送告警时只提交 `title`、`content`、`severity` 和 `metadata`，不提交 `channels`；`run_failed` 使用 `critical`，`run_succeeded` 使用 `info`，`run_interrupted` 及其他事件使用 `warning`。目标渠道按 notify-hub 任务路由和 `min_severity` 过滤；全部渠道被跳过时 notify-hub 返回 `201` 且 `status=skipped`，tickd 将其视为已按路由策略处理成功，不会重试。
 - 渠道只读列表由 tickd 后端使用已保存并解密的发送密钥请求 notify-hub `GET /api/v1/send/channels` 获取，不把发送密钥返回浏览器；列表请求最多等待 25 秒（低于 HTTP 写超时；实际告警投递仍使用保存的超时）。返回项包含 `id`、`name`、`type` 和 `min_severity`；如果发送密钥未绑定或绑定的路由不可用/已禁用，notify-hub 返回 `403`，页面显示脱敏的路由错误码（如 `route_not_configured`）。查询失败时只读列表会清空并提示错误，不会保留过期渠道。
 - 升级兼容：旧数据库 `alert_settings.notify_hub_channels` 列保留但不再读写，历史保存的渠道选择不参与投递；升级后渠道以 notify-hub 任务路由为准。
 - 告警设置 API 仅管理员可访问：`GET /api/v1/settings/alerts` 读取设置，`PUT /api/v1/settings/alerts` 保存设置（字段仅 `enabled`/`url`/`timeout_seconds`/`send_key`，不再接受 `channels`），`GET /api/v1/settings/alerts/notify-hub/channels` 使用已保存的 notify-hub 地址和发送密钥只读拉取当前路由可用渠道（未保存配置返回 400，上游失败返回 502 `upstream_error`）；运维角色和未认证请求会被拒绝。
 
 ## 任务告警开关与运行告警状态
 
-- 任务表单提供「失败/中断时发送告警」复选框，默认勾选；编辑任务时按当前值回显，任务详情显示告警开关状态。只有重试次数耗尽仍未成功（或没有后续重试的终态）时才发送告警；中间失败和已排入自动恢复重试的中断运行不告警，等待重试链最终终态时发送对应事件（失败/超时为 `run_failed`，中断为 `run_interrupted`）。关闭开关后，该任务运行最终失败（`failed`/`timed_out`）或中断时不再触发告警；`interrupted` 告警仍同时受全局 `TICKD_ALERT_ON_INTERRUPTED` 约束。
-- API 字段为 `alert_enabled`（创建省略默认 `true`，任务列表/详情始终返回，`PATCH` 可修改）；Checkin 生成的任务同样默认开启。修改只影响之后新建的运行，已排队/运行中的运行沿用原快照。
+- 任务表单提供「失败/中断时发送告警」和「成功时也发送通知」两个复选框。「失败/中断时发送告警」对应 `alert_enabled`（默认勾选）并作为告警总开关，关闭时后者置灰且不发送任何通知；「成功时也发送通知」对应 `alert_on_success`（默认不勾选），仅在总开关开启时让最终成功运行发送 `run_succeeded` 通知。编辑任务时按当前值回显，任务详情显示告警开关与成功通知状态。只有重试次数耗尽仍未成功的终态（失败/超时为 `run_failed`，中断为 `run_interrupted`）或最终成功终态（`run_succeeded`）才触发通知；中间失败和已排入自动恢复重试的中断运行不告警，等待重试链最终终态时发送对应事件。关闭总开关后，该任务最终失败、超时或中断不再触发告警；`interrupted` 告警仍同时受全局 `TICKD_ALERT_ON_INTERRUPTED` 约束。
+- API 字段为 `alert_enabled`（创建省略默认 `true`）和 `alert_on_success`（创建省略默认 `false`），任务列表/详情始终返回，`PATCH` 可修改；Checkin 生成的任务沿用相同默认值。修改只影响之后新建的运行，已排队/运行中的运行沿用原快照；旧快照缺少 `alert_on_success` 时按不发送成功通知处理。
 - 运行列表在「状态」列后增加「告警」列，显示每次运行的汇总告警状态：空值显示 `—`，`disabled` 已关闭、`unconfigured` 未配置告警、`pending` 发送中、`sent` 已发送、`partial` 部分失败、`failed` 发送失败、`dropped` 队列已满丢弃。
 - 运行详情显示「告警发送情况」，按目标列出 `webhook` / `notify_hub` 的投递结果（`success` 已发送、`failed` 发送失败、`dropped` 已丢弃）及失败错误；无目标明细时说明已关闭、未配置告警或队列丢弃。切换运行或登出时清空该区块，避免残留上一运行内容。
 - 告警仍为异步、非阻塞、有界重试，不改变运行状态、日志和重试逻辑；任务开启告警但未配置任何启用目标时记录 `unconfigured`，不会入队。
@@ -423,4 +424,5 @@ node ui_test.mjs
 - `v0.9.0`：签到插件支持 `select`/`checkbox` 字段、`options` 和 `default`，NodeSeek 随机奖励改为下拉选择
 - `v0.10.0`：新增任务组（纯分组管理）：独立 `task_groups` 表与 `tasks.group_id` 单组归属、任务组 CRUD API、任务列表按组/未分组筛选及 Web UI 任务组管理与筛选
 - `v0.11.0`：适配 notify-hub v0.12 任务路由接口：告警请求不再提交 `channels`、接受 `skipped` 响应并保留路由错误码；移除 tickd 渠道选择与保存，告警设置页改为只读展示 notify-hub 当前路由可用渠道及 `min_severity`
+- `v0.12.0`：任务告警新增「成功时也发送通知」开关：API/数据库/运行快照新增 `alert_on_success`（默认关闭），成功终态可发送 `run_succeeded` 通知（notify-hub 使用 `info` 级别），并受任务告警总开关控制
 - DAG / 任务依赖：暂不排期，若后续确认将使用独立的工作流模型

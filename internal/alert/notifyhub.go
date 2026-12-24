@@ -123,6 +123,8 @@ func notifyHubSeverity(event string) string {
 	switch event {
 	case "run_failed":
 		return "critical"
+	case "run_succeeded":
+		return "info"
 	case "run_interrupted":
 		return "warning"
 	default:

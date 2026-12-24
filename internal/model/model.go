@@ -123,6 +123,7 @@ type Task struct {
 	Timezone            string
 	Enabled             bool
 	AlertEnabled        bool
+	AlertOnSuccess      bool
 	NextRunAt           *time.Time
 	MisfirePolicy       MisfirePolicy
 	ConcurrencyPolicy   ConcurrencyPolicy
@@ -151,6 +152,7 @@ type RunSnapshot struct {
 	Idempotent          bool              `json:"idempotent"`
 	ConcurrencyPolicy   ConcurrencyPolicy `json:"concurrency_policy"`
 	AlertEnabled        *bool             `json:"alert_enabled,omitempty"`
+	AlertOnSuccess      *bool             `json:"alert_on_success,omitempty"`
 }
 
 // TaskRun is one attempt to execute a task.

@@ -13,7 +13,7 @@
 ## 0. 摘要
 
 - **定位**：单机自托管的定时任务服务，API 优先，内置同源 Web 管理界面。
-- **能力**：Shell / HTTP 任务，cron / interval / once 调度，超时、重试、并发控制、手动触发、取消、运行历史和日志，任务级告警开关与每次运行的告警状态/逐目标投递结果，任务组（纯分组管理）与按组筛选。
+- **能力**：Shell / HTTP 任务，cron / interval / once 调度，超时、重试、并发控制、手动触发、取消、运行历史和日志，任务级告警总开关与成功通知开关、每次运行的告警状态/逐目标投递结果，任务组（纯分组管理）与按组筛选。
 - **可靠性**：SQLite 作为持久队列，调度与执行解耦；重启后恢复队列，运行中崩溃默认标记为 `interrupted`，不自动重跑非幂等任务。
 - **运维**：单容器 Compose，SQLite + 本地日志，通用 Webhook 与经 Web UI/API 配置的 notify-hub 告警，Prometheus 指标。
 - **安全边界**：能创建 Shell 任务等同于容器内任意命令执行，API 必须限制在内网并妥善保管密钥；notify-hub 发送密钥使用主密钥以 AES-256-GCM 加密后存入 SQLite。
@@ -145,10 +145,10 @@ tickd 的目标是提供一个**单机自托管、API 优先**的定时任务执
 - 调度配置：cron / interval / once，时区，misfire 策略。
 - 执行配置：Shell 命令或 HTTP 请求参数。
 - 运行约束：超时、最大尝试次数、退避、并发策略、jitter。
-- 告警配置：`alert_enabled`（布尔，默认 `true`，表示失败/中断时是否发送告警）。
+- 告警配置：`alert_enabled`（布尔，默认 `true`，告警/通知总开关，关闭后不发送任何通知）与 `alert_on_success`（布尔，默认 `false`，总开关开启时是否对成功终态发送 `run_succeeded` 通知）。
 - 调度状态：`next_run_at`。
 
-任务配置在生成运行记录时做快照写入运行记录，快照包含 `alert_enabled`（JSON 字段 `alert_enabled`）；旧快照缺少该字段时按 `true` 处理。已排队和运行中的任务都不受后续编辑影响，修改任务告警开关只对之后新建的运行生效。
+任务配置在生成运行记录时做快照写入运行记录，快照包含 `alert_enabled` 与 `alert_on_success`（JSON 字段同名）；旧快照缺少 `alert_enabled` 时按 `true` 处理，缺少 `alert_on_success` 时按 `false` 处理。已排队和运行中的任务都不受后续编辑影响，修改任务告警开关只对之后新建的运行生效。
 
 **TaskGroup（任务组）**
 
@@ -237,9 +237,9 @@ for task in tasks:
 | 创建 cron 任务 | `next_run_at` = 当前时间之后的下一个 cron 点 |
 | 创建 interval 任务 | 首次执行在 `now + interval` |
 | 创建 once 任务 | `run_at` 必须大于当前时间，否则返回 422 |
-| 创建任务未指定告警开关 | `alert_enabled` 默认为 `true`；Checkin 生成任务同样默认开启 |
+| 创建任务未指定告警开关 | `alert_enabled` 默认为 `true`、`alert_on_success` 默认为 `false`；Checkin 生成任务同样沿用默认值 |
 | 修改调度 | 立即按新调度重算下一次，不补跑旧周期 |
-| 修改告警开关 | 更新 `alert_enabled`；不改变已生成/运行中运行的快照，后续新运行使用新值 |
+| 修改告警开关 | 更新 `alert_enabled` / `alert_on_success`；不改变已生成/运行中运行的快照，后续新运行使用新值 |
 | 创建任务未指定任务组 | 省略、`null` 或空字符串表示未分组；非空值必须指向已存在的任务组，否则返回 `400 invalid_request`（字段 `group_id`）；签到生成的新任务默认未分组 |
 | 修改任务组归属 | `PATCH` 省略表示不变，`null` 或空字符串解除分组，非空值必须指向已存在任务组；仅修改 `group_id` 不重算 `next_run_at`、不跳过排队运行，仍递增 `revision` 与 `updated_at` |
 | 重命名任务组 | 任务列表/详情通过关联查询立即显示新组名，无需更新任务行 |
@@ -285,7 +285,7 @@ running ─► interrupted    （进程崩溃，启动恢复时写入）
 
 | 状态 | 前台文案 | 含义 |
 |---|---|---|
-| `""` | — | 无告警事件（成功/取消/跳过等）、历史记录，或受 `TICKD_ALERT_ON_INTERRUPTED` 关闭的中断事件 |
+| `""` | — | 无告警事件（未开启成功通知的成功运行、取消、跳过等）、历史记录，或受 `TICKD_ALERT_ON_INTERRUPTED` 关闭的中断事件 |
 | `disabled` | 已关闭 | 告警事件对应的运行快照 `alert_enabled=false`，未入队 |
 | `unconfigured` | 未配置告警 | 任务开启告警，但触发时没有任何启用的告警目标 |
 | `pending` | 发送中 | 已进入告警队列，等待投递完成 |
@@ -471,9 +471,10 @@ Maintenance 每小时执行一次：
 触发条件：
 
 - 运行最终失败（`failed` / `timed_out` 且重试耗尽），事件名 `run_failed`。
+- 运行最终成功（`succeeded`），且运行快照 `alert_on_success=true`，事件名 `run_succeeded`；需要快照 `alert_enabled=true` 才实际入队，否则记录 `disabled`。`alert_on_success=false` 或旧快照缺少该字段时不产生告警事件。
 - 运行被标记为 `interrupted`，事件名 `run_interrupted`，同时受全局 `TICKD_ALERT_ON_INTERRUPTED`（默认开启）和任务开关约束。
 - 只有不再有后续重试的终态才发送告警：中间失败或已成功排入自动恢复重试的 `interrupted` 运行不发送告警，等待重试链最终终态时发送对应事件（`failed`/`timed_out` 为 `run_failed`，`interrupted` 为 `run_interrupted`）；重试因队列满或任务暂停/停用/删除等原因未能入队时按终态处理。已排队重试因 `forbid` 并发重叠延后执行，不丢弃告警；任务被暂停/停用后其排队重试按既有策略跳过，不补发告警。
-- 任务级 `alert_enabled` 默认 `true`；告警事件按运行快照中的 `alert_enabled` 判断，旧快照缺少该字段按 `true` 处理，修改任务开关不影响已生成/运行中的运行。关闭时事件不入队并记录 `disabled`。
+- 任务级 `alert_enabled` 默认 `true` 为总开关，`alert_on_success` 默认 `false`；告警事件按运行快照中的两个开关判断，旧快照缺少 `alert_enabled` 按 `true`、缺少 `alert_on_success` 按 `false` 处理，修改任务开关不影响已生成/运行中的运行。总开关关闭时告警事件不入队并记录 `disabled`。
 - v0.2 可选：任务连续失败 N 次。
 
 #### 投递协调
@@ -486,7 +487,7 @@ Maintenance 每小时执行一次：
 
 #### 触发、结果回写与状态映射
 
-- 触发入口统一为 `alert.Trigger(ctx, store, dispatcher, payload, taskAlertEnabled, logger)`，由 runner 的 `run_failed` 路径和 `Service.RecoverInterrupted` 的 `run_interrupted` 路径调用；`Service.RecoverInterrupted` 不再因当前未配置目标提前跳过，以确保关闭/未配置状态也能落库。
+- 触发入口统一为 `alert.Trigger(ctx, store, dispatcher, payload, taskAlertEnabled, logger)`，由 runner 的 `run_failed`、`run_succeeded` 路径和 `Service.RecoverInterrupted` 的 `run_interrupted` 路径调用；`Service.RecoverInterrupted` 不再因当前未配置目标提前跳过，以确保关闭/未配置状态也能落库。
 - `Trigger` 状态规则：任务关闭 → `SetRunAlertStatus(runID, "disabled")` 且不入队；任务开启但 `Dispatcher.Targets()` 为空 → `unconfigured` 且不入队；否则先写 `pending` 再 `Enqueue`。`Enqueue` 返回 `false` 时写 `dropped`（若此时已无目标则写 `unconfigured`）。状态写入失败只记录警告，不影响任务完成流程，告警仍尽力投递。
 - `Dispatcher` 提供 `Targets()`（按固定顺序 `webhook`、`notify_hub` 返回当前启用目标，nil Dispatcher 返回 nil）和 `SetResultHandler(ResultHandler)`（启动前设置，可线程安全读取/清空）。正常投递完成或队列满丢弃时调用一次回调，传入 `Outcome{Payload, Results, Reason}`；`Results` 为每个启用目标的 `TargetResult{Target, Status, Error}`，状态为 `success`/`failed`/`dropped`，错误文本不包含发送密钥、请求体或完整响应体。
 - `cmd/tickd/main.go` 在 `alerts.Start` 前调用 `alerts.SetResultHandler(svc.RecordAlertOutcome)`；`Service.RecordAlertOutcome` 将 `Outcome` 转为 `model.RunAlertDelivery` 并调用 `Store.RecordRunAlertOutcome`。
@@ -543,7 +544,7 @@ Maintenance 每小时执行一次：
 |---|---|
 | `title` | `[tickd] <task_name> <event>`，按 rune 截断到 200 字符 |
 | `content` | 任务与运行摘要（task id/name/type、run id、status、attempt、duration_ms、misfire、occurred_at，有值时包含 exit_code/http_status），日志尾部非空时追加 `log tail:` 与最多 4 KiB 日志尾部；按 rune 截断到 100000 字符 |
-| `severity` | `run_failed` → `critical`；`run_interrupted` → `warning`；其他事件 → `warning` |
+| `severity` | `run_failed` → `critical`；`run_succeeded` → `info`；`run_interrupted` → `warning`；其他事件 → `warning` |
 | `metadata` | JSON 对象：`source: "tickd"`、`event`、`occurred_at`、`task_id`、`task_name`、`task_type`、`run_id`、`status`、`attempt`、`duration_ms`、`misfire`，有值时包含 `exit_code`、`http_status`；不包含日志正文 |
 
 请求体不包含 `channels`；notify-hub v0.12 起发送密钥请求携带 `channels` 会返回 `400 invalid_request`，目标渠道和最低级别完全由发送密钥绑定的任务路由决定。
@@ -661,6 +662,8 @@ CREATE TABLE tasks (
     enabled                 INTEGER NOT NULL DEFAULT 1,
     alert_enabled           INTEGER NOT NULL DEFAULT 1
                             CHECK (alert_enabled IN (0, 1)),
+    alert_on_success        INTEGER NOT NULL DEFAULT 0
+                            CHECK (alert_on_success IN (0, 1)),
     next_run_at             INTEGER,
     misfire_policy          TEXT NOT NULL DEFAULT 'skip'
                             CHECK (misfire_policy IN ('skip', 'run_once')),
@@ -747,12 +750,12 @@ CREATE TABLE run_alert_deliveries (
 - `timeout_seconds` 在 1 到全局硬上限之间。
 - `max_attempts` 在 1~10 之间，退避上限 1 小时。
 - `config_json` 按任务类型做结构校验，未知字段拒绝（避免拼写错误被静默忽略）。
-- `config_snapshot_json` 保存生成运行记录时的完整运行快照，包括任务名称、类型、执行配置、超时、最大尝试次数、退避、幂等标记和 `alert_enabled`；旧快照缺少 `alert_enabled` 按 `true` 处理，敏感值只保留 `${ENV:NAME}` 引用。
+- `config_snapshot_json` 保存生成运行记录时的完整运行快照，包括任务名称、类型、执行配置、超时、最大尝试次数、退避、幂等标记、`alert_enabled` 和 `alert_on_success`；旧快照缺少 `alert_enabled` 按 `true` 处理、缺少 `alert_on_success` 按 `false` 处理，敏感值只保留 `${ENV:NAME}` 引用。
 - `revision` 每次任务写入递增；API 更新使用 revision + next_run_at 双 CAS，避免并发 PATCH 丢更新或把暂停任务重新启用。
 - `paused` 表示显式暂停；一次性任务执行完成后是 `enabled=0, paused=0`，显式暂停是 `enabled=0, paused=1`，两者不能混用。
 - `dispatch_when_disabled` 标记“计划耗尽后的最后一次运行”或手动运行；Dispatcher 允许这类运行在任务因计划耗尽而禁用时执行，但显式暂停仍会阻止非手动运行。
 - `alert_settings` 是单例表（`id = 1`，迁移 `007_alert_settings.sql`），无记录时返回默认关闭配置和 25 秒超时；`notify_hub_channels` 是历史遗留列，升级后不再读写，保存设置时保持数据库兼容不删除/不更新该列；`notify_hub_send_key` 只允许空字符串或 `enc:v1:` 密文，启动时校验非空密文必须能被当前主密钥解密。
-- 任务告警字段和明细表由迁移 `008_task_alerts.sql` 新增：`tasks.alert_enabled` 默认 `1`，已有任务迁移后保持开启；`task_runs.alert_status` 默认空字符串，取值为 `""`/`disabled`/`unconfigured`/`pending`/`sent`/`partial`/`failed`/`dropped`；`run_alert_deliveries` 以 `(run_id, target)` 为主键，`target` 固定为 `webhook`/`notify_hub`，`status` 为 `success`/`failed`/`dropped`，`error` 写库前截断到最多 1024 个字符，运行删除时 `ON DELETE CASCADE` 清理明细。
+- 任务告警字段和明细表由迁移 `008_task_alerts.sql` 新增：`tasks.alert_enabled` 默认 `1`，已有任务迁移后保持开启；`task_runs.alert_status` 默认空字符串，取值为 `""`/`disabled`/`unconfigured`/`pending`/`sent`/`partial`/`failed`/`dropped`；`run_alert_deliveries` 以 `(run_id, target)` 为主键，`target` 固定为 `webhook`/`notify_hub`，`status` 为 `success`/`failed`/`dropped`，`error` 写库前截断到最多 1024 个字符，运行删除时 `ON DELETE CASCADE` 清理明细。迁移 `010_task_success_alerts.sql` 新增 `tasks.alert_on_success INTEGER NOT NULL DEFAULT 0 CHECK (alert_on_success IN (0, 1))`，已有任务默认不发送成功通知。
 - 任务组由迁移 `009_task_groups.sql` 新增：`task_groups` 保存 `id`、`name`（精确匹配唯一索引 `ux_task_groups_name`）、`description`、`created_at`、`updated_at`；`tasks.group_id` 为可空外键，引用 `task_groups(id)` 并带 `ON DELETE SET NULL`，配合 `ix_tasks_group`（仅未删除任务）支持按组筛选。已有任务迁移后 `group_id` 为 `NULL`（未分组）。删除任务组时在单个事务中先将组内任务（含软删除任务，保持外键一致）的 `group_id` 置空再删除组记录；`task_count` 仅统计未删除任务。分组不写入 `task_runs.config_snapshot_json` 运行快照或运行记录，也不修改调度器查询。
 
 ## 8. API 设计
@@ -872,11 +875,12 @@ Web UI 使用独立的用户名/密码登录：
   "misfire_policy": "skip",
   "jitter_seconds": 0,
   "idempotent": false,
-  "alert_enabled": true
+  "alert_enabled": true,
+  "alert_on_success": false
 }
 ```
 
-创建成功返回 `201` 和任务对象，任务对象包含计算后的 `next_run_at`。任务对象（列表与详情）始终返回 `alert_enabled`；创建时省略默认为 `true`，PATCH 可修改，且只影响之后新建的运行快照。
+创建成功返回 `201` 和任务对象，任务对象包含计算后的 `next_run_at`。任务对象（列表与详情）始终返回 `alert_enabled` 与 `alert_on_success`；创建时分别默认为 `true` 和 `false`，`PATCH` 可修改，且只影响之后新建的运行快照。
 
 手动触发成功返回 `202` 和 `{ "run_id": "..." }`，使用当前任务配置快照。`forbid` 且任务正在运行返回 `409 conflict`；队列已满返回 `409 queue_full`。
 
@@ -944,7 +948,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 - **前端技术栈**：原生 ES2020 + HTML/CSS 单页应用，无框架、无运行时构建链；源码位于 `web/`，通过 `go:embed` 编入二进制。约束同源、嵌入式发布和上述安全属性。
 - **权限映射**：管理员登录后可创建、编辑、删除、暂停/恢复任务，管理任务组，并可访问「告警设置」页配置 notify-hub；运维登录后只能查看、手动触发、取消运行和读取日志，界面同时隐藏管理员操作、任务组管理入口与告警设置页。
 - **任务组管理与筛选**：任务页工具区新增任务组筛选下拉（「全部任务组」/「未分组」/各组名称），筛选状态保存在前端 state，切换后回到第 1 页并请求 `GET /tasks?group_id=...`；当前筛选的组被删除后重置为全部。任务表格在名称与类型之间新增「任务组」列，显示组名或「未分组」；任务详情 meta 显示所属任务组，组改名或任务改分组后在刷新时同步更新。管理员任务页显示「任务组管理」按钮，展开/收起管理面板，可创建、编辑（名称/描述）和删除任务组，删除确认提示组内 N 个任务将变为未分组且不会删除任务；删除当前筛选组后刷新分组与任务列表。任务新建/编辑表单新增「任务组」下拉（「未分组」+ 各组，未分组提交 `group_id: null`），编辑时回填当前值。运维角色仍可查看组列、使用筛选，但看不到管理面板与任务编辑写操作。组名/描述通过 `textContent`/`Option` 按纯文本渲染，不拼接 HTML。
-- **任务告警开关**：任务表单提供「失败/中断时发送告警」复选框（`#task-alert-enabled`），新建默认选中，编辑时按任务 `alert_enabled` 回填，提交时随任务请求发送；任务详情 meta 显示「告警: 开启/关闭」。
+- **任务告警开关**：任务表单提供「失败/中断时发送告警」复选框（`#task-alert-enabled`）和「成功时也发送通知」复选框（`#task-alert-on-success`），新建时前者默认选中、后者默认不选中且受总开关控制（总开关关闭时后者置灰），编辑时按任务 `alert_enabled`/`alert_on_success` 回填，提交时随任务请求发送；任务详情 meta 显示「告警: 开启/关闭」与「成功通知: 开启/关闭」。
 - **运行告警展示**：运行列表在「状态」列后增加「告警」列，用徽章展示 `alert_status`（空值显示 `—`，其余映射中文标签与状态色）；运行详情 meta 显示告警汇总状态，并新增「告警发送情况」区块按目标展示投递状态和失败错误，无明细时显示已关闭/未配置/队列丢弃等说明。切换或加载运行、登出时清空该区块 DOM，避免残留上一运行内容；错误文本不含发送密钥。
 - **DAG**：不在 UI 规划内；若后续确认，单独设计工作流模型和页面，不复用任务详情页强行拼装。
 
@@ -1245,6 +1249,7 @@ tickd/
 - AES-256-GCM 加解密、随机 nonce、篡改/错误密钥/格式校验；主密钥 hex/base64/文件解析与启动校验。
 - 告警设置校验、发送密钥保留/替换、数据库仅保存 `enc:v1:` 密文、启动拒绝明文或错误主密钥密文。
 - notify-hub 请求映射（不含 `channels`）、`success`/`skipped` 响应判定、路由错误码脱敏、`Retry-After`、幂等键、与 Webhook 独立投递及运行时启停。
+- 任务告警开关（`alert_enabled` 默认 `true`、`alert_on_success` 默认 `false`）、任务快照开关、成功/失败/中断通知触发条件、运行告警汇总状态与逐目标投递结果。
 - 任务组名称/描述校验、唯一冲突、任务分组与 `group_id` 部分更新语义、删除任务组仅解除归属与按组/未分组筛选。
 
 ### 14.2 集成测试
@@ -1299,7 +1304,7 @@ v0.1 已实现 M1 + M2；v0.2 已实现 M3 中的 Web UI 部分（任务管理�
 | 崩溃后无法判断是否执行 | 业务重复或漏执行 | 默认不重跑、幂等标记、人工重跑接口 |
 | 时区/DST 计算错误 | 任务在错误时间执行 | 统一 UTC 存储、任务时区、DST 单元测试 |
 | Webhook 接收方不可用 | 告警丢失 | 有限重试、告警队列上限、指标告警 |
-| 升级前的历史/在途运行快照缺少 `alert_enabled` | 旧运行告警行为改变 | `RunSnapshot.AlertEnabled *bool` 缺失按 `true` 处理，保持原有开启告警行为 |
+| 升级前的历史/在途运行快照缺少 `alert_enabled` 或 `alert_on_success` | 旧运行告警行为改变 | `RunSnapshot.AlertEnabled *bool` 缺失按 `true` 处理；`RunSnapshot.AlertOnSuccess *bool` 缺失按 `false` 处理，保持原有行为并默认不发送成功通知 |
 | 异步告警回调到达时任务/运行已被删除 | 外键错误或产生孤儿明细 | `RecordRunAlertOutcome` 先确认运行仍存在，不存在直接成功忽略；明细随运行外键级联删除 |
 | 目标错误文本过长或包含敏感信息 | 数据库膨胀或泄露 | 结果错误不包含发送密钥、请求体或完整响应体，写库前按 rune 截断到最多 1024 字符 |
 | 任务开启告警但没有启用目标 | 用户误以为已发送 | 触发时记录 `unconfigured` 且不入队，UI 显示「未配置告警」 |
@@ -1314,4 +1319,4 @@ v0.1 已实现 M1 + M2；v0.2 已实现 M3 中的 Web UI 部分（任务管理�
 6. **后续范围**：Web UI 已纳入 v0.2；DAG 暂定不排期。如果 DAG 要做，是否接受单独的 `workflows` / `workflow_runs` 模型，而不是改造现有任务表？
 7. **Web UI 技术栈**：已选择原生 ES2020 + HTML/CSS，零框架、零构建链，源码在 `web/` 并通过 `go:embed` 发布。
 
-v0.1 已按本设计实现；v0.2 已实现 Web UI；v0.3.0 已实现 Web UI 首次登录强制改密/密码重置，并在镜像中内置 Python 3 和 git；v0.4.0 已实现插件化签到页面、签到任务映射和敏感输入 secret 文件；v0.4.1 补充 NodeSeek 签到插件和插件开发规范；v0.4.2 完成代码审查修复与安全加固；v0.5.0 完成可选的 notify-hub 告警设置、主密钥加密发送密钥与多目标告警投递；v0.6.0 增加任务级告警开关、运行告警汇总状态与逐目标投递明细，并实现删除任务时同步删除运行记录与日志；v0.6.1 修复为仅在重试耗尽后的最终终态发送告警，中断恢复排入自动重试时延迟告警，并发重叠时延后执行排队重试以避免丢失告警；v0.7.0 新增告警设置渠道自动加载与多选下拉框（后端代理 notify-hub 可用渠道接口，保留不可用的已保存渠道并保持发送密钥不出后端）；v0.8.0 将 Shell 任务默认工作目录隔离为 `<TICKD_WORK_DIR>/tasks/<task-id>`，兼容旧根目录 `workdir`，删除任务清理自动工作目录并保留显式自定义目录；v0.9.0 为签到插件增加 `select`/`checkbox` 类型、`options` 和 `default` 支持，NodeSeek 随机奖励改为下拉选择；v0.10.0 实现任务组（纯分组管理）：独立 `task_groups` 表与 `tasks.group_id` 单组归属、管理员任务组 CRUD、任务列表按组/未分组筛选及 Web UI 管理；v0.11.0 适配 notify-hub v0.12 任务路由接口：移除 tickd 渠道配置，告警请求不再提交 `channels`，接受 `skipped` 响应并保留路由错误码，告警设置页改为只读展示当前路由可用渠道及 `min_severity`。以上其余条目为后续版本或运维决策的待确认项。
+v0.1 已按本设计实现；v0.2 已实现 Web UI；v0.3.0 已实现 Web UI 首次登录强制改密/密码重置，并在镜像中内置 Python 3 和 git；v0.4.0 已实现插件化签到页面、签到任务映射和敏感输入 secret 文件；v0.4.1 补充 NodeSeek 签到插件和插件开发规范；v0.4.2 完成代码审查修复与安全加固；v0.5.0 完成可选的 notify-hub 告警设置、主密钥加密发送密钥与多目标告警投递；v0.6.0 增加任务级告警开关、运行告警汇总状态与逐目标投递明细，并实现删除任务时同步删除运行记录与日志；v0.6.1 修复为仅在重试耗尽后的最终终态发送告警，中断恢复排入自动重试时延迟告警，并发重叠时延后执行排队重试以避免丢失告警；v0.7.0 新增告警设置渠道自动加载与多选下拉框（后端代理 notify-hub 可用渠道接口，保留不可用的已保存渠道并保持发送密钥不出后端）；v0.8.0 将 Shell 任务默认工作目录隔离为 `<TICKD_WORK_DIR>/tasks/<task-id>`，兼容旧根目录 `workdir`，删除任务清理自动工作目录并保留显式自定义目录；v0.9.0 为签到插件增加 `select`/`checkbox` 类型、`options` 和 `default` 支持，NodeSeek 随机奖励改为下拉选择；v0.10.0 实现任务组（纯分组管理）：独立 `task_groups` 表与 `tasks.group_id` 单组归属、管理员任务组 CRUD、任务列表按组/未分组筛选及 Web UI 管理；v0.11.0 适配 notify-hub v0.12 任务路由接口：移除 tickd 渠道配置，告警请求不再提交 `channels`，接受 `skipped` 响应并保留路由错误码，告警设置页改为只读展示当前路由可用渠道及 `min_severity`；v0.12.0 新增任务级「成功时也发送通知」开关：`alert_on_success` 默认关闭，成功终态可发送 `run_succeeded` 通知（notify-hub 使用 `info` 级别），并受 `alert_enabled` 总开关控制。以上其余条目为后续版本或运维决策的待确认项。

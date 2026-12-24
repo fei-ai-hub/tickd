@@ -32,6 +32,7 @@ type createTaskRequest struct {
 	MisfirePolicy       *string         `json:"misfire_policy,omitempty"`
 	Idempotent          *bool           `json:"idempotent,omitempty"`
 	AlertEnabled        *bool           `json:"alert_enabled,omitempty"`
+	AlertOnSuccess      *bool           `json:"alert_on_success,omitempty"`
 }
 
 type patchTaskRequest struct {
@@ -50,6 +51,7 @@ type patchTaskRequest struct {
 	Idempotent          *bool            `json:"idempotent,omitempty"`
 	Enabled             *bool            `json:"enabled,omitempty"`
 	AlertEnabled        *bool            `json:"alert_enabled,omitempty"`
+	AlertOnSuccess      *bool            `json:"alert_on_success,omitempty"`
 }
 
 // nullableString distinguishes an omitted optional JSON field from an explicit
@@ -125,6 +127,7 @@ type taskDTO struct {
 	MisfirePolicy       string          `json:"misfire_policy"`
 	Idempotent          bool            `json:"idempotent"`
 	AlertEnabled        bool            `json:"alert_enabled"`
+	AlertOnSuccess      bool            `json:"alert_on_success"`
 	CreatedAt           string          `json:"created_at"`
 	UpdatedAt           string          `json:"updated_at"`
 }
@@ -202,6 +205,7 @@ func taskToDTO(task *model.Task) taskDTO {
 		MisfirePolicy:       string(task.MisfirePolicy),
 		Idempotent:          task.Idempotent,
 		AlertEnabled:        task.AlertEnabled,
+		AlertOnSuccess:      task.AlertOnSuccess,
 		CreatedAt:           formatTime(task.CreatedAt),
 		UpdatedAt:           formatTime(task.UpdatedAt),
 		Schedule: scheduleDTO{
