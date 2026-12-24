@@ -24,12 +24,12 @@ jobs:
 
       - name: Create or clean up unlabeled bot acceptance PR
         env:
-          APP_GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           BOT_LOGIN: ${{ steps.app-token.outputs.app-slug }}[bot]
         run: |
           set -euo pipefail
           FILE="docs/bot-autolabel-acceptance.md"
-          open_existing=$(GH_TOKEN="$APP_GH_TOKEN" gh pr list --repo "$GITHUB_REPOSITORY" --state open --json headRefName --jq '[.[] | select(.headRefName | startswith("bot/autolabel-test-"))] | length')
+          open_existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --json headRefName --jq '[.[] | select(.headRefName | startswith("bot/autolabel-test-"))] | length')
           if [ "$open_existing" != "0" ]; then
             echo "open bot acceptance PR already exists; skipping"
             exit 0
@@ -44,17 +44,17 @@ jobs:
             title="docs: add bot auto-label acceptance marker"
             branch="bot/autolabel-test-add-$(date +%s)"
           fi
-          GH_TOKEN="$APP_GH_TOKEN" gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$branch" -f sha="$main_sha" >/dev/null
+          gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$branch" -f sha="$main_sha" >/dev/null
           if [ "$action" = "add" ]; then
             content_b64=$(printf '%s\n' "Temporary file for bot auto-label acceptance test." | base64 -w0)
-            GH_TOKEN="$APP_GH_TOKEN" gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/$FILE" \
+            gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/$FILE" \
               -f message="$title" -f content="$content_b64" -f branch="$branch" >/dev/null
           else
             file_sha=$(gh api "repos/$GITHUB_REPOSITORY/contents/$FILE?ref=main" --jq '.sha')
-            GH_TOKEN="$APP_GH_TOKEN" gh api -X DELETE "repos/$GITHUB_REPOSITORY/contents/$FILE" \
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/contents/$FILE" \
               -f message="$title" -f sha="$file_sha" -f branch="$branch" >/dev/null
           fi
-          pr_url=$(GH_TOKEN="$APP_GH_TOKEN" gh pr create \
+          pr_url=$(gh pr create \
             --repo "$GITHUB_REPOSITORY" \
             --base main \
             --head "$branch" \
