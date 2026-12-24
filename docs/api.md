@@ -226,12 +226,13 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
   "misfire_policy": "skip",
   "idempotent": false,
   "alert_enabled": true,
+  "alert_on_success": false,
   "created_at": "2026-12-12T10:00:00Z",
   "updated_at": "2026-12-12T10:00:00Z"
 }
 ```
 
-列表与详情中的任务对象始终包含 `alert_enabled`、`group_id`、`group_name`。未分组时 `group_id` 为 `null`，`group_name` 为空字符串；已分组时 `group_id` 为任务组 ID，`group_name` 为查询时关联的当前组名（组改名后立即反映，无需更新任务行）。创建、修改、暂停/恢复任务响应同样包含这两个字段。
+列表与详情中的任务对象始终包含 `alert_enabled`、`alert_on_success`、`group_id`、`group_name`。未分组时 `group_id` 为 `null`，`group_name` 为空字符串；已分组时 `group_id` 为任务组 ID，`group_name` 为查询时关联的当前组名（组改名后立即反映，无需更新任务行）。创建、修改、暂停/恢复任务响应同样包含这些字段。
 
 ## 调度配置
 
@@ -280,7 +281,8 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
   "concurrency_policy": "forbid",
   "misfire_policy": "skip",
   "idempotent": false,
-  "alert_enabled": true
+  "alert_enabled": true,
+  "alert_on_success": false
 }
 ```
 
@@ -302,7 +304,8 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 | `concurrency_policy` | 否 | `forbid` | `forbid` / `allow` |
 | `misfire_policy` | 否 | `skip` | `skip` / `run_once` |
 | `idempotent` | 否 | `false` | 崩溃恢复时是否允许自动重试 |
-| `alert_enabled` | 否 | `true` | 失败/中断时是否发送告警；仅在重试次数耗尽仍未成功（或无后续重试的终态）时触发，等待重试链最终终态后发送 `run_failed` 或 `run_interrupted`；关闭后该任务不再触发这两类告警 |
+| `alert_enabled` | 否 | `true` | 告警总开关；关闭后不发送 `run_failed`、`run_interrupted` 或 `run_succeeded` 通知并记录 `disabled` |
+| `alert_on_success` | 否 | `false` | 是否在最终成功后发送 `run_succeeded` 通知；仅在 `alert_enabled=true` 时生效 |
 
 ### 任务列表
 
@@ -330,7 +333,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 
 `PATCH /api/v1/tasks/{id}`（管理员）
 
-请求体可以只包含要修改的字段，支持创建接口的全部字段（含 `alert_enabled`、`group_id`）以及 `enabled`。`enabled=false` 等价暂停（同时设置 `paused=true`），`enabled=true` 恢复；修改调度后会从当前时间重新计算 `next_run_at`，不会补跑旧周期。修改 `alert_enabled` 不改变已生成/运行中运行的快照，后续新运行使用新值；缺少该字段的历史快照按开启告警处理。
+请求体可以只包含要修改的字段，支持创建接口的全部字段（含 `alert_enabled`、`alert_on_success`、`group_id`）以及 `enabled`。`enabled=false` 等价暂停（同时设置 `paused=true`），`enabled=true` 恢复；修改调度后会从当前时间重新计算 `next_run_at`，不会补跑旧周期。修改 `alert_enabled` 或 `alert_on_success` 不改变已生成/运行中运行的快照，后续新运行使用新值；缺少 `alert_enabled` 的历史快照按开启告警处理，缺少 `alert_on_success` 按不发送成功通知处理。
 
 `group_id` 采用可空可选字段语义：省略表示保持不变（修改名称、描述、告警等不会清除分组）；`null` 或空字符串表示解除分组；非空值必须指向已存在的任务组，否则返回 `400 invalid_request`（字段 `group_id`）。仅修改 `group_id` 不重新计算 `next_run_at`，不跳过排队中的运行，仍正常递增 `revision` 和 `updated_at`。暂停/恢复以及签到配置重新保存等部分更新流程均保留原 `group_id`。
 
@@ -338,6 +341,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 {
   "timeout_seconds": 600,
   "alert_enabled": false,
+  "alert_on_success": false,
   "schedule": {"kind": "cron", "cron": "0 4 * * *", "timezone": "Asia/Shanghai"}
 }
 ```
@@ -566,7 +570,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 | 值 | 说明 |
 |---|---|
 | `""` | 无告警事件（成功/取消/跳过等）、历史记录，或中断告警全局关闭 |
-| `disabled` | 告警事件对应任务快照 `alert_enabled=false`，未入队 |
+| `disabled` | 告警事件对应任务快照 `alert_enabled=false`，未入队（成功通知仅在 `alert_on_success=true` 且生成 `run_succeeded` 事件时出现） |
 | `unconfigured` | 任务开启告警，但当前没有启用的告警目标 |
 | `pending` | 已进入告警队列，等待投递完成 |
 | `sent` | 所有已启用目标均成功 |

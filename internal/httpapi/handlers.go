@@ -338,6 +338,7 @@ func createInput(req createTaskRequest) (service.CreateTaskInput, error) {
 		MisfirePolicy:       misfire,
 		Idempotent:          req.Idempotent,
 		AlertEnabled:        req.AlertEnabled,
+		AlertOnSuccess:      req.AlertOnSuccess,
 	}, nil
 }
 
@@ -353,6 +354,7 @@ func updateInput(req patchTaskRequest) (service.UpdateTaskInput, error) {
 		Idempotent:          req.Idempotent,
 		Enabled:             req.Enabled,
 		AlertEnabled:        req.AlertEnabled,
+		AlertOnSuccess:      req.AlertOnSuccess,
 	}
 	if req.GroupID.Set {
 		input.GroupIDSet = true

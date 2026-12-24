@@ -110,6 +110,82 @@ func TestTaskAlertEnabledDefaultsAndUpdate(t *testing.T) {
 	}
 }
 
+func TestTaskAlertOnSuccessDefaultsAndUpdate(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newTestService(t)
+
+	defaultTask, err := svc.CreateTask(ctx, shellTaskInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaultTask.AlertOnSuccess {
+		t.Fatalf("default task AlertOnSuccess = true, want false")
+	}
+
+	on := true
+	onInput := shellTaskInput()
+	onInput.Name = "success-alert-on-task"
+	onInput.AlertOnSuccess = &on
+	enabledTask, err := svc.CreateTask(ctx, onInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !enabledTask.AlertOnSuccess {
+		t.Fatalf("enabled task AlertOnSuccess = false, want true")
+	}
+
+	off := false
+	updated, err := svc.UpdateTask(ctx, enabledTask.ID, UpdateTaskInput{AlertOnSuccess: &off})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.AlertOnSuccess {
+		t.Fatalf("updated task AlertOnSuccess = true, want false")
+	}
+	got, err := svc.GetTask(ctx, enabledTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.AlertOnSuccess {
+		t.Fatalf("persisted task AlertOnSuccess = true, want false")
+	}
+
+	updated, err = svc.UpdateTask(ctx, defaultTask.ID, UpdateTaskInput{AlertOnSuccess: &on})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !updated.AlertOnSuccess {
+		t.Fatalf("updated default task AlertOnSuccess = false, want true")
+	}
+	got, err = svc.GetTask(ctx, defaultTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.AlertOnSuccess {
+		t.Fatalf("persisted default task AlertOnSuccess = false, want true")
+	}
+
+	for _, tc := range []struct {
+		taskID string
+		want   bool
+	}{
+		{defaultTask.ID, true},
+		{enabledTask.ID, false},
+	} {
+		run, err := svc.TriggerTask(ctx, tc.taskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var snap model.RunSnapshot
+		if err := json.Unmarshal(run.ConfigSnapshot, &snap); err != nil {
+			t.Fatal(err)
+		}
+		if snap.AlertOnSuccess == nil || *snap.AlertOnSuccess != tc.want {
+			t.Fatalf("run snapshot AlertOnSuccess = %v, want %v", snap.AlertOnSuccess, tc.want)
+		}
+	}
+}
+
 func TestRecordAlertOutcomeStoresDeliveries(t *testing.T) {
 	ctx := context.Background()
 	svc, clk := newTestService(t)

@@ -171,7 +171,7 @@ func TestNotifyHubSeverityAndTruncation(t *testing.T) {
 	}{
 		{event: "run_failed", want: "critical"},
 		{event: "run_interrupted", want: "warning"},
-		{event: "run_succeeded", want: "warning"},
+		{event: "run_succeeded", want: "info"},
 		{event: "unknown_event", want: "warning"},
 	}
 	for _, tc := range severityCases {

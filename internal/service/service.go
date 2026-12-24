@@ -93,6 +93,7 @@ type CreateTaskInput struct {
 	MisfirePolicy       *model.MisfirePolicy
 	Idempotent          *bool
 	AlertEnabled        *bool
+	AlertOnSuccess      *bool
 	GroupID             *string
 }
 
@@ -111,6 +112,7 @@ type UpdateTaskInput struct {
 	MisfirePolicy       *model.MisfirePolicy
 	Idempotent          *bool
 	AlertEnabled        *bool
+	AlertOnSuccess      *bool
 	Enabled             *bool
 	// GroupIDSet distinguishes leaving group membership unchanged from clearing
 	// or assigning it: false ignores GroupID and keeps membership unchanged; true

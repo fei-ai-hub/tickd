@@ -233,6 +233,8 @@
     clear($('run-alert-list'));
     $('task-form').reset();
     $('task-alert-enabled').checked = true;
+    $('task-alert-on-success').checked = false;
+    syncAlertOnSuccessOption();
     $('task-config').value = '';
     $('task-form-title').textContent = '新建任务';
     $('alert-notify-hub-enabled').checked = false;
@@ -775,6 +777,7 @@
     add('错过触发', task.misfire_policy);
     add('幂等', task.idempotent ? '是' : '否');
     add('告警', task.alert_enabled ? '开启' : '关闭');
+    add('成功通知', task.alert_on_success ? '开启' : '关闭');
     add('版本', String(task.revision));
     add('创建时间', fmtDate(task.created_at));
     add('更新时间', fmtDate(task.updated_at));
@@ -977,6 +980,8 @@
     $('task-misfire').value = task ? task.misfire_policy : 'skip';
     $('task-idempotent').checked = task ? !!task.idempotent : false;
     $('task-alert-enabled').checked = task ? task.alert_enabled !== false : true;
+    $('task-alert-on-success').checked = task ? task.alert_on_success === true : false;
+    syncAlertOnSuccessOption();
     $('task-form-error').hidden = true;
     $('task-form-error').textContent = '';
     syncScheduleFields();
@@ -1045,6 +1050,7 @@
         misfire_policy: $('task-misfire').value,
         idempotent: $('task-idempotent').checked,
         alert_enabled: $('task-alert-enabled').checked,
+        alert_on_success: $('task-alert-on-success').checked,
       };
       if (state.editingTaskId) {
         await api(`/tasks/${state.editingTaskId}`, { method: 'PATCH', body: payload });
@@ -1448,6 +1454,10 @@
     showView('runs');
   }
 
+  function syncAlertOnSuccessOption() {
+    $('task-alert-on-success').disabled = !$('task-alert-enabled').checked;
+  }
+
   function setAlertSettingsError(message) {
     const node = $('alert-settings-error');
     node.textContent = message || '';
@@ -1577,6 +1587,7 @@
     }));
     $('refresh-alerts-btn').addEventListener('click', () => loadAlertSettings());
     $('alert-settings-form').addEventListener('submit', submitAlertSettings);
+    $('task-alert-enabled').addEventListener('change', syncAlertOnSuccessOption);
     $('alert-notify-hub-channels-refresh').addEventListener('click', () => {
       loadAlertChannelList();
     });

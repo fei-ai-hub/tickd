@@ -378,6 +378,11 @@ try {
   await page.locator('#task-form-panel').waitFor({ state: 'visible' });
   assert.equal(await page.locator('#task-alert-enabled').isChecked(), true,
     'new task form should enable alerts by default');
+  assert.equal(await page.locator('#task-alert-on-success').isChecked(), false,
+    'new task form should disable success notifications by default');
+  assert.equal(await page.locator('#task-alert-on-success').isDisabled(), false,
+    'success notification option should be editable while alerts are enabled');
+  await page.check('#task-alert-on-success');
   await page.fill('#task-name', taskName);
   await page.fill('#task-description', 'created by ui_test.mjs');
   await page.selectOption('#task-schedule-kind', 'interval');
@@ -392,8 +397,10 @@ try {
   assert.equal(createResponse.status(), 201, 'task creation should return 201');
   const createRequest = createResponse.request().postDataJSON();
   assert.equal(createRequest.group_id, group.id, 'task creation should submit the selected group_id');
+  assert.equal(createRequest.alert_on_success, true, 'task creation should submit alert_on_success');
   const task = await createResponse.json();
   assert.equal(task.alert_enabled, true, 'created task should have alerts enabled');
+  assert.equal(task.alert_on_success, true, 'created task should notify on success');
   assert.equal(task.group_id, group.id, 'created task should belong to the selected group');
   assert.equal(task.group_name, taskGroupName, 'created task should return group_name');
   createdTaskIDs.push(task.id);
@@ -407,6 +414,7 @@ try {
   assert.match(await page.locator('#task-detail-config').textContent(), /ui-e2e-ok/);
   const detailMeta = await page.locator('#task-detail-meta').textContent();
   assert.match(detailMeta, /告警: 开启/);
+  assert.match(detailMeta, /成功通知: 开启/);
   assert.ok(detailMeta.includes(`任务组: ${taskGroupName}`), 'task detail should display the group name');
   await mkdir(screenshotDir, { recursive: true });
   await page.screenshot({ path: `${screenshotDir}/task-detail.png`, fullPage: true });
@@ -421,11 +429,16 @@ try {
   assert.equal(await page.inputValue('#task-name'), taskName);
   assert.equal(await page.locator('#task-alert-enabled').isChecked(), true,
     'edit task form should reflect enabled alerts');
+  assert.equal(await page.locator('#task-alert-on-success').isChecked(), true,
+    'edit task form should reflect success notifications');
   assert.equal(await page.inputValue('#task-group-select'), group.id,
     'edit task form should preselect the current group');
   await page.selectOption('#task-group-select', group.id);
   await page.fill('#task-description', 'edited by ui_test.mjs');
+  await page.uncheck('#task-alert-on-success');
   await page.uncheck('#task-alert-enabled');
+  assert.equal(await page.locator('#task-alert-on-success').isDisabled(), true,
+    'success notification option should be disabled when alerts are off');
   const patchPromise = page.waitForResponse(
     (response) => response.url() === `${base}/api/v1/tasks/${task.id}` && response.request().method() === 'PATCH',
   );
@@ -434,9 +447,11 @@ try {
   assert.equal(patchResponse.status(), 200, 'task update should return 200');
   const patchRequest = patchResponse.request().postDataJSON();
   assert.equal(patchRequest.group_id, group.id, 'task edit should submit group_id');
+  assert.equal(patchRequest.alert_on_success, false, 'task edit should submit alert_on_success');
   const patched = await patchResponse.json();
   assert.equal(patched.next_run_at, originalNextRun, 'editing metadata should not move the schedule');
   assert.equal(patched.alert_enabled, false, 'PATCH should persist alert_enabled=false');
+  assert.equal(patched.alert_on_success, false, 'PATCH should persist alert_on_success=false');
   assert.equal(patched.group_id, group.id, 'PATCH should preserve the task group');
   assert.equal(patched.group_name, taskGroupName, 'PATCH response should include group_name');
   await page.locator('#task-form-panel').waitFor({ state: 'hidden' });
@@ -448,6 +463,7 @@ try {
   await row.getByRole('button', { name: taskName, exact: true }).click();
   await page.locator('#task-detail').waitFor({ state: 'visible' });
   assert.match(await page.locator('#task-detail-meta').textContent(), /告警: 关闭/);
+  assert.match(await page.locator('#task-detail-meta').textContent(), /成功通知: 关闭/);
   await page.click('#task-detail-close');
   await page.locator('#task-detail').waitFor({ state: 'hidden' });
 

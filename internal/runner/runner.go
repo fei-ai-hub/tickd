@@ -439,8 +439,19 @@ func (r *Runner) buildRetry(run *model.TaskRun, snapshot *model.RunSnapshot, res
 
 func (r *Runner) maybeAlert(run *model.TaskRun, status model.RunStatus, result executor.Result,
 	finish store.RunFinish, logPath string) {
+	alertEnabled := true
+	var snapshot model.RunSnapshot
+	hasSnapshot := json.Unmarshal(run.ConfigSnapshot, &snapshot) == nil
+	if hasSnapshot && snapshot.AlertEnabled != nil {
+		alertEnabled = *snapshot.AlertEnabled
+	}
 	event := ""
 	switch status {
+	case model.RunSucceeded:
+		if !hasSnapshot || snapshot.AlertOnSuccess == nil || !*snapshot.AlertOnSuccess {
+			return
+		}
+		event = "run_succeeded"
 	case model.RunFailed, model.RunTimedOut:
 		event = "run_failed"
 	case model.RunInterrupted:
@@ -450,11 +461,6 @@ func (r *Runner) maybeAlert(run *model.TaskRun, status model.RunStatus, result e
 		event = "run_interrupted"
 	default:
 		return
-	}
-	alertEnabled := true
-	var snapshot model.RunSnapshot
-	if err := json.Unmarshal(run.ConfigSnapshot, &snapshot); err == nil && snapshot.AlertEnabled != nil {
-		alertEnabled = *snapshot.AlertEnabled
 	}
 	payload := alert.NewPayload(event, run.TaskID, run.TaskName, string(run.TaskType),
 		run.ID, string(status), run.Attempt, result.ExitCode, result.HTTPStatus,

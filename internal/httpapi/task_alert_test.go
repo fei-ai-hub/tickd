@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -87,6 +88,90 @@ func TestTaskAlertEnabledAPI(t *testing.T) {
 	}
 	if disabled.AlertEnabled {
 		t.Fatalf("explicit alert_enabled false = true, want false")
+	}
+}
+
+func TestTaskAlertOnSuccessAPI(t *testing.T) {
+	router, _ := newTestRouter(t)
+	rawTask := func(rec *httptest.ResponseRecorder) map[string]any {
+		t.Helper()
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+
+	rec := doJSON(t, router, http.MethodPost, "/api/v1/tasks", testAdminKey, taskBody("success-default"))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create default status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	createdRaw := rawTask(rec)
+	if val, ok := createdRaw["alert_on_success"]; !ok || val != false {
+		t.Fatalf("default alert_on_success = %#v present=%v, want false", val, ok)
+	}
+	createdID, _ := createdRaw["id"].(string)
+	if createdID == "" {
+		t.Fatalf("created task missing id: %v", createdRaw)
+	}
+
+	onBody := taskBody("success-on")
+	onBody["alert_on_success"] = true
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/tasks", testAdminKey, onBody)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create success alert status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	onRaw := rawTask(rec)
+	if got := onRaw["alert_on_success"]; got != true {
+		t.Fatalf("created alert_on_success = %#v, want true", got)
+	}
+	onID, _ := onRaw["id"].(string)
+
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/tasks", testAdminKey, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var list struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, item := range list.Items {
+		id, _ := item["id"].(string)
+		v, _ := item["alert_on_success"].(bool)
+		seen[id] = v
+	}
+	if v, ok := seen[createdID]; !ok || v {
+		t.Fatalf("list default alert_on_success = %v present=%v, want false", v, ok)
+	}
+	if v, ok := seen[onID]; !ok || !v {
+		t.Fatalf("list enabled alert_on_success = %v present=%v, want true", v, ok)
+	}
+
+	rec = doJSON(t, router, http.MethodPatch, "/api/v1/tasks/"+createdID, testAdminKey, map[string]any{
+		"alert_on_success": true,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch alert_on_success status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rawTask(rec)["alert_on_success"]; got != true {
+		t.Fatalf("patched alert_on_success = %#v, want true", got)
+	}
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/tasks/"+createdID, testAdminKey, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get patched task status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rawTask(rec)["alert_on_success"]; got != true {
+		t.Fatalf("persisted alert_on_success = %#v, want true", got)
+	}
+
+	rec = doJSON(t, router, http.MethodPatch, "/api/v1/tasks/"+onID, testAdminKey, map[string]any{
+		"alert_on_success_typo": true,
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("patch unknown success field status = %d body=%s, want 400", rec.Code, rec.Body.String())
 	}
 }
 
