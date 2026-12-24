@@ -4,7 +4,7 @@
 Used by .github/workflows/bot-automerge.yml. A pull request is auto-merged
 only when all of the following are true:
 - authored by the configured review bot in this repository (not a fork);
-- open, non-draft, targets the default branch, has the "automerge" label;
+- open, non-draft, targets the default branch;
 - is not a release PR and does not touch sensitive paths;
 - is not already marked "needs-human-approval";
 - its latest pull_request run of ci.yml succeeded and required jobs passed;
@@ -12,8 +12,10 @@ only when all of the following are true:
   with required jobs (pending -> wait; failed/missing -> manual approval);
 - it is not behind the default branch (behind -> attempt rebase via gh and
   wait for the next CI run; failure/conflict -> manual approval).
-Before merging, head and base SHAs are re-checked and merge is called with
-merge_method="rebase" and the expected head SHA.
+After all gates pass and SHAs are re-checked, the workflow adds the
+"automerge" label using GITHUB_TOKEN and merges with merge_method="rebase"
+and the expected head SHA. The label is an audit marker, not a precondition:
+the merge path always re-verifies every gate.
 """
 
 import argparse
@@ -155,8 +157,6 @@ def evaluate_static_pr(pr, bot_login, repo, default_branch, changed_files):
     labels = label_names(pr)
     if MANUAL_LABEL in labels:
         return "ignore", f"PR is marked {MANUAL_LABEL!r}"
-    if AUTOMERGE_LABEL not in labels:
-        return "ignore", f"missing {AUTOMERGE_LABEL!r} label"
     sensitive = sensitive_files(changed_files)
     if sensitive:
         shown = ", ".join(sensitive[:5])
@@ -300,7 +300,13 @@ def update_pr_branch_rebase(repo, number, head_sha, token):
     print(f"PR #{number}: requested rebase onto latest base (expected head {head_sha[:12]})")
 
 
-def ensure_label(api, repo, name):
+def ensure_label(
+    api,
+    repo,
+    name,
+    color="d93f0b",
+    description="Bot auto-merge paused; human approval required",
+):
     encoded = urllib.parse.quote(name, safe="")
     try:
         api.request("GET", f"/repos/{repo}/labels/{encoded}")
@@ -314,12 +320,32 @@ def ensure_label(api, repo, name):
             f"/repos/{repo}/labels",
             {
                 "name": name,
-                "color": "d93f0b",
-                "description": "Bot auto-merge paused; human approval required",
+                "color": color,
+                "description": description,
             },
         )
     except APIError as exc:
         if exc.status != 422:
+            raise
+
+
+def add_label(api, repo, number, name):
+    api.request(
+        "POST",
+        f"/repos/{repo}/issues/{number}/labels",
+        {"labels": [name]},
+    )
+
+
+def remove_label(api, repo, number, name):
+    encoded = urllib.parse.quote(name, safe="")
+    try:
+        api.request(
+            "DELETE",
+            f"/repos/{repo}/issues/{number}/labels/{encoded}",
+        )
+    except APIError as exc:
+        if exc.status != 404:
             raise
 
 
@@ -335,8 +361,9 @@ def manual_comment_body(reason):
     return (
         f"{MANUAL_COMMENT_MARKER}\n"
         f"该 bot PR 暂不满足自动合并条件，已转人工 Approve 流程：{reason}\n\n"
-        "自动合并要求：仅指定 bot 创建、带 `automerge` 标签且不修改敏感路径的受控 PR，"
-        "PR 自身 `ci.yml` 全部通过，并且 `main` 最新提交的 `ci.yml` 同时通过。"
+        "自动合并要求：仅指定 bot 创建且不修改敏感路径的受控 PR，"
+        "PR 自身 `ci.yml` 全部通过，并且 `main` 最新提交的 `ci.yml` 同时通过；"
+        "全部门禁通过后由 workflow 自动添加 `automerge` 标签并以 Rebase and merge 合并。"
         "请人工审查并 Approve 后合并。"
     )
 
@@ -347,14 +374,12 @@ def mark_manual(api, comment_api, repo, pr, reason):
     if comment_api is None:
         return
     try:
-        ensure_label(comment_api, repo, MANUAL_LABEL)
         labels = label_names(pr)
+        if AUTOMERGE_LABEL in labels:
+            remove_label(comment_api, repo, number, AUTOMERGE_LABEL)
+        ensure_label(comment_api, repo, MANUAL_LABEL)
         if MANUAL_LABEL not in labels:
-            comment_api.request(
-                "POST",
-                f"/repos/{repo}/issues/{number}/labels",
-                {"labels": [MANUAL_LABEL]},
-            )
+            add_label(comment_api, repo, number, MANUAL_LABEL)
         if not has_manual_comment(comment_api, repo, number):
             comment_api.request(
                 "POST",
@@ -444,13 +469,40 @@ def evaluate_pull_request(api, comment_api, repo, default_branch, pr, bot_login)
         mark_manual(api, comment_api, repo, again, reason)
         return "manual", reason
 
-    result = merge_pull_request(api, repo, number, head_sha)
-    if not isinstance(result, dict) or result.get("merged") is not True:
+    if comment_api is None:
         raise RuntimeError(
-            f"merge API did not report merged=true for PR #{number}: {result}"
+            f"COMMENT_TOKEN is required to add {AUTOMERGE_LABEL!r} label for PR #{number}"
         )
+    had_automerge_label = AUTOMERGE_LABEL in label_names(again)
+    ensure_label(
+        comment_api,
+        repo,
+        AUTOMERGE_LABEL,
+        color="0e8a16",
+        description="Bot auto-merge gate passed",
+    )
+    if not had_automerge_label:
+        add_label(comment_api, repo, number, AUTOMERGE_LABEL)
+        print(f"PR #{number}: added {AUTOMERGE_LABEL!r} label after gates passed")
+
+    try:
+        result = merge_pull_request(api, repo, number, head_sha)
+        if not isinstance(result, dict) or result.get("merged") is not True:
+            raise RuntimeError(
+                f"merge API did not report merged=true for PR #{number}: {result}"
+            )
+    except Exception:
+        if not had_automerge_label:
+            try:
+                remove_label(comment_api, repo, number, AUTOMERGE_LABEL)
+            except Exception as cleanup_exc:  # noqa: BLE001 - best-effort label cleanup
+                print(
+                    f"PR #{number}: warning: failed to remove {AUTOMERGE_LABEL!r} after merge failure: {cleanup_exc}",
+                    file=sys.stderr,
+                )
+        raise
     message = (
-        f"PR #{number}: merged via rebase "
+        f"PR #{number}: labeled and merged via rebase "
         f"(head {head_sha[:12]}, main {main_sha[:12]})"
     )
     print(message)
