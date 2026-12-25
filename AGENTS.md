@@ -50,7 +50,7 @@ make release-check  # 校验仓库版本声明与 VERSION/tag 一致
 - Bot 不执行 Approve，不能绕过必需 CI、线性历史、禁止 force push 或删除限制；自动合并只调用 API 以 Rebase and merge 合并。仓库 Actions Secrets 需配置 `REVIEW_BOT_APP_ID`、`REVIEW_BOT_PRIVATE_KEY`（`fei-ai-hub-review-bot` 的 App ID 与私钥，私钥不得写入仓库或日志）。
 - 除上述受控 bot 自动合并外，Agent 不得自行批准或合并 PR，除非用户明确授权并符合分支保护规则；普通 PR 合并后只运行 `main` CI，不创建 tag、GitHub Release 或镜像。
 - 只有特殊发布 PR 被合并且合并提交的 `main` CI 成功后，才允许进入自动打 tag 和发布流程。发布 PR 必须同时满足：带 `release` 标签、分支为 `release/vX.Y.Z`、标题为 `chore(release): vX.Y.Z`；发布 PR 必须更新版本声明文件（至少包括 `compose.dev.yaml`）。
-- 版本号修改统一由手动触发的 `.github/workflows/bump-version.yml` 完成：`gh workflow run bump-version.yml --ref main -f version=vX.Y.Z`。workflow 调用 `scripts/bump_version.py` 更新全部当前版本声明并校验，使用 GitHub App `wangdali-agent-bot` 创建 `release/vX.Y.Z` 分支和带 `release` 标签、标题为 `chore(release): vX.Y.Z` 的发布 PR；不会自动 Approve、合并或打 tag。仓库 Actions Secrets 需配置 `RELEASE_BOT_APP_ID`、`RELEASE_BOT_PRIVATE_KEY`（私钥不得写入仓库或日志）。
+- 版本号修改统一由手动触发的 `.github/workflows/bump-version.yml` 完成：`gh workflow run bump-version.yml --ref main -f version=vX.Y.Z`。workflow 调用 `scripts/bump_version.py` 更新全部当前版本声明并校验，使用组织级发布 Bot `fei-ai-hub-release-bot` 创建 `release/vX.Y.Z` 分支和带 `release` 标签、标题为 `chore(release): vX.Y.Z` 的发布 PR；不会自动 Approve、合并或打 tag。组织 Actions 需配置 Variable `RELEASE_BOT_APP_ID` 与 Secret `RELEASE_BOT_PRIVATE_KEY`（私钥不得写入仓库或日志），并授权给使用发布流程的仓库。
 - `auto-tag` workflow 只在 `main` push 修改 `compose.dev.yaml`（版本声明文件）时触发；普通 PR 合并不修改该文件，因此不会产生 auto-tag run 或 skipped run。发布 PR 仅在收到用户/维护者明确发布指令后创建和合并；不得由普通版本号变更或普通 PR 触发发布。
 
 ## 发布与安全约定

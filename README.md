@@ -105,10 +105,10 @@ GitHub Actions 的发布流程由特殊发布 PR 和稳定版 annotated tag 驱�
 - 仅校验 tag 存在不会发布；手动在 GitHub Releases 页面创建 Release 不构成发布依据；预发布（prerelease）和草稿（draft）Release 不会发布稳定镜像
 - 不发布 `:main` 开发镜像；生产部署只引用固定 `v*` tag，不使用 `main` 或 `latest`，且只允许在部署节点拉取，不允许构建
 
-镜像同时支持 `linux/amd64` 和 `linux/arm64`。发布新版本前，仓库 Actions Secrets 需要配置 GitHub App 凭据：
+镜像同时支持 `linux/amd64` 和 `linux/arm64`。发布新版本前，组织 `fei-ai-hub` 的 Actions 需要配置一次发布 Bot 凭据并授权给使用发布流程的仓库：
 
-- `RELEASE_BOT_APP_ID`：`wangdali-agent-bot` 的 App ID
-- `RELEASE_BOT_PRIVATE_KEY`：`wangdali-agent-bot` 私钥（只配置为 GitHub Actions Secret，不写入仓库）
+- `RELEASE_BOT_APP_ID`：组织级 Variable，`fei-ai-hub-release-bot` 的 App ID
+- `RELEASE_BOT_PRIVATE_KEY`：组织级 Secret，`fei-ai-hub-release-bot` 私钥（只配置为 GitHub Actions Secret，不写入仓库）
 
 发布新的稳定版本（须先取得明确发布指令）：
 
