@@ -18,5 +18,6 @@ jobs:
     with:
       review_bot_app_id: ${{ vars.REVIEW_BOT_APP_ID }}
       required_jobs: test,ui-e2e
+      allowed_pr_authors: fei-ai-hub-coding-bot[bot]
     secrets:
       REVIEW_BOT_PRIVATE_KEY: ${{ secrets.REVIEW_BOT_PRIVATE_KEY }}
