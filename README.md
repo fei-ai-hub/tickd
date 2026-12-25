@@ -87,8 +87,8 @@ docker compose up -d
 
 - `main` 受分支保护：禁止直接 push，禁止 force push 和删除；所有改动必须通过 PR 合入，管理员同样受保护。
 - PR 必须通过 `test`、`ui-e2e`，分支必须基于最新 `main`，并取得 1 次人工 Approve；仓库只允许 Rebase and merge（可启用 auto-merge 在满足条件后自动合并）。
-- 指定 GitHub App `fei-ai-hub-review-bot` 自己创建的受控 PR（无需人工打标），在 PR 自身 `ci.yml` 全部通过且 `main` 最新提交 `ci.yml` 同时通过时，由 `.github/workflows/bot-automerge.yml` 自动加上 `automerge` 标签并使用 Rebase and merge 自动合并（免人工 Approve）；`main` 最新 CI 未通过/缺失时自动给 PR 加 `needs-human-approval` 标签并评论，转人工 Approve。`automerge` 是门禁通过后的审计标记而非前置条件，存在 `needs-human-approval` 时禁止自动合并。发布 PR、修改 `.github/workflows/**`/`.github/actions/**` 或发布/CI/自动合并脚本的 PR 不自动合并；bot 不 Approve，不能绕过 CI/线性历史/force push/删除限制。
-- 自动合并 workflow 需要仓库 Actions Secrets：`REVIEW_BOT_APP_ID`、`REVIEW_BOT_PRIVATE_KEY`（`fei-ai-hub-review-bot` 的 App ID 与私钥，仅保存为 Secrets，不写入仓库/日志）；bot 登录名通过 `actions/create-github-app-token` 的 `app-slug` 输出动态生成。
+- 指定 GitHub App `fei-ai-hub-review-bot` 自己创建的受控 PR（无需人工打标），在 PR 自身 `ci.yml` 全部通过且 `main` 最新提交 `ci.yml` 同时通过时，由组织 reusable workflow `fei-ai-hub/.github/.github/workflows/bot-automerge.yml@main`（本仓库薄入口 `.github/workflows/bot-automerge.yml`）自动加上 `automerge` 标签并使用 Rebase and merge 自动合并（免人工 Approve）；`main` 最新 CI 未通过/缺失时自动给 PR 加 `needs-human-approval` 标签并评论，转人工 Approve。`automerge` 是门禁通过后的审计标记而非前置条件，存在 `needs-human-approval` 时禁止自动合并。发布 PR、修改 `.github/workflows/**`/`.github/actions/**` 或发布/CI 脚本的 PR 不自动合并；bot 不 Approve，不能绕过 CI/线性历史/force push/删除限制。
+- 自动合并 workflow 需要组织级（并授权当前仓库）Variable `REVIEW_BOT_APP_ID` 和 Secret `REVIEW_BOT_PRIVATE_KEY`（`fei-ai-hub-review-bot` 的 App ID 与私钥，仅保存为 Secret，不写入仓库/日志）；bot 登录名通过 `actions/create-github-app-token` 的 `app-slug` 输出动态生成，自动合并脚本由组织 `.github` 仓库统一维护。
 - Agent 和普通贡献者不得自行批准或合并 PR；由维护者或授权的 bot 按分支保护规则合入（上述受控 bot 自动合并流程除外）。
 - 普通 PR 合并且 CI 通过只表示代码合入，不会创建 tag、GitHub Release 或镜像。
 - 只有收到明确发布指令后创建的“发布 PR”合并才触发发布自动化。发布 PR 必须同时满足：带 `release` 标签、分支名为 `release/vX.Y.Z`、标题为 `chore(release): vX.Y.Z`。
