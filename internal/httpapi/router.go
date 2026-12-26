@@ -118,6 +118,13 @@ func NewRouter(cfg config.Config, svc *service.Service, credentials *auth.Manage
 	operatorAPI.GET("/runs/:id", h.getRun)
 	operatorAPI.GET("/runs/:id/log", h.runLog)
 	operatorAPI.POST("/runs/:id/cancel", h.cancelRun)
+	operatorAPI.GET("/failure-pool", h.listFailurePool)
+	operatorAPI.POST("/failure-pool/:id/ignore", h.ignoreFailurePoolItem)
+	operatorAPI.POST("/failure-pool/:id/handle", h.handleFailurePoolItem)
+	operatorAPI.POST("/failure-pool/:id/restore", h.restoreFailurePoolItem)
+
+	router.GET("/failure-action", rateLimit, h.failureActionPage)
+	router.POST("/failure-action", rateLimit, h.failureActionSubmit)
 
 	uiFS := http.FS(web.FS)
 	router.GET("/", func(c *gin.Context) { c.Redirect(http.StatusFound, "/ui/") })

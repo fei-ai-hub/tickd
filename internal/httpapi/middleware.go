@@ -20,11 +20,15 @@ import (
 )
 
 const (
-	requestIDKey = "request_id"
-	authScopeKey = "auth_scope"
+	requestIDKey  = "request_id"
+	authScopeKey  = "auth_scope"
+	authMethodKey = "auth_method"
 
 	authScopeAdmin    = "admin"
 	authScopeOperator = "operator"
+
+	authMethodAPIKey  = "api_key"
+	authMethodSession = "session"
 )
 
 func requestIDMiddleware() gin.HandlerFunc {
@@ -101,6 +105,7 @@ func authMiddleware(adminKey, operatorKey string, allowOperator bool, sessions *
 			case adminMatch:
 				failures.reset(clientIP)
 				c.Set(authScopeKey, authScopeAdmin)
+				c.Set(authMethodKey, authMethodAPIKey)
 				c.Next()
 				return
 			case allowOperator && operatorMatch:
@@ -108,6 +113,7 @@ func authMiddleware(adminKey, operatorKey string, allowOperator bool, sessions *
 				// request; otherwise an operator key could reset admin-key
 				// brute-force protection.
 				c.Set(authScopeKey, authScopeOperator)
+				c.Set(authMethodKey, authMethodAPIKey)
 				c.Next()
 				return
 			case operatorMatch:
@@ -142,6 +148,7 @@ func authMiddleware(adminKey, operatorKey string, allowOperator bool, sessions *
 						failures.reset(clientIP)
 					}
 					c.Set(authScopeKey, sess.Role)
+					c.Set(authMethodKey, authMethodSession)
 					c.Next()
 					return
 				}
@@ -210,6 +217,15 @@ func authScopeFrom(c *gin.Context) string {
 	}
 	scope, _ := value.(string)
 	return scope
+}
+
+func authMethodFrom(c *gin.Context) string {
+	value, ok := c.Get(authMethodKey)
+	if !ok {
+		return ""
+	}
+	method, _ := value.(string)
+	return method
 }
 
 func metricsMiddleware(m *metrics.Metrics) gin.HandlerFunc {
