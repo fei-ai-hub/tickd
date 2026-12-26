@@ -280,8 +280,8 @@ func TestMigration009PreservesExistingTasks(t *testing.T) {
 	if err := st.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 10 {
-		t.Fatalf("migration version = %d, want 10", version)
+	if version != 11 {
+		t.Fatalf("migration version = %d, want 11", version)
 	}
 
 	task, err := st.GetTask(ctx, taskID)

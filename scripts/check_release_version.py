@@ -16,12 +16,14 @@ STABLE_VERSION_RE = re.compile(r"^v(\d+\.\d+\.\d+)$")
 CHECKS = [
     ("README.md", "当前版本：`{bare}`"),
     ("README.md", "镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/tickd:{version}`"),
+    ("README.md", "docker pull ghcr.io/fei-ai-hub/tickd:{version}"),
     ("AGENTS.md", "- 版本：`{version}`（应用版本 `{bare}`）。"),
     ("Dockerfile", "ARG VERSION={bare}"),
     ("Makefile", "VERSION ?= {bare}"),
     ("compose.yaml", "image: ghcr.io/fei-ai-hub/tickd:{version}"),
     ("compose.dev.yaml", "image: tickd:{bare}"),
     ("compose.dev.yaml", 'VERSION: "{bare}"'),
+    ("docs/design.md", "| 状态 | {version} 已实现 |"),
     ("docs/design.md", "| 版本 | {version} |"),
     ("docs/design.md", "image: ghcr.io/fei-ai-hub/tickd:{version}"),
 ]
