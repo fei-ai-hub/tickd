@@ -109,6 +109,7 @@ func NewRouter(cfg config.Config, svc *service.Service, credentials *auth.Manage
 
 	operatorAPI := api.Group("", rateLimit, adminOrOperator)
 	operatorAPI.GET("/tasks", h.listTasks)
+	operatorAPI.GET("/tasks/grouped", h.listGroupedTasks)
 	operatorAPI.GET("/tasks/:id", h.getTask)
 	operatorAPI.POST("/tasks/:id/run", h.triggerTask)
 	operatorAPI.GET("/task-groups", h.listTaskGroups)

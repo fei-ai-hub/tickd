@@ -323,6 +323,45 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 {"items": [], "page": 1, "page_size": 20, "total": 0}
 ```
 
+### 分组任务列表
+
+`GET /api/v1/tasks/grouped`
+
+用于 Web 管理界面按任务组展示任务。查询参数：`group_id=<任务组 ID>|none`（可选）。
+
+返回始终包含全部任务组的元数据（含空组，`task_count` 为活跃任务数），任务只包含摘要字段（不返回 `config`）：
+
+- `group_id` 省略或为空：各分组的 `tasks` 包含组内任务，`ungrouped.tasks` 包含未分组任务。
+- `group_id=<任务组 ID>`：仅该分组的 `tasks` 有值，其余分组 `tasks` 为空数组，`ungrouped` 为空。
+- `group_id=none`：所有分组 `tasks` 为空数组，`ungrouped.tasks` 包含未分组任务。
+- 不存在的任务组 ID：返回全部任务组元数据，但各分组与未分组均无任务，`total` 为 `0`。
+
+```json
+{
+  "groups": [
+    {
+      "id": "01a2a3b4-c5d6-7e8f-9012-3456789abcde",
+      "name": "每日签到",
+      "description": "",
+      "task_count": 1,
+      "created_at": "2026-12-12T10:00:00Z",
+      "updated_at": "2026-12-12T10:00:00Z",
+      "tasks": [
+        {
+          "id": "01a2a3b4-c5d6-7e8f-9012-3456789abcdf",
+          "name": "hello",
+          "group_id": "01a2a3b4-c5d6-7e8f-9012-3456789abcde",
+          "group_name": "每日签到",
+          "type": "shell"
+        }
+      ]
+    }
+  ],
+  "ungrouped": {"task_count": 0, "tasks": []},
+  "total": 1
+}
+```
+
 ### 任务详情
 
 `GET /api/v1/tasks/{id}`

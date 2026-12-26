@@ -56,6 +56,79 @@ func (s *Service) ListTaskGroups(ctx context.Context) ([]model.TaskGroup, error)
 	return s.store.ListTaskGroups(ctx)
 }
 
+// TaskGroupTasksView couples a task group with its tasks when groupFilter
+// matches, or with an empty task slice for the other groups in the response.
+type TaskGroupTasksView struct {
+	Group model.TaskGroup
+	Tasks []model.Task
+}
+
+// GroupedTasksView is the grouped task listing used by the Web UI.
+type GroupedTasksView struct {
+	Groups    []TaskGroupTasksView
+	Ungrouped []model.Task
+	Total     int
+}
+
+// ListGroupedTasks returns task groups with their tasks and the ungrouped
+// bucket. groupFilter is empty for all tasks, "none" for ungrouped tasks only,
+// or a task group ID for that group's tasks; all group metadata is always
+// returned so clients can refresh filter options and the management panel.
+func (s *Service) ListGroupedTasks(ctx context.Context, groupFilter string) (*GroupedTasksView, error) {
+	filter := strings.TrimSpace(groupFilter)
+	groups, err := s.store.ListTaskGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tasks, err := s.store.ListAllTasks(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	view := &GroupedTasksView{
+		Groups:    make([]TaskGroupTasksView, len(groups)),
+		Ungrouped: make([]model.Task, 0),
+	}
+	for i := range groups {
+		view.Groups[i] = TaskGroupTasksView{
+			Group: groups[i],
+			Tasks: make([]model.Task, 0),
+		}
+	}
+	if filter == "none" {
+		view.Ungrouped = tasks
+		view.Total = len(tasks)
+		return view, nil
+	}
+	if filter != "" {
+		for i := range view.Groups {
+			if view.Groups[i].Group.ID == filter {
+				view.Groups[i].Tasks = tasks
+				view.Total = len(tasks)
+				return view, nil
+			}
+		}
+		return view, nil
+	}
+	byGroup := make(map[string][]model.Task, len(view.Groups))
+	for _, task := range tasks {
+		if task.GroupID == nil {
+			view.Ungrouped = append(view.Ungrouped, task)
+			continue
+		}
+		byGroup[*task.GroupID] = append(byGroup[*task.GroupID], task)
+	}
+	total := 0
+	for i := range view.Groups {
+		id := view.Groups[i].Group.ID
+		if grouped := byGroup[id]; grouped != nil {
+			view.Groups[i].Tasks = grouped
+		}
+		total += len(view.Groups[i].Tasks)
+	}
+	view.Total = total + len(view.Ungrouped)
+	return view, nil
+}
+
 // CreateTaskGroup validates and persists a new task group.
 func (s *Service) CreateTaskGroup(ctx context.Context, input CreateTaskGroupInput) (*model.TaskGroup, error) {
 	name := strings.TrimSpace(input.Name)
