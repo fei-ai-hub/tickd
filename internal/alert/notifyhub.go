@@ -43,7 +43,9 @@ type NotifyHubConfig struct {
 	Timeout time.Duration
 }
 
-type notifyHubNotification struct {
+var ErrNotifyHubUnconfigured = errors.New("notify-hub is not configured")
+
+type Notification struct {
 	Title    string         `json:"title"`
 	Content  string         `json:"content"`
 	Severity string         `json:"severity"`
@@ -67,7 +69,26 @@ func (d *Dispatcher) ConfigureNotifyHub(cfg *NotifyHubConfig) {
 	d.notifyHub.Store(&stored)
 }
 
-func buildNotifyHubNotification(payload Payload) notifyHubNotification {
+// NotifyHubConfigured reports whether the notify-hub target is currently
+// configured for direct notifications such as the daily failure digest.
+func (d *Dispatcher) NotifyHubConfigured() bool {
+	return d != nil && d.notifyHub.Load() != nil
+}
+
+// SendNotification sends a standalone notification directly through the
+// configured notify-hub target without using the per-run alert queue.
+func (d *Dispatcher) SendNotification(ctx context.Context, notification Notification, idempotencyKey string) error {
+	if d == nil {
+		return ErrNotifyHubUnconfigured
+	}
+	cfg := d.notifyHub.Load()
+	if cfg == nil {
+		return ErrNotifyHubUnconfigured
+	}
+	return sendNotifyHubNotification(ctx, *cfg, notification, idempotencyKey)
+}
+
+func buildNotifyHubNotification(payload Payload) Notification {
 	title := truncateRunes("[tickd] "+payload.Task.Name+" "+payload.Event, notifyHubTitleMaxRunes)
 
 	var content strings.Builder
@@ -111,7 +132,7 @@ func buildNotifyHubNotification(payload Payload) notifyHubNotification {
 		metadata["http_status"] = *payload.Run.HTTPStatus
 	}
 
-	return notifyHubNotification{
+	return Notification{
 		Title:    title,
 		Content:  truncateRunes(content.String(), notifyHubContentMaxRunes),
 		Severity: notifyHubSeverity(payload.Event),
@@ -229,17 +250,20 @@ func notifyHubHTTPError(status int, body []byte) error {
 }
 
 func (d *Dispatcher) deliverNotifyHub(ctx context.Context, payload Payload, cfg NotifyHubConfig) error {
+	notification := buildNotifyHubNotification(payload)
+	idempotencyKey := truncateRunes("tickd-"+payload.Event+"-"+payload.Run.ID, notifyHubIdempotencyKeyLimit)
+	return sendNotifyHubNotification(ctx, cfg, notification, idempotencyKey)
+}
+
+func sendNotifyHubNotification(ctx context.Context, cfg NotifyHubConfig, notification Notification, idempotencyKey string) error {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = defaultNotifyHubTimeout
 	}
-	notification := buildNotifyHubNotification(payload)
 	body, err := json.Marshal(notification)
 	if err != nil {
 		return fmt.Errorf("marshal notify-hub notification: %w", err)
 	}
-
 	endpoint := strings.TrimRight(cfg.BaseURL, "/") + "/api/v1/notifications"
-	idempotencyKey := truncateRunes("tickd-"+payload.Event+"-"+payload.Run.ID, notifyHubIdempotencyKeyLimit)
 	client := &http.Client{
 		Timeout: cfg.Timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
