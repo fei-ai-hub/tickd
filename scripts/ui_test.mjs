@@ -1003,6 +1003,8 @@ try {
   assert.equal(operatorTaskAssign.data.group_name, operatorGroupName);
 
   // Failure task pool: final failures enter the pool and support actions.
+  // Let the rate-limit token bucket recover after the preceding filter burst.
+  await new Promise((resolve) => setTimeout(resolve, 1200));
   const failureTaskName = `ui-failure-${suffix}`;
   const failureTaskCreate = await api('POST', '/api/v1/tasks', {
     name: failureTaskName,
@@ -1134,9 +1136,24 @@ try {
   await failureListPromise;
   await page.locator(`#failure-pool-body tr[data-failure-id="${failureItem.id}"]`).waitFor({ state: 'visible' });
 
-  // Deep link /ui/?view=failures opens the failure pool after restoring session.
+  // Deep link /ui/?view=failures opens the failure pool after restoring session,
+  // including after a transient rate-limit response on the session probe.
+  let failSessionOnce = true;
+  await page.route(`${base}/api/v1/session`, async (route) => {
+    if (route.request().method() === 'GET' && failSessionOnce) {
+      failSessionOnce = false;
+      await route.fulfill({
+        status: 429,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: { code: 'rate_limited', message: 'too many requests' } }),
+      });
+      return;
+    }
+    await route.continue();
+  });
   await page.goto(`${base}/ui/?view=failures`);
   await page.locator('#app').waitFor({ state: 'visible' });
+  await page.unroute(`${base}/api/v1/session`);
   await page.locator('#view-failures').waitFor({ state: 'visible' });
   assert.equal(await page.locator('#tab-failures').getAttribute('aria-selected'), 'true',
     'deep link should activate the failure pool tab');
