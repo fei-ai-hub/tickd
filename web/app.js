@@ -302,7 +302,7 @@
     state.pollHandle = window.setInterval(() => {
       if (document.hidden || state.loading) return;
       const now = Date.now();
-      if (state.currentView !== 'failures' && now - state.lastFailurePoolBadgeAt >= FAILURES_POLL_MS) {
+      if (now - state.lastFailurePoolBadgeAt >= FAILURES_POLL_MS) {
         state.lastFailurePoolBadgeAt = now;
         loadFailurePoolBadge().catch((err) => {
           if (err.message !== 'unauthorized') console.error(err);
@@ -672,12 +672,16 @@
     showLogin('');
   }
 
-  async function loadSession() {
+  async function loadSession(attempt = 0) {
     try {
       const resp = await fetch(API + '/session', { credentials: 'same-origin' });
       if (resp.status === 401) {
         showLogin('');
         return;
+      }
+      if ((resp.status === 429 || resp.status >= 500) && attempt < 2) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1000 * (attempt + 1)));
+        return loadSession(attempt + 1);
       }
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error ? data.error.message : '无法恢复会话');
@@ -705,10 +709,17 @@
       : 'tasks';
     showView(initialView);
     await refreshTaskOptions();
-    await loadRuns();
-    loadFailurePoolBadge().catch((err) => {
-      if (err.message !== 'unauthorized') console.error(err);
-    });
+    try {
+      await loadRuns();
+    } catch (err) {
+      if (err.message === 'unauthorized') return;
+      console.error(err);
+    }
+    if (initialView !== 'failures') {
+      loadFailurePoolBadge().catch((err) => {
+        if (err.message !== 'unauthorized') console.error(err);
+      });
+    }
     startPolling();
   }
 
@@ -2597,10 +2608,6 @@
       $('failure-pool-last-refresh').textContent = `上次刷新：${new Date().toLocaleTimeString()}`;
       if (state.failurePoolState === 'open' && !state.failurePoolGroup) {
         updateFailurePoolBadge(total);
-      } else {
-        loadFailurePoolBadge().catch((err) => {
-          if (err.message !== 'unauthorized') console.error(err);
-        });
       }
     } catch (err) {
       if (requestId === state.failurePoolRequestId) {
@@ -2693,11 +2700,32 @@
 
   async function performFailurePoolAction(item, action) {
     try {
-      await api(`/failure-pool/${encodeURIComponent(item.id)}/${action}`, { method: 'POST' });
+      const updated = await api(`/failure-pool/${encodeURIComponent(item.id)}/${action}`, { method: 'POST' });
       const message = action === 'ignore' ? '已忽略该任务异常'
         : action === 'handle' ? '已标记为已处理' : '已恢复监控';
+      if (updated && item.state !== 'open' && updated.state === 'open') {
+        updateFailurePoolBadge(state.failurePoolOpenTotal + 1);
+      } else if (updated && item.state === 'open' && updated.state !== 'open') {
+        updateFailurePoolBadge(Math.max(0, state.failurePoolOpenTotal - 1));
+      }
+      const states = String(state.failurePoolState || '').split(',').map((value) => value.trim());
+      if (updated && states.includes(updated.state)) {
+        const index = state.failurePool.findIndex((entry) => entry.id === updated.id);
+        if (index >= 0) {
+          state.failurePool[index] = updated;
+        } else {
+          state.failurePool = [updated, ...state.failurePool];
+          state.failurePoolTotal += 1;
+        }
+      } else {
+        const before = state.failurePool.length;
+        state.failurePool = state.failurePool.filter((entry) => entry.id !== item.id);
+        if (state.failurePool.length < before) {
+          state.failurePoolTotal = Math.max(0, state.failurePoolTotal - 1);
+        }
+      }
+      renderFailurePool();
       toast(message);
-      await loadFailurePool();
     } catch (err) {
       if (err.message !== 'unauthorized') {
         setFailurePoolError(err.message);
