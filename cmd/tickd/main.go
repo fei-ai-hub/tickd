@@ -123,6 +123,9 @@ func run() error {
 	if recovered > 0 {
 		logger.Warn("recovered runs left by a previous process", "count", recovered)
 	}
+	if _, err := svc.RecoverPendingAlerts(ctx); err != nil {
+		return fmt.Errorf("recover pending alerts: %w", err)
+	}
 	if err := svc.CleanupOrphanLogs(ctx); err != nil {
 		logger.Warn("cleanup orphan logs failed", "error", err)
 	}
@@ -286,6 +289,13 @@ func shutdown(server *http.Server, run *runner.Runner, sched *scheduler.Schedule
 		logger.Warn("maintenance loop did not stop before shutdown deadline")
 	}
 	allStopped := workersStopped && alertsStopped && schedStopped && maintenanceStopped
+	if workersStopped && alertsStopped {
+		if count, err := st.MarkPendingRunAlertsFailed(context.Background()); err != nil {
+			logger.Error("mark pending run alerts failed during shutdown", "error", err)
+		} else if count > 0 {
+			logger.Warn("marked pending run alerts failed during shutdown", "count", count)
+		}
+	}
 	logger.Info("shutdown complete",
 		"workers_stopped", workersStopped,
 		"alerts_stopped", alertsStopped,

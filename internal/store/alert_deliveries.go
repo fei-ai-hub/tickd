@@ -18,6 +18,23 @@ func (s *SQLiteStore) SetRunAlertStatus(ctx context.Context, runID string, statu
 	return nil
 }
 
+// MarkPendingRunAlertsFailed fails runs whose alert delivery was still in
+// progress when a process stopped. The alert queue is in-memory, so pending
+// statuses cannot survive a restart.
+func (s *SQLiteStore) MarkPendingRunAlertsFailed(ctx context.Context) (int, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE task_runs SET alert_status = ? WHERE alert_status = ?`,
+		string(model.AlertStatusFailed), string(model.AlertStatusPending))
+	if err != nil {
+		return 0, fmt.Errorf("mark pending run alerts failed: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("count pending run alerts: %w", err)
+	}
+	return int(affected), nil
+}
+
 // RecordRunAlertOutcome upserts per-target delivery outcomes for a run and
 // recomputes the aggregate alert status from all persisted delivery rows.
 func (s *SQLiteStore) RecordRunAlertOutcome(ctx context.Context, runID, reason string, deliveries []model.RunAlertDelivery) error {

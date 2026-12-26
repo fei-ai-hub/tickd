@@ -433,8 +433,9 @@ for {
 2. 执行数据库迁移。
 3. 将所有 `running` 运行标记为 `interrupted`，记录恢复时间。
 4. 如果任务配置了 `idempotent = true` 且未超过 `max_attempts`，为 `interrupted` 运行创建一次重试；否则保持终态，等待人工处理。
-5. 启动 Scheduler、Dispatcher、Maintenance。
-6. `queued` 运行保持原状，由 Dispatcher 继续领取。
+5. 将上次进程遗留的 `alert_status = pending` 运行标记为 `failed`（内存告警队列无法跨重启恢复）。
+6. 启动 Scheduler、Dispatcher、Maintenance。
+7. `queued` 运行保持原状，由 Dispatcher 继续领取；`alert_status = failed` 的遗留告警不会自动重发。
 
 **语义说明**
 
@@ -448,7 +449,7 @@ for {
 2. 在总停机预算 `shutdown_timeout`（默认 30 秒）内先等待运行中的 worker；为取消剩余运行和最终落库预留部分预算（最多 10 秒）。
 3. 到达 worker 等待截止时间后取消剩余运行：Shell 进程组发 `SIGTERM`，5 秒后 `SIGKILL`；HTTP 取消请求上下文。
 4. 若 worker 在预算内停止，将未完成运行标记为 `interrupted`，写 `reason = shutdown`。
-5. 在剩余预算内等待告警 Dispatcher、Scheduler 和 Maintenance 停止；全部组件停止后关闭数据库、释放文件锁；仍有组件未停止时保留数据库打开并由进程退出，避免在后台写入期间关闭数据库。
+5. 在剩余预算内等待告警 Dispatcher、Scheduler 和 Maintenance 停止；worker 与告警均停止后把仍为 `pending` 的告警状态标记为 `failed`，全部组件停止后关闭数据库、释放文件锁；仍有组件未停止时保留数据库打开并由进程退出，避免在后台写入期间关闭数据库。
 
 Compose 的 `stop_grace_period` 必须大于 `shutdown_timeout` 并留出余量（默认预算 30 秒、宽限 40 秒）。
 
