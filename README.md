@@ -2,7 +2,7 @@
 
 单机自托管的定时任务执行系统。通过 API 管理 Shell / HTTP 任务，支持 cron、固定间隔和一次性调度，记录每次运行的日志和结果，失败时可通过通用 Webhook 或经 Web 管理界面配置的 notify-hub 告警。
 
-当前版本：`0.13.0`（内置同源 Web 管理界面；DAG 暂不排期）。
+当前版本：`0.14.0`（内置同源 Web 管理界面；DAG 暂不排期）。
 
 ## 特性
 
@@ -63,7 +63,7 @@ docker compose pull
 docker compose up -d
 ```
 
-镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/tickd:v0.13.0`，不要使用 `latest` 或省略 tag。升级时只修改 tag，然后执行 `docker compose pull && docker compose up -d`。
+镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/tickd:v0.14.0`，不要使用 `latest` 或省略 tag。升级时只修改 tag，然后执行 `docker compose pull && docker compose up -d`。
 
 `docker compose pull` 失败（401/403、tag 不存在、架构不匹配、网络失败等）时必须停止并原样报告错误，不得改用本地源码构建、其他 registry 或 `latest` 绕过。
 
@@ -149,7 +149,7 @@ gh workflow run release.yml --ref vX.Y.Z -f release_notes="$(cat release-notes.m
 拉取镜像：
 
 ```bash
-docker pull ghcr.io/fei-ai-hub/tickd:v0.13.0
+docker pull ghcr.io/fei-ai-hub/tickd:v0.14.0
 docker pull ghcr.io/fei-ai-hub/tickd:latest
 ```
 

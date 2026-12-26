@@ -2,8 +2,8 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | v0.13.0 已实现 |
-| 版本 | v0.13.0 |
+| 状态 | v0.14.0 已实现 |
+| 版本 | v0.14.0 |
 | 日期 | 2026-12-18 |
 | 项目 | tickd（独立项目） |
 | 阶段 | 已实现，随代码提交 |
@@ -1125,7 +1125,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 ```yaml
 services:
   tickd:
-    image: ghcr.io/fei-ai-hub/tickd:v0.13.0
+    image: ghcr.io/fei-ai-hub/tickd:v0.14.0
     container_name: tickd
     restart: unless-stopped
     init: true
