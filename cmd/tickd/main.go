@@ -18,6 +18,7 @@ import (
 	"tickd/internal/auth"
 	"tickd/internal/clock"
 	"tickd/internal/config"
+	"tickd/internal/failurepool"
 	"tickd/internal/httpapi"
 	"tickd/internal/instance"
 	"tickd/internal/metrics"
@@ -41,6 +42,10 @@ func run() error {
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
+	}
+	failureSigner, err := failurepool.NewActionSigner(cfg.SecretKey)
+	if err != nil {
+		return fmt.Errorf("initialize failure action signer: %w", err)
 	}
 	logger := newLogger(cfg)
 	slog.SetDefault(logger)
@@ -104,6 +109,7 @@ func run() error {
 	state := runstate.New()
 	alerts := alert.New(cfg, logger, m)
 	svc := service.New(st, cfg, clock.System{}, logger, m, state, alerts)
+	svc.SetFailureActionSigner(failureSigner)
 	alerts.SetResultHandler(svc.RecordAlertOutcome)
 	if err := svc.ConfigureAlerts(ctx); err != nil {
 		return fmt.Errorf("configure alerts: %w", err)
@@ -132,11 +138,16 @@ func run() error {
 	if _, err := svc.Purge(ctx); err != nil {
 		logger.Warn("initial run retention failed", "error", err)
 	}
+	digestWorker, err := failurepool.NewDigestWorker(st, cfg, clock.System{}, logger, m, alerts, failureSigner)
+	if err != nil {
+		return fmt.Errorf("initialize failure digest worker: %w", err)
+	}
 	maintenanceDone := make(chan struct{})
 	go func() {
 		defer close(maintenanceDone)
 		maintenanceLoop(ctx, svc, logger)
 	}()
+	digestWorker.Start(ctx)
 	go sched.Run(ctx)
 	go run.Run(ctx)
 
@@ -182,7 +193,7 @@ func run() error {
 	select {
 	case err := <-serverErr:
 		stop()
-		allStopped := shutdown(server, run, sched, alerts, state, maintenanceDone, st, cfg, logger)
+		allStopped := shutdown(server, run, sched, alerts, digestWorker, state, maintenanceDone, st, cfg, logger)
 		if allStopped {
 			if closeErr := st.Close(); closeErr != nil {
 				logger.Error("close store", "error", closeErr)
@@ -199,7 +210,7 @@ func run() error {
 		logger.Info("shutting down", "timeout", cfg.ShutdownTimeout)
 	}
 
-	allStopped := shutdown(server, run, sched, alerts, state, maintenanceDone, st, cfg, logger)
+	allStopped := shutdown(server, run, sched, alerts, digestWorker, state, maintenanceDone, st, cfg, logger)
 	if allStopped {
 		if closeErr := st.Close(); closeErr != nil {
 			logger.Error("close store", "error", closeErr)
@@ -212,8 +223,8 @@ func run() error {
 }
 
 func shutdown(server *http.Server, run *runner.Runner, sched *scheduler.Scheduler, alerts *alert.Dispatcher,
-	state *runstate.Manager, maintenanceDone <-chan struct{}, st *store.SQLiteStore, cfg config.Config,
-	logger *slog.Logger) bool {
+	digest *failurepool.DigestWorker, state *runstate.Manager, maintenanceDone <-chan struct{},
+	st *store.SQLiteStore, cfg config.Config, logger *slog.Logger) bool {
 	// Stop accepting new API calls first. The scheduler and alert dispatcher
 	// already stop when the signal context is canceled.
 	deadline := time.Now().Add(cfg.ShutdownTimeout)
@@ -288,7 +299,13 @@ func shutdown(server *http.Server, run *runner.Runner, sched *scheduler.Schedule
 	if !maintenanceStopped {
 		logger.Warn("maintenance loop did not stop before shutdown deadline")
 	}
-	allStopped := workersStopped && alertsStopped && schedStopped && maintenanceStopped
+	digestStopped := waitUntil(deadline, func(ctx context.Context) bool {
+		return digest.Wait(ctx)
+	})
+	if !digestStopped {
+		logger.Warn("failure digest worker did not stop before shutdown deadline")
+	}
+	allStopped := workersStopped && alertsStopped && schedStopped && maintenanceStopped && digestStopped
 	if workersStopped && alertsStopped {
 		if count, err := st.MarkPendingRunAlertsFailed(context.Background()); err != nil {
 			logger.Error("mark pending run alerts failed during shutdown", "error", err)
@@ -300,7 +317,8 @@ func shutdown(server *http.Server, run *runner.Runner, sched *scheduler.Schedule
 		"workers_stopped", workersStopped,
 		"alerts_stopped", alertsStopped,
 		"scheduler_stopped", schedStopped,
-		"maintenance_stopped", maintenanceStopped)
+		"maintenance_stopped", maintenanceStopped,
+		"digest_stopped", digestStopped)
 	return allStopped
 }
 

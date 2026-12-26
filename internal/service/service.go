@@ -8,6 +8,7 @@ import (
 	"tickd/internal/alert"
 	"tickd/internal/clock"
 	"tickd/internal/config"
+	"tickd/internal/failurepool"
 	"tickd/internal/metrics"
 	"tickd/internal/model"
 	"tickd/internal/runstate"
@@ -16,14 +17,21 @@ import (
 
 // Service implements task and run business logic.
 type Service struct {
-	store   *store.SQLiteStore
-	cfg     config.Config
-	clock   clock.Clock
-	logger  *slog.Logger
-	metrics *metrics.Metrics
-	state   *runstate.Manager
-	alerts  *alert.Dispatcher
-	wake    func()
+	store         *store.SQLiteStore
+	cfg           config.Config
+	clock         clock.Clock
+	logger        *slog.Logger
+	metrics       *metrics.Metrics
+	state         *runstate.Manager
+	alerts        *alert.Dispatcher
+	failureSigner *failurepool.ActionSigner
+	wake          func()
+}
+
+// SetFailureActionSigner installs the HMAC signer used for failure action
+// confirmation links.
+func (s *Service) SetFailureActionSigner(signer *failurepool.ActionSigner) {
+	s.failureSigner = signer
 }
 
 // New creates a Service.
