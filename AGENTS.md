@@ -12,7 +12,7 @@
 
 - 单机自托管定时任务执行系统：支持 Shell / HTTP 任务、5 字段 cron / interval / once 调度、超时重试、并发控制、运行历史与日志、通用 Webhook 与 notify-hub 告警，内置同源 Web 管理界面。
 - 入口：`cmd/tickd`；业务代码：`internal/`；Web UI：`web/`；签到插件：`checkins/`；设计文档：`docs/design.md`；接口文档：`docs/api.md`。
-- 版本：`v0.12.0`（应用版本 `0.12.0`）。应用版本号由 `Dockerfile` / `Makefile` / Compose build arg `VERSION` 注入，镜像 tag 为 `ghcr.io/fei-ai-hub/tickd:vX.Y.Z`。
+- 版本：`v0.13.0`（应用版本 `0.13.0`）。应用版本号由 `Dockerfile` / `Makefile` / Compose build arg `VERSION` 注入，镜像 tag 为 `ghcr.io/fei-ai-hub/tickd:vX.Y.Z`。
 - 默认分支为 `main`，受分支保护：禁止直接 push、force push 或删除，所有改动必须通过 PR 合入。
 
 ## 开发命令
