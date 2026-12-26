@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -80,17 +81,34 @@ func isJSONContentType(value string) bool {
 
 func bindJSON(c *gin.Context, dst any) error {
 	dec := json.NewDecoder(c.Request.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
 		var maxBytes *http.MaxBytesError
 		if errors.As(err, &maxBytes) {
 			return maxBytes
 		}
-		return &service.ValidationError{Field: "body", Message: "invalid JSON body", Code: "invalid_request"}
+		return invalidJSONBody()
 	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return &service.ValidationError{Field: "body", Message: "invalid JSON body", Code: "invalid_request"}
+		var maxBytes *http.MaxBytesError
+		if errors.As(err, &maxBytes) {
+			return maxBytes
+		}
+		return invalidJSONBody()
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return invalidJSONBody()
+	}
+	strict := json.NewDecoder(bytes.NewReader(raw))
+	strict.DisallowUnknownFields()
+	if err := strict.Decode(dst); err != nil {
+		return invalidJSONBody()
 	}
 	return nil
+}
+
+func invalidJSONBody() error {
+	return &service.ValidationError{Field: "body", Message: "invalid JSON body", Code: "invalid_request"}
 }
