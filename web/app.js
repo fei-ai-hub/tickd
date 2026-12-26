@@ -38,6 +38,7 @@
     runsRequestId: 0,
     runSummaryRequestId: 0,
     checkins: [],
+    expandedCheckins: new Set(),
     checkinsLoaded: false,
     checkinsLoading: false,
     currentView: 'tasks',
@@ -343,6 +344,7 @@
     state.runLogWrap = true;
     state.loading = false;
     state.checkins = [];
+    state.expandedCheckins = new Set();
     state.checkinsLoaded = false;
     state.checkinsLoading = false;
     clear($('tasks-body'));
@@ -2140,6 +2142,10 @@
   function renderCheckins() {
     const list = $('checkins-list');
     clear(list);
+    const present = new Set(state.checkins.map((plugin) => plugin.id));
+    for (const pluginId of state.expandedCheckins) {
+      if (!present.has(pluginId)) state.expandedCheckins.delete(pluginId);
+    }
     $('checkins-empty').hidden = state.checkins.length !== 0;
     for (const plugin of state.checkins) {
       list.appendChild(renderCheckinCard(plugin));
@@ -2147,11 +2153,30 @@
   }
 
   function renderCheckinCard(plugin) {
-    const panel = el('div', 'panel checkin-card');
-    const head = el('div', 'panel-head');
-    const info = el('div');
-    info.appendChild(el('h2', '', plugin.name));
-    if (plugin.description) info.appendChild(el('p', 'muted', plugin.description));
+    const card = document.createElement('details');
+    card.className = 'panel checkin-card';
+    card.dataset.pluginId = plugin.id;
+    card.open = state.expandedCheckins.has(plugin.id);
+    card.addEventListener('toggle', () => {
+      if (card.open) {
+        state.expandedCheckins.add(plugin.id);
+      } else {
+        state.expandedCheckins.delete(plugin.id);
+      }
+    });
+
+    const summary = document.createElement('summary');
+    summary.className = 'checkin-summary';
+    summary.appendChild(el('span', 'checkin-title', plugin.name));
+    const chevron = el('span', 'checkin-chevron', '▸');
+    chevron.setAttribute('aria-hidden', 'true');
+    summary.appendChild(chevron);
+    card.appendChild(summary);
+
+    const detail = el('div', 'checkin-detail');
+    if (plugin.description) {
+      detail.appendChild(el('p', 'muted checkin-description', plugin.description));
+    }
 
     const meta = el('div', 'meta');
     const configured = el('span');
@@ -2183,9 +2208,7 @@
       if (plugin.last_run.error) last.title = plugin.last_run.error;
       meta.appendChild(last);
     }
-    info.appendChild(meta);
-    head.appendChild(info);
-    panel.appendChild(head);
+    detail.appendChild(meta);
 
     const form = document.createElement('form');
     form.className = 'checkin-form';
@@ -2306,8 +2329,9 @@
         save.disabled = false;
       }
     });
-    panel.appendChild(form);
-    return panel;
+    detail.appendChild(form);
+    card.appendChild(detail);
+    return card;
   }
 
   async function runCheckin(plugin) {

@@ -335,6 +335,15 @@ try {
   if (hasFixture) {
     const fixture = page.locator('.checkin-card', { hasText: 'UI Fixture' });
     await fixture.waitFor({ state: 'visible' });
+    assert.equal(await fixture.evaluate((node) => node.open), false,
+      'checkin card should start collapsed');
+    assert.equal(await fixture.locator('.checkin-detail').isVisible(), false,
+      'collapsed checkin card should hide details');
+    assert.equal((await fixture.locator('.checkin-title').textContent()).trim(), 'UI Fixture');
+    await fixture.locator('.checkin-summary').click();
+    assert.equal(await fixture.evaluate((node) => node.open), true,
+      'clicking checkin title should expand card');
+    await fixture.locator('.checkin-detail').waitFor({ state: 'visible' });
     assert.equal(await fixture.locator('#checkin-ui-fixture-MODE').inputValue(), 'a',
       'select should use manifest default');
     assert.equal(await fixture.locator('#checkin-ui-fixture-ENABLED').isChecked(), true,
@@ -360,6 +369,10 @@ try {
     assert.ok(savedFixture.task_id, 'checkin save should create a task');
     createdTaskIDs.push(savedFixture.task_id);
     await checkinReloadPromise;
+    const reloadedFixture = page.locator('.checkin-card', { hasText: 'UI Fixture' });
+    await reloadedFixture.waitFor({ state: 'visible' });
+    assert.equal(await reloadedFixture.evaluate((node) => node.open), true,
+      'saved checkin card should remain expanded after reload');
     const checkinCleanup = await api('DELETE', `/api/v1/tasks/${savedFixture.task_id}`);
     const checkinCleanupIndex = createdTaskIDs.indexOf(savedFixture.task_id);
     if (checkinCleanupIndex >= 0) createdTaskIDs.splice(checkinCleanupIndex, 1);

@@ -269,10 +269,44 @@ tbody tr:hover { background: #fafcff; }
 .form-grid .actions { padding-top: 4px; }
 
 /* Check-ins */
-.checkin-list { display: grid; gap: 16px; }
-.checkin-card .panel-head { align-items: flex-start; }
-.checkin-card .meta { margin-top: 8px; }
-.checkin-form { display: flex; flex-direction: column; gap: 14px; padding: 16px 18px; }
+.checkin-list { display: grid; gap: 12px; }
+.checkin-card { margin-bottom: 0; }
+.checkin-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.checkin-summary::-webkit-details-marker { display: none; }
+.checkin-summary:hover { background: #fafcff; }
+.checkin-summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.checkin-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.checkin-chevron {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 12px;
+  transition: transform .15s;
+}
+.checkin-card[open] .checkin-chevron { transform: rotate(90deg); }
+.checkin-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px 18px 16px;
+  border-top: 1px solid var(--line);
+}
+.checkin-description { margin: 0; }
+.checkin-card .meta { margin-top: 0; }
+.checkin-form { display: flex; flex-direction: column; gap: 14px; padding: 0; }
 .checkin-fields { display: grid; gap: 12px; }
 .checkin-form textarea { min-height: 88px; }
 .checkin-form input[type="checkbox"].checkin-checkbox { width: auto; margin-top: 2px; }
