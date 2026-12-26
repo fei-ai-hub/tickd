@@ -51,22 +51,34 @@ func (s *SQLiteStore) LatestRunForTask(ctx context.Context, taskID string) (*mod
 	return run, nil
 }
 
-// ListRuns returns a paginated run listing.
-func (s *SQLiteStore) ListRuns(ctx context.Context, filter RunFilter) (Page[model.TaskRun], error) {
-	filter.Page, filter.PageSize = normalizePage(filter.Page, filter.PageSize)
+// BuildRunWhere builds shared run list/summary filters. Placeholder order
+// follows the returned args.
+func buildRunWhere(filter RunFilter) (string, []any) {
 	where := []string{"1 = 1"}
-	args := make([]any, 0, 6)
+	args := make([]any, 0, 10)
 	if filter.TaskID != "" {
 		where = append(where, "task_id = ?")
 		args = append(args, filter.TaskID)
 	}
-	if filter.Status != "" {
-		where = append(where, "status = ?")
-		args = append(args, filter.Status)
+	if len(filter.Statuses) > 0 {
+		where = append(where, "status IN ("+placeholders(len(filter.Statuses))+")")
+		for _, value := range filter.Statuses {
+			args = append(args, value)
+		}
+	}
+	if len(filter.AlertStatuses) > 0 {
+		where = append(where, "alert_status IN ("+placeholders(len(filter.AlertStatuses))+")")
+		for _, value := range filter.AlertStatuses {
+			args = append(args, value)
+		}
 	}
 	if filter.Trigger != "" {
 		where = append(where, "trigger = ?")
 		args = append(args, filter.Trigger)
+	}
+	if filter.RetryOfRunID != "" {
+		where = append(where, "retry_of_run_id = ?")
+		args = append(args, filter.RetryOfRunID)
 	}
 	if filter.From != nil {
 		where = append(where, "created_at >= ?")
@@ -76,7 +88,20 @@ func (s *SQLiteStore) ListRuns(ctx context.Context, filter RunFilter) (Page[mode
 		where = append(where, "created_at <= ?")
 		args = append(args, timeToMillis(*filter.To))
 	}
-	clause := strings.Join(where, " AND ")
+	return strings.Join(where, " AND "), args
+}
+
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+// ListRuns returns a paginated run listing.
+func (s *SQLiteStore) ListRuns(ctx context.Context, filter RunFilter) (Page[model.TaskRun], error) {
+	filter.Page, filter.PageSize = normalizePage(filter.Page, filter.PageSize)
+	clause, args := buildRunWhere(filter)
 
 	var total int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_runs WHERE `+clause, args...).Scan(&total); err != nil {
@@ -100,6 +125,31 @@ func (s *SQLiteStore) ListRuns(ctx context.Context, filter RunFilter) (Page[mode
 		return Page[model.TaskRun]{}, fmt.Errorf("list runs: %w", err)
 	}
 	return Page[model.TaskRun]{Items: items, Total: total, Page: filter.Page, PageSize: filter.PageSize}, nil
+}
+
+// RunSummary aggregates run counts and duration for the scope filters.
+func (s *SQLiteStore) RunSummary(ctx context.Context, filter RunFilter) (RunSummary, error) {
+	clause, args := buildRunWhere(filter)
+	var summary RunSummary
+	err := s.db.QueryRowContext(ctx, `SELECT
+		COUNT(*),
+		COALESCE(SUM(CASE WHEN status IN ('queued', 'running') THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN status IN ('failed', 'timed_out') THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN alert_status IN ('failed', 'partial', 'dropped') THEN 1 ELSE 0 END), 0),
+		COALESCE(CAST(AVG(CASE WHEN finished_at IS NOT NULL THEN duration_ms END) AS INTEGER), 0)
+		FROM task_runs WHERE `+clause, args...).Scan(
+		&summary.Total,
+		&summary.Running,
+		&summary.Succeeded,
+		&summary.Failed,
+		&summary.AlertAbnormal,
+		&summary.AvgDurationMS,
+	)
+	if err != nil {
+		return RunSummary{}, fmt.Errorf("summarize runs: %w", err)
+	}
+	return summary, nil
 }
 
 // EnqueueScheduledRun atomically advances a task schedule and records its run.

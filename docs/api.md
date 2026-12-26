@@ -464,7 +464,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 
 `GET /api/v1/runs`
 
-查询参数：`task_id`、`status`、`trigger`、`from`、`to`（RFC3339）、`page`、`page_size`。
+查询参数：`task_id`、`status`、`alert_status`、`trigger`、`retry_of_run_id`、`from`、`to`（RFC3339）、`page`、`page_size`。`status` 与 `alert_status` 支持逗号分隔多个值并匹配任一值（例如 `status=failed,timed_out`、`alert_status=failed,partial,dropped`）；`retry_of_run_id` 用于查询某次运行的下一次重试。
 
 列表项为运行对象（字段与运行详情相同），包含通知/告警投递汇总状态 `alert_status`，**不包含** `alert_deliveries` 明细，避免列表变重。
 
@@ -497,6 +497,25 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
   "total": 1
 }
 ```
+
+### 运行概览（统计）
+
+`GET /api/v1/runs/summary`
+
+查询参数：`task_id`、`trigger`、`from`、`to`（RFC3339）。统计范围按任务、触发方式和时间范围过滤，不应用 `status`、`alert_status` 或分页参数。
+
+```json
+{
+  "total": 128,
+  "running": 2,
+  "succeeded": 120,
+  "failed": 6,
+  "alert_abnormal": 1,
+  "avg_duration_ms": 1800
+}
+```
+
+字段说明：`total` 为范围内运行总数；`running` 包含 `queued` 与 `running`；`succeeded` 为 `succeeded`；`failed` 包含 `failed` 与 `timed_out`；`alert_abnormal` 为 `alert_status` 属于 `failed`/`partial`/`dropped` 的运行数；`avg_duration_ms` 为已结束运行的平均耗时（毫秒）。
 
 ### 运行详情
 

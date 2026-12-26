@@ -30,15 +30,28 @@ type TaskFilter struct {
 	PageSize int
 }
 
-// RunFilter selects runs for a paginated listing.
+// RunFilter selects runs for a paginated listing. Statuses and AlertStatuses
+// match any of the listed values when non-empty.
 type RunFilter struct {
-	TaskID   string
-	Status   string
-	Trigger  string
-	From     *time.Time
-	To       *time.Time
-	Page     int
-	PageSize int
+	TaskID        string
+	Statuses      []string
+	AlertStatuses []string
+	Trigger       string
+	RetryOfRunID  string
+	From          *time.Time
+	To            *time.Time
+	Page          int
+	PageSize      int
+}
+
+// RunSummary aggregates run counts and duration for the given scope filters.
+type RunSummary struct {
+	Total         int
+	Running       int
+	Succeeded     int
+	Failed        int
+	AlertAbnormal int
+	AvgDurationMS int64
 }
 
 // Page is a generic paginated result.

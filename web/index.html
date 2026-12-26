@@ -313,14 +313,34 @@
         <div class="section-head">
           <div>
             <h1>运行记录</h1>
-            <p class="muted">查看执行结果、耗时和完整日志。</p>
+            <p class="muted">查看执行结果、通知状态、耗时和完整日志；自动刷新每 5 秒一次。</p>
           </div>
           <div class="actions">
+            <span id="runs-last-refresh" class="muted" aria-live="polite"></span>
+            <button id="runs-auto-refresh-toggle" class="ghost" type="button" aria-pressed="true">暂停自动刷新</button>
             <button id="refresh-runs-btn" class="ghost" type="button">刷新</button>
           </div>
         </div>
 
-        <div class="panel filters">
+        <div id="run-summary" class="summary-grid" aria-label="当前筛选范围运行概览">
+          <div class="summary-card"><span class="summary-label">总运行</span><strong id="run-summary-total">—</strong></div>
+          <div class="summary-card"><span class="summary-label">运行中</span><strong id="run-summary-running">—</strong></div>
+          <div class="summary-card"><span class="summary-label">成功</span><strong id="run-summary-succeeded">—</strong></div>
+          <div class="summary-card"><span class="summary-label">失败/超时</span><strong id="run-summary-failed">—</strong></div>
+          <div class="summary-card"><span class="summary-label">平均耗时</span><strong id="run-summary-avg">—</strong></div>
+          <div class="summary-card alert"><span class="summary-label">通知异常</span><strong id="run-summary-alert-abnormal">—</strong></div>
+        </div>
+
+        <div class="quick-views" role="group" aria-label="快捷状态视图">
+          <button class="chip active" type="button" data-runs-quick="all" aria-pressed="true">全部</button>
+          <button class="chip" type="button" data-runs-quick="running" aria-pressed="false">运行中</button>
+          <button class="chip" type="button" data-runs-quick="succeeded" aria-pressed="false">成功</button>
+          <button class="chip" type="button" data-runs-quick="failed" aria-pressed="false">失败/超时</button>
+          <button class="chip" type="button" data-runs-quick="canceled" aria-pressed="false">已取消</button>
+          <button class="chip" type="button" data-runs-quick="alert_abnormal" aria-pressed="false">通知异常</button>
+        </div>
+
+        <div class="panel filters runs-filters">
           <div class="field">
             <label for="runs-task-filter">任务</label>
             <select id="runs-task-filter"><option value="">全部任务</option></select>
@@ -329,15 +349,71 @@
             <label for="runs-status-filter">状态</label>
             <select id="runs-status-filter">
               <option value="">全部状态</option>
-              <option value="queued">queued</option>
-              <option value="running">running</option>
-              <option value="succeeded">succeeded</option>
-              <option value="failed">failed</option>
-              <option value="timed_out">timed_out</option>
-              <option value="canceled">canceled</option>
-              <option value="skipped">skipped</option>
-              <option value="interrupted">interrupted</option>
+              <option value="queued,running">运行中（含排队）</option>
+              <option value="queued">排队中</option>
+              <option value="running">运行中</option>
+              <option value="succeeded">成功</option>
+              <option value="failed,timed_out">失败/超时</option>
+              <option value="failed">失败</option>
+              <option value="timed_out">超时</option>
+              <option value="canceled">已取消</option>
+              <option value="skipped">已跳过</option>
+              <option value="interrupted">已中断</option>
             </select>
+          </div>
+          <div class="field">
+            <label for="runs-alert-status-filter">通知</label>
+            <select id="runs-alert-status-filter">
+              <option value="">全部通知</option>
+              <option value="failed,partial,dropped">通知异常（失败/部分失败/丢弃）</option>
+              <option value="sent">已发送</option>
+              <option value="partial">部分失败</option>
+              <option value="failed">发送失败</option>
+              <option value="dropped">队列已满丢弃</option>
+              <option value="unconfigured">未配置通知</option>
+              <option value="pending">发送中</option>
+              <option value="disabled">通知关闭</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="runs-trigger-filter">触发方式</label>
+            <select id="runs-trigger-filter">
+              <option value="">全部触发方式</option>
+              <option value="schedule">定时</option>
+              <option value="manual">手动</option>
+              <option value="retry">重试</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="runs-range-filter">时间范围</label>
+            <select id="runs-range-filter">
+              <option value="">全部时间</option>
+              <option value="1h">最近 1 小时</option>
+              <option value="24h">最近 24 小时</option>
+              <option value="7d">最近 7 天</option>
+              <option value="custom">自定义</option>
+            </select>
+          </div>
+          <div id="runs-custom-range" class="custom-range" hidden>
+            <div class="field">
+              <label for="runs-from-filter">开始时间</label>
+              <input id="runs-from-filter" type="datetime-local">
+            </div>
+            <div class="field">
+              <label for="runs-to-filter">结束时间</label>
+              <input id="runs-to-filter" type="datetime-local">
+            </div>
+          </div>
+          <div class="field field-narrow">
+            <label for="runs-page-size-filter">每页条数</label>
+            <select id="runs-page-size-filter">
+              <option value="20">20 条</option>
+              <option value="50">50 条</option>
+              <option value="100">100 条</option>
+            </select>
+          </div>
+          <div class="field field-action">
+            <button id="runs-reset-filters" class="ghost" type="button">重置筛选</button>
           </div>
         </div>
 
@@ -349,7 +425,10 @@
               </thead>
               <tbody id="runs-body"></tbody>
             </table>
-            <p id="runs-empty" class="empty" hidden>没有运行记录。</p>
+            <div id="runs-empty" class="empty" hidden>
+              <span id="runs-empty-text">没有运行记录。</span>
+              <button id="runs-clear-filters" class="ghost small" type="button" hidden>清除筛选</button>
+            </div>
           </div>
           <div class="pager">
             <button id="runs-prev" class="ghost" type="button">上一页</button>
@@ -369,11 +448,37 @@
               <button id="run-close-btn" class="ghost" type="button">关闭</button>
             </div>
           </div>
+          <div id="run-result-detail" class="detail-block" hidden>
+            <div class="detail-label">执行结果</div>
+            <div id="run-result-list" class="meta"></div>
+          </div>
           <div id="run-alert-detail" class="detail-block" hidden>
             <div class="detail-label">通知发送情况</div>
             <div id="run-alert-list" class="meta"></div>
           </div>
-          <pre id="run-log" class="log"></pre>
+          <div class="log-section">
+            <div class="log-toolbar">
+              <div class="log-search">
+                <input id="run-log-search" type="search" placeholder="搜索日志关键词" aria-label="搜索日志" autocomplete="off">
+                <span id="run-log-match-count" class="muted" aria-live="polite"></span>
+                <button id="run-log-prev-match" class="ghost small" type="button" disabled>上一个</button>
+                <button id="run-log-next-match" class="ghost small" type="button" disabled>下一个</button>
+              </div>
+              <div class="actions log-actions">
+                <select id="run-log-lines" aria-label="日志行数">
+                  <option value="200">200 行</option>
+                  <option value="500" selected>500 行</option>
+                  <option value="2000">2000 行</option>
+                  <option value="5000">5000 行</option>
+                </select>
+                <button id="run-log-refresh-btn" class="ghost small" type="button" disabled>刷新日志</button>
+                <button id="run-log-copy-btn" class="ghost small" type="button" disabled>复制</button>
+                <button id="run-log-download-btn" class="ghost small" type="button" disabled>下载</button>
+                <label class="log-wrap-toggle"><input id="run-log-wrap" type="checkbox" checked> 自动换行</label>
+              </div>
+            </div>
+            <pre id="run-log" class="log"></pre>
+          </div>
         </div>
       </section>
     </main>

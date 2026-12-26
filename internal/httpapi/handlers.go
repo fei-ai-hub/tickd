@@ -156,6 +156,27 @@ func (h *Handlers) listRuns(c *gin.Context) {
 	c.JSON(http.StatusOK, runListResponse{Items: items, Page: page.Page, PageSize: page.PageSize, Total: page.Total})
 }
 
+func (h *Handlers) runSummary(c *gin.Context) {
+	filter, err := h.parseRunSummaryFilter(c)
+	if err != nil {
+		h.fail(c, err)
+		return
+	}
+	summary, err := h.service.RunSummary(c.Request.Context(), filter)
+	if err != nil {
+		h.fail(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, runSummaryDTO{
+		Total:         summary.Total,
+		Running:       summary.Running,
+		Succeeded:     summary.Succeeded,
+		Failed:        summary.Failed,
+		AlertAbnormal: summary.AlertAbnormal,
+		AvgDurationMS: summary.AvgDurationMS,
+	})
+}
+
 func (h *Handlers) getRun(c *gin.Context) {
 	ctx := c.Request.Context()
 	run, err := h.service.GetRun(ctx, c.Param("id"))
@@ -254,12 +275,29 @@ func parseTaskFilter(c *gin.Context) (store.TaskFilter, error) {
 }
 
 func (h *Handlers) parseRunFilter(c *gin.Context) (store.RunFilter, error) {
+	filter, err := parseRunScopeFilter(c)
+	if err != nil {
+		return filter, err
+	}
+	filter.Statuses = parseCSVQuery(c.Query("status"))
+	filter.AlertStatuses = parseCSVQuery(c.Query("alert_status"))
+	filter.RetryOfRunID = strings.TrimSpace(c.Query("retry_of_run_id"))
+	page, size, err := parsePage(c)
+	if err != nil {
+		return filter, err
+	}
+	filter.Page, filter.PageSize = page, size
+	return filter, nil
+}
+
+func (h *Handlers) parseRunSummaryFilter(c *gin.Context) (store.RunFilter, error) {
+	return parseRunScopeFilter(c)
+}
+
+func parseRunScopeFilter(c *gin.Context) (store.RunFilter, error) {
 	filter := store.RunFilter{
-		TaskID:   strings.TrimSpace(c.Query("task_id")),
-		Status:   strings.TrimSpace(c.Query("status")),
-		Trigger:  strings.TrimSpace(c.Query("trigger")),
-		Page:     1,
-		PageSize: defaultPageSize,
+		TaskID:  strings.TrimSpace(c.Query("task_id")),
+		Trigger: strings.TrimSpace(c.Query("trigger")),
 	}
 	if raw := strings.TrimSpace(c.Query("from")); raw != "" {
 		value, err := time.Parse(time.RFC3339, raw)
@@ -275,12 +313,22 @@ func (h *Handlers) parseRunFilter(c *gin.Context) (store.RunFilter, error) {
 		}
 		filter.To = &value
 	}
-	page, size, err := parsePage(c)
-	if err != nil {
-		return filter, err
-	}
-	filter.Page, filter.PageSize = page, size
 	return filter, nil
+}
+
+func parseCSVQuery(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	values := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if value := strings.TrimSpace(part); value != "" {
+			values = append(values, value)
+		}
+	}
+	return values
 }
 
 func parsePage(c *gin.Context) (int, int, error) {
