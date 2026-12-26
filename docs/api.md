@@ -22,7 +22,7 @@ Authorization: Bearer <key>
 | 密钥 | 权限 |
 |---|---|
 | `TICKD_ADMIN_KEY` | 全部权限 |
-| `TICKD_OPERATOR_KEY` | 读取任务、任务组和运行、手动触发、取消运行、读取日志；不能创建、修改、删除、暂停/恢复任务，也不能创建、修改、删除任务组 |
+| `TICKD_OPERATOR_KEY` | 读取任务、任务组、运行和失败任务池、手动触发、取消运行、读取日志、对失败任务池执行忽略/已处理/恢复；不能创建、修改、删除、暂停/恢复任务，也不能创建、修改、删除任务组 |
 
 API Key 只用于程序化 API 客户端，不能用于 Web UI 登录。认证失败按客户端 IP 限流。响应头 `X-Request-ID` 可用于排查。
 
@@ -681,11 +681,87 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 - `enabled=true` 时 `url` 和发送密钥必填；`timeout_seconds` 范围 5~300，省略或 0 默认 25。
 - 渠道查询响应：`{"items":[{"id":"...","name":"...","type":"...","min_severity":"warning"}]}`。未保存地址或发送密钥返回 `400 invalid_request`；上游失败返回 `502 upstream_error`，消息仅包含脱敏分类/状态码或路由错误码（`route_not_configured`、`route_unavailable`、`route_disabled`），不包含发送密钥、地址或响应体。
 
+## 失败任务池接口
+
+失败任务池按任务记录最终失败后的当前异常（`failed`/`timed_out` 且重试链结束；`interrupted`/`canceled`/`skipped` 和等待重试的运行不入池）。任务后续最终成功会自动将异常标记为 `resolved`。管理员和运维（API Key 或 Web UI 会话）都可以查看池并执行忽略、已处理和恢复监控；会话写请求需要 CSRF token，未知请求体字段返回 `400 invalid_request`。
+
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| GET | `/api/v1/failure-pool` | admin/operator | 查询失败任务池；默认 `state=open` |
+| POST | `/api/v1/failure-pool/{id}/ignore` | admin/operator | 将当前异常标记为已忽略（`ignored`） |
+| POST | `/api/v1/failure-pool/{id}/handle` | admin/operator | 将当前异常标记为已处理（`handled`） |
+| POST | `/api/v1/failure-pool/{id}/restore` | admin/operator | 将已忽略/已处理项恢复为待处理（`open`） |
+| GET | `/failure-action?token=...` | 有效 token | HTML 确认页；只展示操作确认，不修改状态 |
+| POST | `/failure-action` | 有效 token | 表单字段 `token`；执行忽略/已处理并返回 HTML 结果页 |
+
+列表查询参数：
+
+- `state`：状态过滤，支持逗号多值；省略默认 `open`。取值 `open`（待处理）、`ignored`（已忽略）、`handled`（已处理）、`resolved`（已恢复）。
+- `task_id`：按任务 ID 精确过滤。
+- `group_id`：任务组 ID；`none` 仅返回未分组任务。
+- `q`：按任务名称或错误摘要模糊匹配（不区分大小写，最多 128 个 Unicode 字符）。
+- `page`（默认 1）、`page_size`（默认 20，最大 100）。
+
+列表响应：
+
+```json
+{
+  "items": [
+    {
+      "id": "01a2b1a6-8a25-7bc1-b968-29672b644732",
+      "task_id": "01a2b1a6-8aa0-7c3b-9e3c-0f5e38d8a001",
+      "task_name": "backup",
+      "task_type": "shell",
+      "group_id": "01a2b1a6-8a25-7bc1-b968-29672b644700",
+      "group_name": "运维",
+      "latest_run_id": "01a2b1a6-8a25-7bc1-b968-29672b644799",
+      "status": "failed",
+      "error_summary": "exit code 1",
+      "failure_count": 2,
+      "first_failed_at": "2026-12-26T01:00:01Z",
+      "last_failed_at": "2026-12-26T03:00:01Z",
+      "state": "open",
+      "state_changed_at": "2026-12-26T01:00:01Z",
+      "created_at": "2026-12-26T01:00:01Z",
+      "updated_at": "2026-12-26T03:00:01Z"
+    }
+  ],
+  "page": 1,
+  "page_size": 20,
+  "total": 1
+}
+```
+
+字段说明：
+
+- `id` 为失败池项 ID（UUIDv7），`task_id`/`task_name`/`task_type` 为任务及最近失败快照；`group_id`/`group_name` 为查询时当前任务组，未分组分别为 `null`/`""`。
+- `latest_run_id` 是最近一次最终失败运行 ID；运行记录被保留策略清理后变为 `null`，池中的错误摘要、时间和次数快照继续保留。
+- `status` 为 `failed` 或 `timed_out`；`error_summary` 为最近失败的脱敏单行摘要（最多 512 个 Unicode 字符）；`failure_count` 为本轮连续最终失败次数；时间均为 RFC3339 UTC。
+- `state` 取值 `open`/`ignored`/`handled`/`resolved`。
+- 列表项为空时 `items` 返回 `[]`；非法状态、过长 `q` 或分页参数返回 `400 invalid_request`，不存在资源返回 `404 not_found`。
+
+动作接口：
+
+- `POST` 请求体为空或严格空对象 `{}`；未知字段、`null` 或其他 JSON 返回 `400 invalid_request`。
+- `ignore`/`handle` 对已处于目标状态的项幂等返回 `200`；`resolved` 项返回 `409 conflict`；不存在的 id 返回 `404 not_found`。
+- `restore` 可将 `ignored`/`handled` 恢复为 `open`；`open` 重复恢复幂等返回 `200`；`resolved` 返回 `409 conflict`。
+- 成功返回更新后的失败池对象；审计记录操作动作、来源（`web_ui`/`api`/`digest_link`）、操作者角色和请求信息，不记录 token。
+
+### 签名操作确认页
+
+- 每日 notify-hub 汇总中的每个任务包含忽略/已处理两个签名链接，格式为 `/failure-action?token=<token>`。token 使用由 `TICKD_SECRET_KEY` 派生的 HMAC-SHA256 密钥签名，固定 30 天过期，载荷绑定 `action`、`pool_id`、`task_id` 和失败运行 `run_id`（运行已清理时为空字符串）。
+- `GET /failure-action?token=...` 只返回 HTML 确认页，不修改状态；`POST /failure-action` 使用 `application/x-www-form-urlencoded` 表单字段 `token` 执行动作并返回 HTML 结果页。
+- token 无效、被篡改或过期返回 `400` HTML 错误页；token 指向旧失败运行、任务已恢复/已删除或重复提交时返回 `200` 友好结果页且不误改最新状态；重复提交幂等。
+- 页面为服务端渲染并转义任务名和错误摘要，不加载脚本或外部资源，设置 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY` 和严格 CSP；确认/提交接口按 IP 限流，访问日志不记录查询串 token。
+- 每日汇总默认关闭（`TICKD_FAILURE_DIGEST_ENABLED=false`）；启用后要求配置 `TICKD_PUBLIC_URL`、`TICKD_FAILURE_DIGEST_TIME`（默认 `09:00`）和 `TICKD_FAILURE_DIGEST_TIMEZONE`（默认 `Asia/Shanghai`），每天当地计划时间存在 `open` 项时经已保存的 notify-hub 配置发送一次，空池/未配置/失败仅记录当天状态不重复推送。
+
 ## 系统接口
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/ui/` | Web 管理界面 |
+| GET | `/failure-action?token=...` | 失败任务处理确认页（无脚本、服务端渲染） |
+| POST | `/failure-action` | 执行签名操作链接（表单字段 `token`） |
 | GET | `/healthz` | 进程存活 |
 | GET | `/readyz` | 数据库可读且调度器心跳正常 |
 | GET | `/metrics` | Prometheus 文本格式 |

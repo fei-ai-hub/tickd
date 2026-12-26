@@ -10,8 +10,9 @@
 - 任务组（纯分组管理）：管理员创建/改名/删除任务组并将任务归属到单个组，任务页按任务组分级展示（可折叠分组）并支持按组或未分组筛选；组内任务调度、执行、告警等完全独立，删除任务组仅解除归属不删除任务
 - 镜像内置 Python 3 和 git，可直接调度 Python 脚本和需要拉取仓库的任务
 - `checkins/` 目录附带可由 tickd 调度的网站每日签到脚本（V2EX、NodeSeek）
-- 内置同源 Web 管理界面：任务创建/编辑/暂停/触发、任务组管理与按任务组分级展示/筛选、签到插件折叠展示与配置、运行概览与快捷视图、多条件筛选、运行详情与日志搜索/下载、取消和告警设置
+- 内置同源 Web 管理界面：任务创建/编辑/暂停/触发、任务组管理与按任务组分级展示/筛选、签到插件折叠展示与配置、运行概览与快捷视图、多条件筛选、运行详情与日志搜索/下载、取消、失败任务池和告警设置
 - 任务级「失败/中断时发送告警」与「成功时也发送通知」开关（前者默认开启，后者默认关闭）；运行列表「通知」列展示汇总投递状态，运行详情展示通知类型与 Webhook / notify-hub 逐目标投递结果
+- 失败任务池与每日异常汇总：任务最终失败后自动入池，支持忽略/已处理/恢复监控和成功自动恢复；每日按配置时间通过 notify-hub 推送异常汇总，通知内含绑定失败运行的签名操作链接（默认关闭，需显式启用）
 - 调度方式：5 字段 cron、固定间隔、一次性
 - 任务时区、misfire（错过触发）策略
 - 全局 worker 池、任务级并发策略、队列上限
@@ -242,9 +243,12 @@ HTTP 任务示例：
 | GET | `/api/v1/runs/{id}` | 运行详情（含 `alert_status` 和逐目标 `alert_deliveries`） |
 | GET | `/api/v1/runs/{id}/log` | 日志 tail，`text/plain` |
 | POST | `/api/v1/runs/{id}/cancel` | 取消运行 |
+| GET | `/api/v1/failure-pool` | 失败任务池列表（支持 `state`、`task_id`、`group_id`、`q`、分页） |
+| POST | `/api/v1/failure-pool/{id}/ignore`、`/handle`、`/restore` | 忽略 / 已处理 / 恢复监控失败池项 |
+| GET/POST | `/failure-action` | 签名操作链接确认页 / 表单提交（无需登录，需有效 token） |
 | GET | `/healthz`、`/readyz`、`/metrics` | 健康检查与指标 |
 
-API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权。管理员密钥拥有全部权限；可选的运维密钥只能读、触发和取消，不能创建或修改任务，也不能创建、修改或删除任务组（只能读取任务组并按组筛选任务）。Web UI 使用独立的用户名/密码登录，服务端签发 `HttpOnly` 会话 Cookie，写操作额外校验 CSRF token；API Key 不会出现在浏览器中。
+API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权。管理员密钥拥有全部权限；可选的运维密钥只能读、触发和取消，不能创建或修改任务，也不能创建、修改或删除任务组（只能读取任务组并按组筛选任务），并可查看失败任务池及执行忽略/已处理/恢复操作。Web UI 使用独立的用户名/密码登录，服务端签发 `HttpOnly` 会话 Cookie，写操作额外校验 CSRF token；API Key 不会出现在浏览器中。
 
 任务创建和 `PATCH /api/v1/tasks/{id}` 支持可选字段 `alert_enabled`（布尔，默认 `true`）与 `alert_on_success`（布尔，默认 `false`），任务对象（列表与详情）始终返回这两个字段；`alert_enabled` 是告警总开关，关闭时失败/中断/成功通知均不发送；`alert_on_success` 仅在总开关开启时控制成功终态是否发送通知。修改后只影响后续新运行的快照，已有/在途运行沿用其生成时的开关（旧快照缺少 `alert_enabled` 按开启处理，缺少 `alert_on_success` 按关闭处理）。运行列表和详情返回 `alert_status`（`""`/`disabled`/`unconfigured`/`pending`/`sent`/`partial`/`failed`/`dropped`），运行详情额外返回按固定顺序（`webhook`、`notify_hub`）排列的 `alert_deliveries` 数组（`target`/`status`/`error`/`updated_at`），列表不返回明细。
 
@@ -280,7 +284,11 @@ API 客户端使用 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权�
 | `TICKD_CHECKIN_DIR` | `./checkins` | 签到插件目录；Compose 内为 `/data/jobs/checkins` |
 | `TICKD_RETENTION_DAYS` | `30` | 运行记录保留天数；`0` 仅按每任务上限清理 |
 | `TICKD_ALERT_WEBHOOK_URL` | 空 | 通用告警 Webhook；非 loopback 地址默认必须使用 HTTPS；notify-hub 在 Web UI「告警设置」中配置 |
-| `TICKD_ALERT_ALLOW_INSECURE_HTTP` | `false` | 允许非 loopback 的 HTTP 告警目标（通用 Webhook 与 notify-hub）；默认只允许 HTTPS 或 loopback HTTP |
+| `TICKD_ALERT_ALLOW_INSECURE_HTTP` | `false` | 允许非 loopback 的 HTTP 告警目标（通用 Webhook、notify-hub 与 `TICKD_PUBLIC_URL`）；默认只允许 HTTPS 或 loopback HTTP |
+| `TICKD_PUBLIC_URL` | 空 | 对外公开 Web 访问地址（如 `https://tickd.pfei.online`），用于生成失败任务通知和确认页链接；启用每日失败汇总时必填 |
+| `TICKD_FAILURE_DIGEST_ENABLED` | `false` | 是否启用失败任务池每日异常汇总；升级默认关闭，部署时显式开启 |
+| `TICKD_FAILURE_DIGEST_TIME` | `09:00` | 每日异常汇总发送时间（24 小时制 `HH:MM`） |
+| `TICKD_FAILURE_DIGEST_TIMEZONE` | `Asia/Shanghai` | 每日异常汇总调度时区（IANA 时区名） |
 | `TICKD_HTTP_ALLOWED_HOSTS` | 空 | HTTP 任务域名白名单 |
 | `TICKD_TRUSTED_PROXIES` | 空 | 可信反向代理 CIDR；反代部署时必须配置 |
 | `TICKD_AUTH_FAILURE_LIMIT` | `10` | 每 IP 每分钟认证失败上限 |
@@ -315,6 +323,14 @@ tickd 可以选择启用原生 notify-hub 告警，与现有环境变量配置�
 - 运行列表在「状态」列后增加「通知」列，显示每次运行的通知/告警投递汇总状态：空值显示 `—`，`disabled` 通知关闭、`unconfigured` 未配置通知、`pending` 发送中、`sent` 已发送、`partial` 部分失败、`failed` 发送失败、`dropped` 队列已满丢弃。
 - 运行详情显示「通知类型」与「通知发送情况」，按目标列出 `webhook` / `notify_hub` 的投递结果（`success` 已发送、`failed` 发送失败、`dropped` 已丢弃）及失败错误；无目标明细时说明通知关闭、未配置通知或队列丢弃。切换运行或登出时清空该区块，避免残留上一运行内容。
 - 告警仍为异步、非阻塞、有界重试，不改变运行状态、日志和重试逻辑；任务开启告警但未配置任何启用目标时记录 `unconfigured`，不会入队。
+
+## 失败任务池与每日异常汇总
+
+- 任务在重试链最终结束且状态为 `failed` 或 `timed_out` 时进入失败任务池；`interrupted`、`canceled`、`skipped` 以及仍在等待重试的运行不入池。入池与运行终态在同一 SQLite 事务内提交，不依赖 `task_runs` 保留期；运行记录被清理后池中仍保留任务名、错误摘要、时间和失败次数快照。
+- 每个任务最多一条当前异常记录，重复最终失败累加 `failure_count`；任务后续最终成功会自动将异常标记为 `resolved`。处理状态为 `open`（待处理）、`ignored`（已忽略，直到下次成功前不再进入每日汇总）、`handled`（已处理，之后新的最终失败会重新进入待处理）和 `resolved`（已恢复）；支持在 Web UI/API 中恢复监控。
+- Web UI 顶部导航提供「失败任务池」页签（管理员和运维均可见），默认展示待处理异常，支持按状态/任务组筛选、每 30 秒自动刷新、查看任务/运行详情及执行忽略/已处理/恢复监控；`/ui/?view=failures` 可直接打开该页签。任务软删除会同步清理其失败池记录。
+- 每日汇总默认关闭；启用时设置 `TICKD_FAILURE_DIGEST_ENABLED=true`、`TICKD_PUBLIC_URL`（如 `https://tickd.pfei.online`）、可选 `TICKD_FAILURE_DIGEST_TIME`/`TICKD_FAILURE_DIGEST_TIMEZONE`，并配置 notify-hub 告警目标。每天当地计划时间若存在 `open` 项则通过已保存的 notify-hub 配置发送一次，空池跳过；同一天最多一次，服务当天重启补检一次，历史失败不自动回填。单条通知最多列出 20 个任务，超过时附完整失败池链接。
+- 每个任务包含「忽略」「已处理」签名链接，使用 `TICKD_SECRET_KEY` 派生的 HMAC-SHA256 token，绑定对应池项、动作和失败运行 `run_id`，30 天过期；点击先进入 `/failure-action` 确认页（GET 不修改状态），提交表单后才生效。旧链接指向已被新失败替代的运行、任务已恢复/删除或重复点击时不会误改状态；token 不写入访问日志，确认页设置 `no-store`/`no-referrer`/严格 CSP。
 
 ## 运行记录页面
 
@@ -412,6 +428,7 @@ node ui_test.mjs
 - 容器以非 root 运行，只读根文件系统，仅 `/data` 和 `/tmp` 可写，并移除全部 capabilities；Compose 默认启用 `init`、PID/内存/CPU 限制和 Docker 日志轮转。
 - 管理员密钥、Web UI 初始/重置密码和告警加密主密钥默认通过 `.env`（权限 0600）注入；也支持 `TICKD_ADMIN_KEY_FILE`、`TICKD_ADMIN_PASSWORD_FILE` 和 Docker Secret，告警 HMAC 密钥与主密钥也支持文件（`TICKD_ALERT_WEBHOOK_SECRET_FILE`、`TICKD_SECRET_KEY_FILE`）。
 - notify-hub 发送密钥使用 `TICKD_SECRET_KEY` 以 AES-256-GCM（随机 12 字节 nonce，密文格式 `enc:v1:<base64url(nonce||ciphertext)>`）加密后存入 SQLite；数据库启用 `secure_delete(1)`，文件权限保持 0600，API 已配置时只返回 `***`（未配置时返回空字符串 `""`）。主密钥只从 `TICKD_SECRET_KEY` 或 `TICKD_SECRET_KEY_FILE` 读取，启动后从进程环境清除，不写入数据库、日志或 `compose.yaml`；启动时会校验已有密文，遇到明文或无法解密的密文会拒绝启动且不覆盖数据库。丢失主密钥后发送密钥不可恢复，需要在界面重新录入。
+- 失败任务通知的一键操作 token 使用同一 `TICKD_SECRET_KEY` 经独立域隔离派生的 HMAC-SHA256 密钥签名，只能操作单个失败池项和对应失败运行，30 天过期；token 不写入访问日志、应用日志或审计日志。确认页和结果页不加载外部资源或脚本，并对任务名/错误摘要做 HTML 转义；服务重启或主密钥变更后旧链接失效，可在登录后的失败任务池页面继续处理。
 - HTTP 任务默认拒绝回环、私网、链路本地和保留地址，防止 SSRF；确需访问内网时在任务配置中显式设置 `allow_private_networks: true`。
 - HTTP 日志和错误只保留 scheme + host，敏感 URL path/query 会脱敏；Shell 子进程会过滤 `TICKD_*` 环境变量并拒绝 `${ENV:TICKD_*}`，服务进程会清除密钥环境变量并设置 `PR_SET_DUMPABLE=0`。
 - 任务日志可能包含业务敏感信息，运维密钥也拥有日志读取权限。真正的高隔离部署应把 Shell 执行器放到独立 UID/容器。
@@ -437,4 +454,5 @@ node ui_test.mjs
 - `v0.10.0`：新增任务组（纯分组管理）：独立 `task_groups` 表与 `tasks.group_id` 单组归属、任务组 CRUD API、任务列表按组/未分组筛选及 Web UI 任务组管理与筛选
 - `v0.11.0`：适配 notify-hub v0.12 任务路由接口：告警请求不再提交 `channels`、接受 `skipped` 响应并保留路由错误码；移除 tickd 渠道选择与保存，告警设置页改为只读展示 notify-hub 当前路由可用渠道及 `min_severity`
 - `v0.12.0`：任务告警新增「成功时也发送通知」开关：API/数据库/运行快照新增 `alert_on_success`（默认关闭），成功终态可发送 `run_succeeded` 通知（notify-hub 使用 `info` 级别），并受任务告警总开关控制
+- 下一版本（待发布）：新增失败任务池与每日异常汇总（迁移 `012_failure_pool.sql`、每日 notify-hub 汇总、签名一键操作确认页、Web UI 失败任务池页面和 `TICKD_PUBLIC_URL`/`TICKD_FAILURE_DIGEST_*` 配置；每日汇总默认关闭）
 - DAG / 任务依赖：暂不排期，若后续确认将使用独立的工作流模型
