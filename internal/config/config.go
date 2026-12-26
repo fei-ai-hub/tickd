@@ -68,6 +68,11 @@ type Config struct {
 	AlertTimeout           time.Duration
 	AlertOnInterrupted     bool
 
+	PublicURL             string
+	FailureDigestEnabled  bool
+	FailureDigestTime     string
+	FailureDigestTimezone string
+
 	RateLimitRPS     float64
 	RateLimitBurst   int
 	AuthFailureLimit int
@@ -147,6 +152,8 @@ func Load() (Config, error) {
 		RateLimitRPS:              0,
 		RateLimitBurst:            0,
 		AlertOnInterrupted:        true,
+		FailureDigestTime:         "09:00",
+		FailureDigestTimezone:     "Asia/Shanghai",
 	}
 	if cfg.HTTPAddr == "" {
 		return Config{}, fmt.Errorf("TICKD_HTTP_ADDR must not be empty")
@@ -228,6 +235,31 @@ func Load() (Config, error) {
 	cfg.AlertOnInterrupted, err = parseBool("TICKD_ALERT_ON_INTERRUPTED", true)
 	if err != nil {
 		return Config{}, err
+	}
+
+	cfg.PublicURL = strings.TrimRight(strings.TrimSpace(getenv("TICKD_PUBLIC_URL", "")), "/")
+	if cfg.PublicURL != "" {
+		if err := validatePublicURL(cfg.PublicURL, cfg.AlertAllowInsecureHTTP); err != nil {
+			return Config{}, err
+		}
+	}
+	cfg.FailureDigestEnabled, err = parseBool("TICKD_FAILURE_DIGEST_ENABLED", false)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.FailureDigestTime = strings.TrimSpace(getenv("TICKD_FAILURE_DIGEST_TIME", "09:00"))
+	if err := validateDailyTime(cfg.FailureDigestTime); err != nil {
+		return Config{}, fmt.Errorf("invalid TICKD_FAILURE_DIGEST_TIME: %w", err)
+	}
+	cfg.FailureDigestTimezone = strings.TrimSpace(getenv("TICKD_FAILURE_DIGEST_TIMEZONE", "Asia/Shanghai"))
+	if cfg.FailureDigestTimezone == "" {
+		return Config{}, fmt.Errorf("TICKD_FAILURE_DIGEST_TIMEZONE must not be empty")
+	}
+	if _, err := time.LoadLocation(cfg.FailureDigestTimezone); err != nil {
+		return Config{}, fmt.Errorf("invalid TICKD_FAILURE_DIGEST_TIMEZONE: %w", err)
+	}
+	if cfg.FailureDigestEnabled && cfg.PublicURL == "" {
+		return Config{}, fmt.Errorf("TICKD_PUBLIC_URL is required when TICKD_FAILURE_DIGEST_ENABLED=true")
 	}
 
 	cfg.RateLimitRPS, err = parseFloat("TICKD_RATE_LIMIT_RPS", "20")
@@ -348,6 +380,47 @@ func IsLoopbackHost(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+func validatePublicURL(raw string, allowInsecure bool) error {
+	u, err := url.Parse(raw)
+	if err != nil || !u.IsAbs() || (u.Scheme != "http" && u.Scheme != "https") ||
+		u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("TICKD_PUBLIC_URL must be an absolute http or https URL")
+	}
+	if u.User != nil {
+		return fmt.Errorf("TICKD_PUBLIC_URL must not contain userinfo")
+	}
+	if u.RawQuery != "" || strings.Contains(raw, "?") {
+		return fmt.Errorf("TICKD_PUBLIC_URL must not contain a query string")
+	}
+	if u.Fragment != "" || strings.Contains(raw, "#") {
+		return fmt.Errorf("TICKD_PUBLIC_URL must not contain a fragment")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return fmt.Errorf("TICKD_PUBLIC_URL must not contain a path")
+	}
+	if u.Scheme == "http" && !allowInsecure && !IsLoopbackHost(u.Hostname()) {
+		return fmt.Errorf("TICKD_PUBLIC_URL must use https unless TICKD_ALERT_ALLOW_INSECURE_HTTP=true (loopback is allowed)")
+	}
+	return nil
+}
+
+func validateDailyTime(value string) error {
+	if len(value) != 5 || value[2] != ':' {
+		return fmt.Errorf("must use HH:MM")
+	}
+	for _, index := range []int{0, 1, 3, 4} {
+		if value[index] < '0' || value[index] > '9' {
+			return fmt.Errorf("must use HH:MM")
+		}
+	}
+	hour := int(value[0]-'0')*10 + int(value[1]-'0')
+	minute := int(value[3]-'0')*10 + int(value[4]-'0')
+	if hour > 23 || minute > 59 {
+		return fmt.Errorf("must be a valid 24-hour time")
+	}
+	return nil
 }
 
 func validateUsername(env, username string) error {

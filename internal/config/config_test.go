@@ -12,6 +12,103 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+func TestFailureDigestConfigDefaults(t *testing.T) {
+	setBaseEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PublicURL != "" || cfg.FailureDigestEnabled {
+		t.Fatalf("failure digest defaults = public=%q enabled=%v", cfg.PublicURL, cfg.FailureDigestEnabled)
+	}
+	if cfg.FailureDigestTime != "09:00" || cfg.FailureDigestTimezone != "Asia/Shanghai" {
+		t.Fatalf("failure digest time defaults = %q / %q", cfg.FailureDigestTime, cfg.FailureDigestTimezone)
+	}
+}
+
+func TestFailureDigestConfigValidAndInvalid(t *testing.T) {
+	t.Run("valid custom", func(t *testing.T) {
+		setBaseEnv(t)
+		t.Setenv("TICKD_FAILURE_DIGEST_ENABLED", "true")
+		t.Setenv("TICKD_PUBLIC_URL", "https://tickd.example.com/")
+		t.Setenv("TICKD_FAILURE_DIGEST_TIME", "23:59")
+		t.Setenv("TICKD_FAILURE_DIGEST_TIMEZONE", "UTC")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.FailureDigestEnabled || cfg.PublicURL != "https://tickd.example.com" ||
+			cfg.FailureDigestTime != "23:59" || cfg.FailureDigestTimezone != "UTC" {
+			t.Fatalf("failure digest config = %+v", cfg)
+		}
+	})
+
+	t.Run("loopback http allowed", func(t *testing.T) {
+		setBaseEnv(t)
+		t.Setenv("TICKD_PUBLIC_URL", "http://127.0.0.1:8080/")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.PublicURL != "http://127.0.0.1:8080" {
+			t.Fatalf("public url = %q", cfg.PublicURL)
+		}
+	})
+
+	t.Run("non-loopback http allowed only with opt-in", func(t *testing.T) {
+		setBaseEnv(t)
+		t.Setenv("TICKD_PUBLIC_URL", "http://tickd.example.com")
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "TICKD_PUBLIC_URL") {
+			t.Fatalf("expected TICKD_PUBLIC_URL https error, got %v", err)
+		}
+		t.Setenv("TICKD_ALERT_ALLOW_INSECURE_HTTP", "true")
+		if _, err := Load(); err != nil {
+			t.Fatalf("insecure opt-in should allow http: %v", err)
+		}
+	})
+
+	cases := []struct {
+		name    string
+		env     map[string]string
+		wantKey string
+	}{
+		{"enabled without url", map[string]string{"TICKD_FAILURE_DIGEST_ENABLED": "true", "TICKD_PUBLIC_URL": ""}, "TICKD_PUBLIC_URL"},
+		{"relative url", map[string]string{"TICKD_PUBLIC_URL": "tickd.example.com"}, "TICKD_PUBLIC_URL"},
+		{"userinfo url", map[string]string{"TICKD_PUBLIC_URL": "https://user:pass@tickd.example.com"}, "TICKD_PUBLIC_URL"},
+		{"query url", map[string]string{"TICKD_PUBLIC_URL": "https://tickd.example.com/?a=1"}, "TICKD_PUBLIC_URL"},
+		{"fragment url", map[string]string{"TICKD_PUBLIC_URL": "https://tickd.example.com/#x"}, "TICKD_PUBLIC_URL"},
+		{"path url", map[string]string{"TICKD_PUBLIC_URL": "https://tickd.example.com/prefix"}, "TICKD_PUBLIC_URL"},
+		{"invalid time no leading zero", map[string]string{"TICKD_FAILURE_DIGEST_TIME": "9:00"}, "TICKD_FAILURE_DIGEST_TIME"},
+		{"invalid time hour", map[string]string{"TICKD_FAILURE_DIGEST_TIME": "24:00"}, "TICKD_FAILURE_DIGEST_TIME"},
+		{"invalid time minute", map[string]string{"TICKD_FAILURE_DIGEST_TIME": "09:60"}, "TICKD_FAILURE_DIGEST_TIME"},
+		{"invalid timezone", map[string]string{"TICKD_FAILURE_DIGEST_TIMEZONE": "Mars/Olympus"}, "TICKD_FAILURE_DIGEST_TIMEZONE"},
+		{"invalid enabled bool", map[string]string{"TICKD_FAILURE_DIGEST_ENABLED": "maybe"}, "TICKD_FAILURE_DIGEST_ENABLED"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setBaseEnv(t)
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			_, err := Load()
+			if err == nil {
+				t.Fatalf("expected error containing %s", tc.wantKey)
+			}
+			if !strings.Contains(err.Error(), tc.wantKey) {
+				t.Fatalf("error = %q, want key %s", err, tc.wantKey)
+			}
+		})
+	}
+
+	t.Run("blank time and timezone fail", func(t *testing.T) {
+		setBaseEnv(t)
+		t.Setenv("TICKD_FAILURE_DIGEST_TIME", "  ")
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "TICKD_FAILURE_DIGEST_TIME") {
+			t.Fatalf("blank time error = %v", err)
+		}
+	})
+}
+
 const testSecretKeyHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 func setBaseEnv(t *testing.T) {
