@@ -72,8 +72,8 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    # 必须大于 TICKD_SHUTDOWN_TIMEOUT；运行中的 Shell 任务还会额外等待
-    # 5 秒的 SIGTERM 宽限。
+    # TICKD_SHUTDOWN_TIMEOUT 是总停机预算；stop_grace_period 必须大于该预算并留出
+    # 余量，避免 Docker 在标记 interrupted / 关闭数据库前发送 SIGKILL。
     stop_grace_period: 40s
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/readyz"]

@@ -179,14 +179,13 @@ func run() error {
 	select {
 	case err := <-serverErr:
 		stop()
-		allStopped := shutdown(server, run, sched, state, st, cfg, logger)
-		waitMaintenance(maintenanceDone, logger)
+		allStopped := shutdown(server, run, sched, alerts, state, maintenanceDone, st, cfg, logger)
 		if allStopped {
 			if closeErr := st.Close(); closeErr != nil {
 				logger.Error("close store", "error", closeErr)
 			}
 		} else {
-			logger.Error("workers still running; leaving database open until process exit")
+			logger.Error("shutdown components still running; leaving database open until process exit")
 		}
 		st = nil
 		return fmt.Errorf("http server: %w", err)
@@ -197,65 +196,114 @@ func run() error {
 		logger.Info("shutting down", "timeout", cfg.ShutdownTimeout)
 	}
 
-	allStopped := shutdown(server, run, sched, state, st, cfg, logger)
-	waitMaintenance(maintenanceDone, logger)
+	allStopped := shutdown(server, run, sched, alerts, state, maintenanceDone, st, cfg, logger)
 	if allStopped {
 		if closeErr := st.Close(); closeErr != nil {
 			logger.Error("close store", "error", closeErr)
 		}
 	} else {
-		logger.Error("workers still running; leaving database open until process exit")
+		logger.Error("shutdown components still running; leaving database open until process exit")
 	}
 	st = nil
 	return nil
 }
 
-func shutdown(server *http.Server, run *runner.Runner, sched *scheduler.Scheduler, state *runstate.Manager,
-	st *store.SQLiteStore, cfg config.Config, logger *slog.Logger) bool {
-	// Stop accepting new API calls first. The scheduler and dispatcher already
-	// stop when the signal context is canceled.
+func shutdown(server *http.Server, run *runner.Runner, sched *scheduler.Scheduler, alerts *alert.Dispatcher,
+	state *runstate.Manager, maintenanceDone <-chan struct{}, st *store.SQLiteStore, cfg config.Config,
+	logger *slog.Logger) bool {
+	// Stop accepting new API calls first. The scheduler and alert dispatcher
+	// already stop when the signal context is canceled.
+	deadline := time.Now().Add(cfg.ShutdownTimeout)
 	state.SetShuttingDown(true)
-	httpCtx, cancelHTTP := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = server.Shutdown(httpCtx)
-	cancelHTTP()
-
-	waitTimeout := cfg.ShutdownTimeout - 5*time.Second
-	if waitTimeout < 5*time.Second {
-		waitTimeout = 5 * time.Second
+	httpBudget := time.Until(deadline)
+	if httpBudget > 5*time.Second {
+		httpBudget = 5 * time.Second
 	}
-	waitCtx, cancelWait := context.WithTimeout(context.Background(), waitTimeout)
-	completed := run.Wait(waitCtx)
+	if httpBudget > 0 {
+		httpCtx, cancelHTTP := context.WithTimeout(context.Background(), httpBudget)
+		_ = server.Shutdown(httpCtx)
+		cancelHTTP()
+	}
+
+	// Reserve part of the total shutdown budget for canceling running workers
+	// and finishing their terminal DB writes.
+	cancelReserve := cfg.ShutdownTimeout / 2
+	if cancelReserve > 10*time.Second {
+		cancelReserve = 10 * time.Second
+	}
+	if cancelReserve < time.Second {
+		cancelReserve = time.Second
+	}
+	workerDeadline := deadline.Add(-cancelReserve)
+	waitCtx, cancelWait := context.WithDeadline(context.Background(), workerDeadline)
+	workersStopped := run.Wait(waitCtx)
 	cancelWait()
-	if !completed {
+	if !workersStopped {
 		logger.Warn("workers still running; canceling", "count", state.CancelAll())
-		// Shell cancellation may need SIGTERM grace plus WaitDelay before it
-		// returns; give workers enough time to finish their terminal DB write.
-		killCtx, cancelKill := context.WithTimeout(context.Background(), 15*time.Second)
-		completed = run.Wait(killCtx)
-		cancelKill()
-		if completed {
+		if time.Until(deadline) > 0 {
+			killCtx, cancelKill := context.WithDeadline(context.Background(), deadline)
+			workersStopped = run.Wait(killCtx)
+			cancelKill()
+		}
+		if workersStopped {
 			if _, err := st.MarkRunningInterrupted(context.Background(), "shutdown", time.Now().UTC()); err != nil {
 				logger.Error("mark running runs interrupted", "error", err)
 			}
 		} else {
-			logger.Error("workers did not stop after cancellation; leaving runs for startup recovery")
+			logger.Error("workers did not stop before shutdown deadline; leaving runs for startup recovery")
 		}
 	}
-	schedCtx, cancelSched := context.WithTimeout(context.Background(), 2*time.Second)
-	if !sched.Wait(schedCtx) {
-		logger.Warn("scheduler did not stop within 2s")
+
+	alertsStopped := waitUntil(deadline, func(ctx context.Context) bool {
+		return alerts.Wait(ctx)
+	})
+	if !alertsStopped {
+		logger.Warn("alert dispatcher did not stop before shutdown deadline")
 	}
+	schedCtx, cancelSched := context.WithDeadline(context.Background(), deadline)
+	schedStopped := sched.Wait(schedCtx)
 	cancelSched()
-	logger.Info("shutdown complete", "workers_stopped", completed)
-	return completed
+	if !schedStopped {
+		logger.Warn("scheduler did not stop before shutdown deadline")
+	}
+	maintenanceStopped := waitUntil(deadline, func(ctx context.Context) bool {
+		if maintenanceDone == nil {
+			return true
+		}
+		select {
+		case <-maintenanceDone:
+			return true
+		default:
+		}
+		select {
+		case <-maintenanceDone:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	})
+	if !maintenanceStopped {
+		logger.Warn("maintenance loop did not stop before shutdown deadline")
+	}
+	allStopped := workersStopped && alertsStopped && schedStopped && maintenanceStopped
+	logger.Info("shutdown complete",
+		"workers_stopped", workersStopped,
+		"alerts_stopped", alertsStopped,
+		"scheduler_stopped", schedStopped,
+		"maintenance_stopped", maintenanceStopped)
+	return allStopped
 }
 
-func waitMaintenance(done <-chan struct{}, logger *slog.Logger) {
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		logger.Warn("maintenance loop did not stop within 2s")
+func waitUntil(deadline time.Time, wait func(context.Context) bool) bool {
+	if time.Until(deadline) <= 0 {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		ok := wait(ctx)
+		return ok
 	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	return wait(ctx)
 }
 
 func maintenanceLoop(ctx context.Context, svc *service.Service, logger *slog.Logger) {

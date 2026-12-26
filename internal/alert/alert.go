@@ -86,6 +86,8 @@ type Dispatcher struct {
 	queue     chan Payload
 	notifyHub atomic.Pointer[NotifyHubConfig]
 	handler   atomic.Pointer[ResultHandler]
+	done      chan struct{}
+	startOnce sync.Once
 }
 
 // New creates an alert dispatcher. A nil Dispatcher is valid and drops alerts.
@@ -107,6 +109,7 @@ func New(cfg config.Config, logger *slog.Logger, m *metrics.Metrics) *Dispatcher
 			},
 		},
 		queue: make(chan Payload, queueSize),
+		done:  make(chan struct{}),
 	}
 	return d
 }
@@ -116,7 +119,31 @@ func (d *Dispatcher) Start(ctx context.Context) {
 	if d == nil {
 		return
 	}
-	go d.loop(ctx)
+	d.startOnce.Do(func() {
+		go func() {
+			defer close(d.done)
+			d.loop(ctx)
+		}()
+	})
+}
+
+// Wait blocks until the delivery worker exits or ctx expires. It reports
+// whether the worker has stopped.
+func (d *Dispatcher) Wait(ctx context.Context) bool {
+	if d == nil {
+		return true
+	}
+	select {
+	case <-d.done:
+		return true
+	default:
+	}
+	select {
+	case <-d.done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // Enabled reports whether at least one alert target is configured.

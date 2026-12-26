@@ -259,6 +259,11 @@ func (s *Scheduler) Wait(ctx context.Context) bool {
 	select {
 	case <-s.done:
 		return true
+	default:
+	}
+	select {
+	case <-s.done:
+		return true
 	case <-ctx.Done():
 		return false
 	}

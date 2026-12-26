@@ -445,12 +445,12 @@ for {
 **优雅停机**
 
 1. 停止接受新 HTTP 请求（返回 503），停止调度新任务。
-2. 等待运行中的 worker，最长 `shutdown_timeout`（默认 30 秒）。
-3. 超时后取消剩余运行：Shell 进程组发 `SIGTERM`，5 秒后 `SIGKILL`；HTTP 取消请求上下文。
-4. 将未完成运行标记为 `interrupted`，写 `reason = shutdown`。
-5. 关闭数据库，释放文件锁。
+2. 在总停机预算 `shutdown_timeout`（默认 30 秒）内先等待运行中的 worker；为取消剩余运行和最终落库预留部分预算（最多 10 秒）。
+3. 到达 worker 等待截止时间后取消剩余运行：Shell 进程组发 `SIGTERM`，5 秒后 `SIGKILL`；HTTP 取消请求上下文。
+4. 若 worker 在预算内停止，将未完成运行标记为 `interrupted`，写 `reason = shutdown`。
+5. 在剩余预算内等待告警 Dispatcher、Scheduler 和 Maintenance 停止；全部组件停止后关闭数据库、释放文件锁；仍有组件未停止时保留数据库打开并由进程退出，避免在后台写入期间关闭数据库。
 
-Compose 的 `stop_grace_period` 必须大于 `shutdown_timeout` 加上进程终止宽限。
+Compose 的 `stop_grace_period` 必须大于 `shutdown_timeout` 并留出余量（默认预算 30 秒、宽限 40 秒）。
 
 ### 6.10 历史清理
 
@@ -995,7 +995,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 | `TICKD_DEFAULT_TIMEOUT` | `300s` | 默认单次超时 |
 | `TICKD_MAX_TIMEOUT` | `3600s` | 单次超时硬上限 |
 | `TICKD_MISFIRE_GRACE` | `60s` | 判定错过的宽限时间 |
-| `TICKD_SHUTDOWN_TIMEOUT` | `30s` | 优雅停机等待时间 |
+| `TICKD_SHUTDOWN_TIMEOUT` | `30s` | 优雅停机总预算（HTTP 排空、等待/取消 worker、等待告警与维护停止） |
 | `TICKD_RETENTION_DAYS` | `30` | 运行记录保留天数；`0` 关闭按时间清理，仅按每任务上限清理 |
 | `TICKD_MAX_RUNS_PER_TASK` | `1000` | 单任务运行记录上限 |
 | `TICKD_LOG_MAX_BYTES` | `10485760` | 单次日志上限（10 MiB） |
