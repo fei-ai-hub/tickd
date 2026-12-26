@@ -73,8 +73,8 @@
 
   const ALERT_STATUS_LABELS = {
     '': '—',
-    disabled: '已关闭',
-    unconfigured: '未配置告警',
+    disabled: '通知关闭',
+    unconfigured: '未配置通知',
     pending: '发送中',
     sent: '已发送',
     partial: '部分失败',
@@ -89,12 +89,20 @@
   };
 
   const ALERT_SUMMARY_NOTES = {
-    disabled: '任务未开启告警',
-    unconfigured: '未配置告警目标',
+    disabled: '任务未开启通知',
+    unconfigured: '未配置通知目标',
     pending: '等待投递',
     dropped: '队列已满被丢弃',
     failed: '无目标投递明细',
   };
+
+  function notificationTypeLabel(run) {
+    if (!run || !run.alert_status) return '';
+    if (run.status === 'succeeded') return '成功通知';
+    if (run.status === 'failed' || run.status === 'timed_out') return '失败告警';
+    if (run.status === 'interrupted') return '中断告警';
+    return '通知';
+  }
 
   function alertStatusLabel(status) {
     const key = status || '';
@@ -1146,7 +1154,8 @@
       };
       add('任务', `${run.task_name}（${run.task_type}）`);
       add('状态', run.status);
-      add('告警', alertStatusLabel(run.alert_status));
+      if (run.alert_status) add('通知类型', notificationTypeLabel(run));
+      add('通知', alertStatusLabel(run.alert_status));
       add('触发', run.trigger);
       add('尝试', String(run.attempt));
       add('计划时间', fmtDate(run.scheduled_at));

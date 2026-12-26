@@ -664,8 +664,8 @@ try {
 
   await page.locator('#view-runs').waitFor({ state: 'visible' });
   const runHeaders = (await page.locator('#view-runs thead th').allTextContents()).map((text) => text.trim());
-  assert.deepEqual(runHeaders, ['时间', '任务', '状态', '告警', '触发', '尝试', '耗时', '操作'],
-    `runs table should include the alert column`);
+  assert.deepEqual(runHeaders, ['时间', '任务', '状态', '通知', '触发', '尝试', '耗时', '操作'],
+    `runs table should include the notification column`);
   await page.click('#refresh-runs-btn');
   const runRow = page.locator('#runs-body tr', { hasText: taskName }).first();
   await runRow.waitFor({ state: 'visible' });
@@ -706,14 +706,15 @@ try {
   await runsResponse;
   const alertRunRow = page.locator('#runs-body tr', { hasText: alertTaskName }).first();
   await alertRunRow.waitFor({ state: 'visible' });
-  await alertRunRow.locator('.badge.alert-disabled', { hasText: '已关闭' }).waitFor();
-  assert.match(await alertRunRow.textContent(), /已关闭/, 'alert-disabled run row should show 已关闭');
+  await alertRunRow.locator('.badge.alert-disabled', { hasText: '通知关闭' }).waitFor();
+  assert.match(await alertRunRow.textContent(), /通知关闭/, 'notification-disabled run row should show 通知关闭');
   await alertRunRow.getByRole('button', { name: '日志', exact: true }).click();
   await page.locator('#run-detail').waitFor({ state: 'visible' });
   await page.locator('#run-alert-detail').waitFor({ state: 'visible' });
-  assert.match(await page.locator('#run-alert-list').textContent(), /任务未开启告警/,
-    'run alert detail should explain alerts are disabled');
-  assert.match(await page.locator('#run-detail-meta').textContent(), /告警: 已关闭/);
+  assert.match(await page.locator('#run-alert-list').textContent(), /任务未开启通知/,
+    'run notification detail should explain notifications are disabled');
+  assert.match(await page.locator('#run-detail-meta').textContent(), /通知类型: 失败告警/);
+  assert.match(await page.locator('#run-detail-meta').textContent(), /通知: 通知关闭/);
 
   // Cookie-authenticated writes must require the CSRF token.
   const session = await page.evaluate(async () => {
