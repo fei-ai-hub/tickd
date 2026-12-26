@@ -270,6 +270,41 @@ func TestFailurePoolRetentionPurgeAndSoftDelete(t *testing.T) {
 	}
 }
 
+func TestFailurePoolActionExpectedRunIDEnforcesEmptyRun(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	task := createPoolTask(t, st, "pool-empty-run", nil)
+	run := claimRunningRun(t, st, task, now)
+	finishStatus(t, st, run, model.RunFailed, now.Add(time.Second), "boom")
+	item, err := st.GetFailurePoolItemByTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An empty expected run id from a purged-run token must not match a current
+	// non-null latest_run_id.
+	if _, result, err := st.ApplyFailurePoolAction(ctx, FailurePoolActionInput{
+		ID: item.ID, Action: model.FailurePoolActionIgnored,
+		ExpectedRunID: "", CheckExpectedRunID: true, Source: "digest_link", Now: now.Add(2 * time.Second),
+	}); err != nil || result != FailurePoolActionStaleRun {
+		t.Fatalf("empty expected run with current run result=%s err=%v", result, err)
+	}
+	after, err := st.GetFailurePoolItem(ctx, item.ID)
+	if err != nil || after.State != model.FailurePoolOpen {
+		t.Fatalf("stale empty-run action changed state: %+v err=%v", after, err)
+	}
+	// Once the run is purged (latest_run_id NULL), the empty expected run matches.
+	if _, err := st.PurgeRuns(ctx, now.Add(48*time.Hour), 1000, 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, result, err := st.ApplyFailurePoolAction(ctx, FailurePoolActionInput{
+		ID: item.ID, Action: model.FailurePoolActionIgnored,
+		ExpectedRunID: "", CheckExpectedRunID: true, Source: "digest_link", Now: now.Add(3 * time.Hour),
+	}); err != nil || result != FailurePoolActionApplied {
+		t.Fatalf("purged empty expected run result=%s err=%v", result, err)
+	}
+}
+
 func TestFailurePoolListFiltersAndActions(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)

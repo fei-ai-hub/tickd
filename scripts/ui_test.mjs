@@ -174,12 +174,18 @@ function waitForRunsList(expected = {}) {
 }
 
 try {
-  await page.goto(`${base}/ui/`);
+  await page.goto(`${base}/ui/?view=failures`);
   await page.locator('#login-view').waitFor({ state: 'visible' });
 
-  // Login and session cookie attributes.
+  // Login and session cookie attributes; an unauthenticated failures deep link
+  // must survive the login redirect and open the failure pool.
   await login(adminUsername, adminPassword);
   assert.equal((await page.locator('#role-label').textContent()).trim(), 'admin');
+  await page.locator('#view-failures').waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal(await page.locator('#tab-failures').getAttribute('aria-selected'), 'true',
+    'login should preserve the failures deep link view');
+  await page.click('#tab-tasks');
+  await page.locator('#view-tasks').waitFor({ state: 'visible' });
   const cookies = await context.cookies(base);
   const sessionCookie = cookies.find((cookie) => cookie.name === 'tickd_session');
   assert.ok(sessionCookie, 'session cookie should be set');
@@ -1041,6 +1047,20 @@ try {
     const badge = document.querySelector('#failure-pool-badge');
     return badge && !badge.hidden && badge.textContent === String(count);
   }, openPoolSummary.data.total, { timeout: 10000 });
+
+  const failureRunDetailPromise = page.waitForResponse((response) =>
+    response.url() === `${base}/api/v1/runs/${failureRun.id}` &&
+    response.request().method() === 'GET');
+  await failureRow.getByRole('button', { name: '运行详情', exact: true }).click();
+  assert.equal((await failureRunDetailPromise).status(), 200, 'failure row run detail should load');
+  await page.locator('#view-runs').waitFor({ state: 'visible' });
+  await page.locator('#run-detail').waitFor({ state: 'visible' });
+  assert.match(await page.locator('#run-detail-meta').textContent(),
+    new RegExp(`Run ID: ${failureRun.id}`), 'failure row should open run detail');
+  await page.click('#tab-failures');
+  await page.locator('#view-failures').waitFor({ state: 'visible' });
+  failureRow = page.locator(`#failure-pool-body tr[data-failure-id="${failureItem.id}"]`);
+  await failureRow.waitFor({ state: 'visible' });
 
   let failureActionPromise = page.waitForResponse((response) =>
     response.url() === `${base}/api/v1/failure-pool/${failureItem.id}/ignore` &&
