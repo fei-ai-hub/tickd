@@ -996,6 +996,133 @@ try {
   assert.equal(operatorTaskAssign.data.group_id, operatorGroup.id);
   assert.equal(operatorTaskAssign.data.group_name, operatorGroupName);
 
+  // Failure task pool: final failures enter the pool and support actions.
+  const failureTaskName = `ui-failure-${suffix}`;
+  const failureTaskCreate = await api('POST', '/api/v1/tasks', {
+    name: failureTaskName,
+    type: 'shell',
+    schedule: { kind: 'interval', interval_seconds: 3600 },
+    config: { command: 'echo ui-failure-test >&2; exit 1' },
+    alert_enabled: false,
+  });
+  const failureTask = failureTaskCreate.data;
+  createdTaskIDs.push(failureTask.id);
+  const failureTrigger = await api('POST', `/api/v1/tasks/${failureTask.id}/run`);
+  const failureRun = await waitForRun(failureTrigger.data.run_id);
+  assert.equal(failureRun.status, 'failed', `failure pool test run should fail, got ${failureRun.status}`);
+  const poolLookup = await api('GET', `/api/v1/failure-pool?task_id=${failureTask.id}`);
+  assert.equal(poolLookup.data.total, 1, 'failed task should enter the failure pool');
+  const failureItem = poolLookup.data.items[0];
+  assert.equal(failureItem.state, 'open');
+  assert.equal(failureItem.failure_count, 1);
+  assert.equal(failureItem.error_summary, failureRun.error);
+
+  assert.equal(await page.locator('#tab-failures').isVisible(), true,
+    'admin should see the failure pool tab');
+  const failurePoolLoadPromise = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/v1/failure-pool' &&
+      response.request().method() === 'GET' &&
+      url.searchParams.get('state') === 'open' &&
+      !url.searchParams.has('group_id');
+  });
+  await page.click('#tab-failures');
+  await page.locator('#view-failures').waitFor({ state: 'visible' });
+  assert.equal((await failurePoolLoadPromise).status(), 200, 'failure pool load should return 200');
+  let failureRow = page.locator(`#failure-pool-body tr[data-failure-id="${failureItem.id}"]`);
+  await failureRow.waitFor({ state: 'visible' });
+  const failureRowText = await failureRow.textContent();
+  assert.ok(failureRowText.includes(failureTaskName), 'failure row should show task name');
+  assert.ok(failureRowText.includes(failureRun.error), 'failure row should show error summary');
+  assert.match(failureRowText, /待处理/);
+  assert.match(failureRowText, /1 次/);
+  const openPoolSummary = await api('GET', '/api/v1/failure-pool?state=open&page_size=1');
+  await page.waitForFunction((count) => {
+    const badge = document.querySelector('#failure-pool-badge');
+    return badge && !badge.hidden && badge.textContent === String(count);
+  }, openPoolSummary.data.total, { timeout: 10000 });
+
+  let failureActionPromise = page.waitForResponse((response) =>
+    response.url() === `${base}/api/v1/failure-pool/${failureItem.id}/ignore` &&
+    response.request().method() === 'POST');
+  await failureRow.getByRole('button', { name: '忽略', exact: true }).click();
+  assert.equal((await failureActionPromise).status(), 200, 'ignore action should return 200');
+  await failureRow.waitFor({ state: 'detached' });
+
+  let failureListPromise = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/v1/failure-pool' &&
+      response.request().method() === 'GET' &&
+      url.searchParams.get('state') === 'ignored';
+  });
+  await page.selectOption('#failure-pool-state-filter', 'ignored');
+  assert.equal((await failureListPromise).status(), 200, 'ignored filter should load');
+  failureRow = page.locator(`#failure-pool-body tr[data-failure-id="${failureItem.id}"]`);
+  await failureRow.waitFor({ state: 'visible' });
+  assert.match(await failureRow.textContent(), /已忽略/);
+
+  failureActionPromise = page.waitForResponse((response) =>
+    response.url() === `${base}/api/v1/failure-pool/${failureItem.id}/restore` &&
+    response.request().method() === 'POST');
+  await failureRow.getByRole('button', { name: '恢复监控', exact: true }).click();
+  assert.equal((await failureActionPromise).status(), 200, 'restore action should return 200');
+  await failureRow.waitFor({ state: 'detached' });
+
+  failureListPromise = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/v1/failure-pool' &&
+      response.request().method() === 'GET' &&
+      url.searchParams.get('state') === 'open';
+  });
+  await page.selectOption('#failure-pool-state-filter', 'open');
+  assert.equal((await failureListPromise).status(), 200, 'open filter should load');
+  failureRow = page.locator(`#failure-pool-body tr[data-failure-id="${failureItem.id}"]`);
+  await failureRow.waitFor({ state: 'visible' });
+
+  failureActionPromise = page.waitForResponse((response) =>
+    response.url() === `${base}/api/v1/failure-pool/${failureItem.id}/handle` &&
+    response.request().method() === 'POST');
+  await failureRow.getByRole('button', { name: '已处理', exact: true }).click();
+  assert.equal((await failureActionPromise).status(), 200, 'handle action should return 200');
+  await failureRow.waitFor({ state: 'detached' });
+
+  failureListPromise = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/v1/failure-pool' &&
+      response.request().method() === 'GET' &&
+      url.searchParams.get('state') === 'handled';
+  });
+  await page.selectOption('#failure-pool-state-filter', 'handled');
+  assert.equal((await failureListPromise).status(), 200, 'handled filter should load');
+  failureRow = page.locator(`#failure-pool-body tr[data-failure-id="${failureItem.id}"]`);
+  await failureRow.waitFor({ state: 'visible' });
+  assert.match(await failureRow.textContent(), /已处理/);
+
+  failureActionPromise = page.waitForResponse((response) =>
+    response.url() === `${base}/api/v1/failure-pool/${failureItem.id}/restore` &&
+    response.request().method() === 'POST');
+  await failureRow.getByRole('button', { name: '恢复监控', exact: true }).click();
+  assert.equal((await failureActionPromise).status(), 200, 'restore from handled should return 200');
+  await failureRow.waitFor({ state: 'detached' });
+  failureListPromise = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/v1/failure-pool' &&
+      response.request().method() === 'GET' &&
+      url.searchParams.get('state') === 'open';
+  });
+  await page.selectOption('#failure-pool-state-filter', 'open');
+  await failureListPromise;
+  await page.locator(`#failure-pool-body tr[data-failure-id="${failureItem.id}"]`).waitFor({ state: 'visible' });
+
+  // Deep link /ui/?view=failures opens the failure pool after restoring session.
+  await page.goto(`${base}/ui/?view=failures`);
+  await page.locator('#app').waitFor({ state: 'visible' });
+  await page.locator('#view-failures').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#tab-failures').getAttribute('aria-selected'), 'true',
+    'deep link should activate the failure pool tab');
+  failureRow = page.locator(`#failure-pool-body tr[data-failure-id="${failureItem.id}"]`);
+  await failureRow.waitFor({ state: 'visible' });
+
   // Logout.
   const logoutPromise = page.waitForResponse(
     (response) => response.url() === `${base}/api/v1/session` && response.request().method() === 'DELETE',
@@ -1021,6 +1148,10 @@ try {
   assert.equal(await page.locator('#tasks-group-filter option').count(), 0,
     'logout must clear task group filter options');
   assert.equal(await page.locator('#task-groups-panel').isHidden(), true, 'logout must hide task group panel');
+  assert.equal((await page.locator('#failure-pool-body').textContent()).trim(), '',
+    'logout must clear failure pool rows');
+  assert.equal(await page.locator('#failure-pool-badge').isHidden(), true,
+    'logout must hide failure pool badge');
 
   // Operator sessions can view and trigger, but not create/edit/delete.
   if (operatorPassword) {
@@ -1065,7 +1196,40 @@ try {
     await page.locator('#task-detail').waitFor({ state: 'visible' });
     assert.ok((await page.locator('#task-detail-meta').textContent()).includes(`任务组: ${operatorGroupName}`),
       'operator should see the task group in task detail');
+    await page.click('#task-detail-close');
+    await page.locator('#task-detail').waitFor({ state: 'hidden' });
+
+    assert.equal(await page.locator('#tab-failures').isVisible(), true,
+      'operator should see the failure pool tab');
+    const operatorFailureLoad = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname === '/api/v1/failure-pool' &&
+        response.request().method() === 'GET' &&
+        url.searchParams.get('state') === 'open';
+    });
+    await page.click('#tab-failures');
+    await page.locator('#view-failures').waitFor({ state: 'visible' });
+    assert.equal((await operatorFailureLoad).status(), 200, 'operator failure pool load should return 200');
+    failureRow = page.locator(`#failure-pool-body tr[data-failure-id="${failureItem.id}"]`);
+    await failureRow.waitFor({ state: 'visible' });
+    assert.match(await failureRow.textContent(), /待处理/);
+    const operatorIgnorePromise = page.waitForResponse((response) =>
+      response.url() === `${base}/api/v1/failure-pool/${failureItem.id}/ignore` &&
+      response.request().method() === 'POST');
+    await failureRow.getByRole('button', { name: '忽略', exact: true }).click();
+    assert.equal((await operatorIgnorePromise).status(), 200, 'operator ignore action should return 200');
+    await failureRow.waitFor({ state: 'detached' });
   }
+
+  // Deleting the test task removes it from the failure pool.
+  const failureTaskCleanup = await api('DELETE', `/api/v1/tasks/${failureTask.id}`);
+  assert.equal(failureTaskCleanup.status, 204, 'failure task cleanup should return 204');
+  const failureTaskCleanupIndex = createdTaskIDs.indexOf(failureTask.id);
+  if (failureTaskCleanupIndex >= 0) createdTaskIDs.splice(failureTaskCleanupIndex, 1);
+  const failurePoolAfterCleanup = await api('GET',
+    `/api/v1/failure-pool?task_id=${failureTask.id}&state=open,ignored,handled,resolved`);
+  assert.equal(failurePoolAfterCleanup.data.total, 0,
+    'deleted task should disappear from the failure pool');
 
   await mkdir(screenshotDir, { recursive: true, mode: 0o700 });
   await chmod(screenshotDir, 0o700).catch(() => {});
