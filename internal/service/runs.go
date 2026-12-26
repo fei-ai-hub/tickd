@@ -136,6 +136,19 @@ func (s *Service) RecoverInterrupted(ctx context.Context) (int, error) {
 	return len(recovered), nil
 }
 
+// RecoverPendingAlerts resolves alert statuses left pending by a process that
+// stopped before the in-memory delivery queue finished.
+func (s *Service) RecoverPendingAlerts(ctx context.Context) (int, error) {
+	count, err := s.store.MarkPendingRunAlertsFailed(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if count > 0 {
+		s.logger.Warn("marked pending run alerts failed", "count", count)
+	}
+	return count, nil
+}
+
 // Purge removes terminal runs and logs beyond retention settings.
 func (s *Service) Purge(ctx context.Context) (int, error) {
 	now := s.clock.Now().UTC()

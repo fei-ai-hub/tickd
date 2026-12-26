@@ -52,6 +52,49 @@ func TestSetRunAlertStatusAndRunSelects(t *testing.T) {
 	}
 }
 
+func TestMarkPendingRunAlertsFailed(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	_, pendingRun := createAlertTestRun(t, st, ctx, now)
+	_, sentRun := createAlertTestRun(t, st, ctx, now)
+	if err := st.SetRunAlertStatus(ctx, pendingRun.ID, model.AlertStatusPending); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetRunAlertStatus(ctx, sentRun.ID, model.AlertStatusSent); err != nil {
+		t.Fatal(err)
+	}
+
+	count, err := st.MarkPendingRunAlertsFailed(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("MarkPendingRunAlertsFailed count = %d, want 1", count)
+	}
+	got, err := st.GetRun(ctx, pendingRun.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.AlertStatus != model.AlertStatusFailed {
+		t.Fatalf("pending run alert status = %q, want failed", got.AlertStatus)
+	}
+	got, err = st.GetRun(ctx, sentRun.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.AlertStatus != model.AlertStatusSent {
+		t.Fatalf("sent run alert status = %q, want sent", got.AlertStatus)
+	}
+	count, err = st.MarkPendingRunAlertsFailed(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("second MarkPendingRunAlertsFailed count = %d, want 0", count)
+	}
+}
+
 func TestRecordRunAlertOutcomeAggregates(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Millisecond)
