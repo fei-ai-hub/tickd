@@ -5,6 +5,7 @@
   const PAGE_SIZE = 20;
   const POLL_MS = 5000;
   const TASKS_POLL_MS = 15000;
+  const FAILURES_POLL_MS = 30000;
 
   const state = {
     csrf: '',
@@ -37,6 +38,18 @@
     runsLoaded: false,
     runsRequestId: 0,
     runSummaryRequestId: 0,
+    failurePool: [],
+    failurePoolState: 'open',
+    failurePoolGroup: '',
+    failurePoolPage: 1,
+    failurePoolTotal: 0,
+    failurePoolOpenTotal: 0,
+    failurePoolRequestId: 0,
+    failurePoolLoaded: false,
+    failurePoolLoading: false,
+    lastFailurePoolPollAt: 0,
+    lastFailurePoolBadgeAt: 0,
+    failurePoolBadgeRequestId: 0,
     checkins: [],
     expandedCheckins: new Set(),
     checkinsLoaded: false,
@@ -168,6 +181,17 @@
     failed: '无目标投递明细',
   };
 
+  const FAILURE_STATE_LABELS = {
+    open: '待处理',
+    ignored: '已忽略',
+    handled: '已处理',
+    resolved: '已恢复',
+  };
+
+  function failureStateLabel(state) {
+    return FAILURE_STATE_LABELS[state] || String(state || '未知');
+  }
+
   function notificationTypeLabel(run) {
     if (!run || !run.alert_status) return '';
     if (run.status === 'succeeded') return '成功通知';
@@ -277,7 +301,22 @@
     stopPolling();
     state.pollHandle = window.setInterval(() => {
       if (document.hidden || state.loading) return;
+      const now = Date.now();
+      if (state.currentView !== 'failures' && now - state.lastFailurePoolBadgeAt >= FAILURES_POLL_MS) {
+        state.lastFailurePoolBadgeAt = now;
+        loadFailurePoolBadge().catch((err) => {
+          if (err.message !== 'unauthorized') console.error(err);
+        });
+      }
       if (state.currentView === 'checkins' || state.currentView === 'alerts') return;
+      if (state.currentView === 'failures') {
+        if (state.failurePoolLoading) return;
+        if (now - state.lastFailurePoolPollAt < FAILURES_POLL_MS) return;
+        loadFailurePool().catch((err) => {
+          if (err.message !== 'unauthorized') console.error(err);
+        });
+        return;
+      }
       if (state.currentView === 'runs') {
         if (state.runsAutoRefreshPaused) return;
         loadRuns().catch((err) => {
@@ -288,7 +327,6 @@
         });
         return;
       }
-      const now = Date.now();
       if (now - state.lastTasksPollAt < TASKS_POLL_MS) return;
       state.lastTasksPollAt = now;
       loadTasks().catch((err) => {
@@ -299,6 +337,7 @@
 
   function showLogin(message) {
     stopPolling();
+    if (window.location.search) window.history.replaceState(null, '', '/ui/');
     state.csrf = '';
     state.role = '';
     state.username = '';
@@ -332,6 +371,18 @@
     state.runsLoaded = false;
     state.runsRequestId += 1;
     state.runSummaryRequestId += 1;
+    state.failurePool = [];
+    state.failurePoolState = 'open';
+    state.failurePoolGroup = '';
+    state.failurePoolPage = 1;
+    state.failurePoolTotal = 0;
+    state.failurePoolOpenTotal = 0;
+    state.failurePoolRequestId += 1;
+    state.failurePoolBadgeRequestId += 1;
+    state.failurePoolLoaded = false;
+    state.failurePoolLoading = false;
+    state.lastFailurePoolPollAt = 0;
+    state.lastFailurePoolBadgeAt = 0;
     state.runRequestId += 1;
     state.runRefreshInFlight = false;
     state.runLogRunId = '';
@@ -352,7 +403,21 @@
     clear($('tasks-group-filter'));
     clear($('task-group-select'));
     clear($('runs-body'));
+    clear($('failure-pool-body'));
     clear($('checkins-list'));
+    $('failure-pool-empty').hidden = true;
+    $('failure-pool-error').hidden = true;
+    $('failure-pool-error').textContent = '';
+    $('failure-pool-page-label').textContent = '';
+    $('failure-pool-last-refresh').textContent = '';
+    $('failure-pool-badge').hidden = true;
+    $('failure-pool-badge').textContent = '';
+    $('failure-pool-open-count').hidden = true;
+    $('failure-pool-open-count').textContent = '';
+    $('failure-pool-state-filter').value = 'open';
+    $('failure-pool-prev').disabled = true;
+    $('failure-pool-next').disabled = true;
+    renderFailureGroupOptions();
     $('task-groups-panel').hidden = true;
     $('task-groups-manage-btn').hidden = true;
     $('task-groups-manage-btn').setAttribute('aria-expanded', 'false');
@@ -635,9 +700,15 @@
     $('role-label').title = state.username || '';
     applyRole();
     setLoginError('');
-    showView('tasks');
+    const initialView = new URLSearchParams(window.location.search).get('view') === 'failures'
+      ? 'failures'
+      : 'tasks';
+    showView(initialView);
     await refreshTaskOptions();
     await loadRuns();
+    loadFailurePoolBadge().catch((err) => {
+      if (err.message !== 'unauthorized') console.error(err);
+    });
     startPolling();
   }
 
@@ -650,6 +721,7 @@
     $('task-groups-manage-btn').hidden = !isAdmin();
     $('tab-checkins').hidden = !isAdmin();
     $('tab-alerts').hidden = !isAdmin();
+    $('tab-failures').hidden = false;
     if (!isAdmin()) {
       $('task-form-panel').hidden = true;
       closeTaskGroupsPanel();
@@ -661,14 +733,17 @@
     state.currentView = view;
     $('tab-tasks').classList.toggle('active', view === 'tasks');
     $('tab-runs').classList.toggle('active', view === 'runs');
+    $('tab-failures').classList.toggle('active', view === 'failures');
     $('tab-checkins').classList.toggle('active', view === 'checkins');
     $('tab-alerts').classList.toggle('active', view === 'alerts');
     $('tab-tasks').setAttribute('aria-selected', view === 'tasks' ? 'true' : 'false');
     $('tab-runs').setAttribute('aria-selected', view === 'runs' ? 'true' : 'false');
+    $('tab-failures').setAttribute('aria-selected', view === 'failures' ? 'true' : 'false');
     $('tab-checkins').setAttribute('aria-selected', view === 'checkins' ? 'true' : 'false');
     $('tab-alerts').setAttribute('aria-selected', view === 'alerts' ? 'true' : 'false');
     $('view-tasks').hidden = view !== 'tasks';
     $('view-runs').hidden = view !== 'runs';
+    $('view-failures').hidden = view !== 'failures';
     $('view-checkins').hidden = view !== 'checkins';
     $('view-alerts').hidden = view !== 'alerts';
     if (view === 'tasks' && !options.skipLoad) {
@@ -678,6 +753,11 @@
     }
     if (view === 'runs') {
       loadRuns().catch((err) => {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+      });
+    }
+    if (view === 'failures') {
+      loadFailurePool().catch((err) => {
         if (err.message !== 'unauthorized') toast(err.message, true);
       });
     }
@@ -749,6 +829,7 @@
 
   function renderTaskGroups() {
     renderTaskGroupOptions();
+    renderFailureGroupOptions();
     const list = $('task-groups-list');
     clear(list);
     if (!state.taskGroups.length) {
@@ -2439,6 +2520,189 @@
     }
   }
 
+  function renderFailureGroupOptions() {
+    const select = $('failure-pool-group-filter');
+    if (!select) return;
+    const current = state.failurePoolGroup;
+    clear(select);
+    select.appendChild(new Option('全部任务组', ''));
+    select.appendChild(new Option('未分组', 'none'));
+    for (const group of state.taskGroups) {
+      select.appendChild(new Option(group.name, group.id));
+    }
+    const valid = current === '' || current === 'none' ||
+      state.taskGroups.some((group) => group.id === current);
+    select.value = valid ? current : '';
+    if (!valid) state.failurePoolGroup = '';
+  }
+
+  function setFailurePoolError(message) {
+    const node = $('failure-pool-error');
+    node.textContent = message || '';
+    node.hidden = !message;
+  }
+
+  function updateFailurePoolBadge(count) {
+    state.failurePoolOpenTotal = count;
+    const badge = $('failure-pool-badge');
+    badge.textContent = String(count);
+    badge.hidden = count <= 0;
+    const pageCount = $('failure-pool-open-count');
+    pageCount.textContent = `${count} 个待处理`;
+    pageCount.hidden = count <= 0;
+  }
+
+  async function loadFailurePoolBadge() {
+    const requestId = ++state.failurePoolBadgeRequestId;
+    state.lastFailurePoolBadgeAt = Date.now();
+    const data = await api('/failure-pool?state=open&page_size=1');
+    if (requestId !== state.failurePoolBadgeRequestId) return;
+    updateFailurePoolBadge(Number(data && data.total) || 0);
+  }
+
+  async function loadFailurePool(page = state.failurePoolPage) {
+    const requestId = ++state.failurePoolRequestId;
+    state.failurePoolLoading = true;
+    state.lastFailurePoolPollAt = Date.now();
+    setFailurePoolError('');
+    try {
+      if (!state.taskGroupsLoaded) {
+        try {
+          await loadTaskGroups();
+        } catch (err) {
+          if (err.message === 'unauthorized') throw err;
+        }
+      }
+      renderFailureGroupOptions();
+      const targetPage = Math.max(1, Number(page) || 1);
+      const params = new URLSearchParams();
+      if (state.failurePoolState) params.set('state', state.failurePoolState);
+      if (state.failurePoolGroup) params.set('group_id', state.failurePoolGroup);
+      params.set('page', String(targetPage));
+      params.set('page_size', String(PAGE_SIZE));
+      const data = await api(`/failure-pool?${params.toString()}`);
+      if (requestId !== state.failurePoolRequestId) return;
+      const items = Array.isArray(data && data.items) ? data.items : [];
+      const total = Number(data && data.total) || 0;
+      const currentPage = Number(data && data.page) || targetPage;
+      if (items.length === 0 && currentPage > 1 && total > 0) {
+        state.failurePoolLoading = false;
+        return loadFailurePool(currentPage - 1);
+      }
+      state.failurePool = items;
+      state.failurePoolPage = currentPage;
+      state.failurePoolTotal = total;
+      state.failurePoolLoaded = true;
+      renderFailurePool();
+      $('failure-pool-last-refresh').textContent = `上次刷新：${new Date().toLocaleTimeString()}`;
+      if (state.failurePoolState === 'open' && !state.failurePoolGroup) {
+        updateFailurePoolBadge(total);
+      } else {
+        loadFailurePoolBadge().catch((err) => {
+          if (err.message !== 'unauthorized') console.error(err);
+        });
+      }
+    } catch (err) {
+      if (requestId === state.failurePoolRequestId) {
+        setFailurePoolError(err.message || '加载失败任务池失败');
+        if (!state.failurePoolLoaded) {
+          clear($('failure-pool-body'));
+          $('failure-pool-empty').hidden = true;
+        }
+      }
+      throw err;
+    } finally {
+      if (requestId === state.failurePoolRequestId) state.failurePoolLoading = false;
+    }
+  }
+
+  function renderFailurePool() {
+    const body = $('failure-pool-body');
+    clear(body);
+    for (const item of state.failurePool) {
+      const row = document.createElement('tr');
+      row.dataset.failureId = item.id;
+      row.dataset.taskId = item.task_id;
+
+      const taskCell = el('td');
+      const nameButton = el('button', 'name-link', item.task_name || item.task_id);
+      nameButton.type = 'button';
+      nameButton.addEventListener('click', () => {
+        showView('tasks', { skipLoad: true });
+        showTaskDetail({ id: item.task_id });
+      });
+      taskCell.appendChild(nameButton);
+      taskCell.appendChild(el('div', 'muted', item.task_type || ''));
+
+      const groupCell = el('td', '', item.group_name || '未分组');
+      const stateCell = el('td');
+      const stateBadge = el('span', `badge failure-state-${item.state}`, failureStateLabel(item.state));
+      stateBadge.title = `失败处理状态：${failureStateLabel(item.state)}`;
+      stateCell.appendChild(stateBadge);
+      if (item.status) {
+        stateCell.appendChild(el('div', 'muted', runStatusLabel(item.status)));
+      }
+
+      const lastCell = el('td', '', fmtDate(item.last_failed_at));
+      lastCell.title = fmtDate(item.last_failed_at);
+      const countCell = el('td', '', `${item.failure_count} 次`);
+      const errorCell = el('td');
+      const error = el('div', 'failure-error-cell', item.error_summary || '—');
+      error.title = item.error_summary || '';
+      errorCell.appendChild(error);
+
+      const actions = el('td', 'right failure-actions');
+      if (item.latest_run_id) {
+        const runButton = el('button', 'small ghost', '运行详情');
+        runButton.type = 'button';
+        runButton.addEventListener('click', () => showRun(item.latest_run_id));
+        actions.appendChild(runButton);
+      }
+      if (item.state === 'open') {
+        const ignore = el('button', 'small ghost', '忽略');
+        ignore.type = 'button';
+        ignore.addEventListener('click', () => performFailurePoolAction(item, 'ignore'));
+        const handle = el('button', 'small ghost', '已处理');
+        handle.type = 'button';
+        handle.addEventListener('click', () => performFailurePoolAction(item, 'handle'));
+        actions.append(ignore, handle);
+      } else if (item.state === 'ignored' || item.state === 'handled') {
+        const restore = el('button', 'small ghost', '恢复监控');
+        restore.type = 'button';
+        restore.addEventListener('click', () => performFailurePoolAction(item, 'restore'));
+        actions.appendChild(restore);
+      }
+      if (actions.childElementCount === 0) actions.appendChild(el('span', 'muted', '—'));
+
+      row.append(taskCell, groupCell, stateCell, lastCell, countCell, errorCell, actions);
+      body.appendChild(row);
+    }
+    const empty = $('failure-pool-empty');
+    empty.hidden = state.failurePool.length !== 0;
+    const isDefaultFilter = state.failurePoolState === 'open' && !state.failurePoolGroup;
+    empty.textContent = isDefaultFilter ? '当前没有待处理异常任务。' : '当前筛选条件下没有失败任务。';
+    const pages = Math.max(1, Math.ceil(state.failurePoolTotal / PAGE_SIZE));
+    $('failure-pool-page-label').textContent =
+      `${state.failurePoolPage} / ${pages} 页 · 共 ${state.failurePoolTotal} 条`;
+    $('failure-pool-prev').disabled = state.failurePoolPage <= 1;
+    $('failure-pool-next').disabled = state.failurePoolPage * PAGE_SIZE >= state.failurePoolTotal;
+  }
+
+  async function performFailurePoolAction(item, action) {
+    try {
+      await api(`/failure-pool/${encodeURIComponent(item.id)}/${action}`, { method: 'POST' });
+      const message = action === 'ignore' ? '已忽略该任务异常'
+        : action === 'handle' ? '已标记为已处理' : '已恢复监控';
+      toast(message);
+      await loadFailurePool();
+    } catch (err) {
+      if (err.message !== 'unauthorized') {
+        setFailurePoolError(err.message);
+        toast(err.message, true);
+      }
+    }
+  }
+
   async function submitAlertSettings(event) {
     event.preventDefault();
     if (!isAdmin()) return;
@@ -2473,8 +2737,44 @@
     $('logout-btn').addEventListener('click', logout);
     $('tab-tasks').addEventListener('click', () => showView('tasks'));
     $('tab-runs').addEventListener('click', () => showView('runs'));
+    $('tab-failures').addEventListener('click', () => showView('failures'));
     $('tab-checkins').addEventListener('click', () => showView('checkins'));
     $('tab-alerts').addEventListener('click', () => showView('alerts'));
+    $('refresh-failures-btn').addEventListener('click', () => {
+      loadTaskGroups()
+        .then(() => loadFailurePool(state.failurePoolPage))
+        .catch((err) => {
+          if (err.message !== 'unauthorized') toast(err.message, true);
+        });
+    });
+    $('failure-pool-state-filter').addEventListener('change', () => {
+      state.failurePoolState = $('failure-pool-state-filter').value;
+      state.failurePoolPage = 1;
+      loadFailurePool(1).catch((err) => {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+      });
+    });
+    $('failure-pool-group-filter').addEventListener('change', () => {
+      state.failurePoolGroup = $('failure-pool-group-filter').value;
+      state.failurePoolPage = 1;
+      loadFailurePool(1).catch((err) => {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+      });
+    });
+    $('failure-pool-prev').addEventListener('click', () => {
+      if (state.failurePoolPage > 1) {
+        loadFailurePool(state.failurePoolPage - 1).catch((err) => {
+          if (err.message !== 'unauthorized') toast(err.message, true);
+        });
+      }
+    });
+    $('failure-pool-next').addEventListener('click', () => {
+      if (state.failurePoolPage * PAGE_SIZE < state.failurePoolTotal) {
+        loadFailurePool(state.failurePoolPage + 1).catch((err) => {
+          if (err.message !== 'unauthorized') toast(err.message, true);
+        });
+      }
+    });
     $('refresh-checkins-btn').addEventListener('click', () => loadCheckins().catch((err) => {
       if (err.message !== 'unauthorized') toast(err.message, true);
     }));

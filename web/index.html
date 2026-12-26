@@ -54,6 +54,7 @@
         <nav class="tabs" role="tablist" aria-label="主导航">
           <button id="tab-tasks" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="view-tasks">任务</button>
           <button id="tab-runs" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-runs">运行记录</button>
+          <button id="tab-failures" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-failures">失败任务池<span id="failure-pool-badge" class="badge-count" hidden></span></button>
           <button id="tab-checkins" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-checkins" hidden>签到</button>
           <button id="tab-alerts" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-alerts" hidden>告警设置</button>
         </nav>
@@ -473,6 +474,48 @@
               </div>
             </div>
             <pre id="run-log" class="log"></pre>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-failures" role="tabpanel" aria-labelledby="tab-failures" hidden>
+        <div class="section-head">
+          <div>
+            <h1>失败任务池 <span id="failure-pool-open-count" class="badge failure-open-count" hidden></span></h1>
+            <p class="muted">展示任务最终失败后尚未处理的异常；页面每 30 秒自动刷新。</p>
+          </div>
+          <div class="actions">
+            <span id="failure-pool-last-refresh" class="muted" aria-live="polite"></span>
+            <select id="failure-pool-state-filter" aria-label="失败池状态筛选" class="small">
+              <option value="open">待处理</option>
+              <option value="ignored">已忽略</option>
+              <option value="handled">已处理</option>
+              <option value="resolved">已恢复</option>
+              <option value="open,ignored,handled,resolved">全部</option>
+            </select>
+            <select id="failure-pool-group-filter" aria-label="失败池任务组筛选" class="small">
+              <option value="">全部任务组</option>
+              <option value="none">未分组</option>
+            </select>
+            <button id="refresh-failures-btn" class="ghost" type="button">刷新</button>
+          </div>
+        </div>
+
+        <p id="failure-pool-error" class="error" role="alert" hidden></p>
+        <div class="panel">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>任务</th><th>任务组</th><th>状态</th><th>最近失败</th><th>失败次数</th><th>错误摘要</th><th class="right">操作</th></tr>
+              </thead>
+              <tbody id="failure-pool-body"></tbody>
+            </table>
+            <p id="failure-pool-empty" class="empty" hidden>当前没有待处理异常任务。</p>
+          </div>
+          <div class="pager">
+            <button id="failure-pool-prev" class="ghost" type="button">上一页</button>
+            <span id="failure-pool-page-label" class="muted"></span>
+            <button id="failure-pool-next" class="ghost" type="button">下一页</button>
           </div>
         </div>
       </section>
