@@ -486,7 +486,18 @@ type rowQueryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func finishRunTx(ctx context.Context, q rowQueryer, runID string, finish RunFinish) (model.RunStatus, error) {
+type finishedRun struct {
+	ID         string
+	TaskID     string
+	TaskName   string
+	TaskType   model.TaskType
+	Status     model.RunStatus
+	Error      string
+	Reason     string
+	FinishedAt time.Time
+}
+
+func finishRunTx(ctx context.Context, q rowQueryer, runID string, finish RunFinish) (*finishedRun, error) {
 	row := q.QueryRowContext(ctx, `
 		UPDATE task_runs SET
 			status = CASE WHEN cancel_requested = 1 THEN 'canceled' ELSE ? END,
@@ -495,25 +506,51 @@ func finishRunTx(ctx context.Context, q rowQueryer, runID string, finish RunFini
 			finished_at = ?, duration_ms = ?, exit_code = ?, http_status = ?,
 			log_path = ?, log_size = ?, log_truncated = ?
 		WHERE id = ? AND status = 'running'
-		RETURNING status`,
+		RETURNING status, task_id, task_name, task_type, error, reason`,
 		string(finish.Status), finish.Reason, finish.Error,
 		timeToMillis(finish.FinishedAt), finish.DurationMS,
 		nullIntPtr(finish.ExitCode), nullIntPtr(finish.HTTPStatus),
 		finish.LogPath, finish.LogSize, boolToInt(finish.LogTruncated), runID)
-	var actual string
-	if err := row.Scan(&actual); err != nil {
+	var (
+		actual   string
+		taskID   string
+		taskName string
+		taskType string
+		errText  string
+		reason   string
+	)
+	if err := row.Scan(&actual, &taskID, &taskName, &taskType, &errText, &reason); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", ErrConflict
+			return nil, ErrConflict
 		}
-		return "", fmt.Errorf("finish run: %w", err)
+		return nil, fmt.Errorf("finish run: %w", err)
 	}
-	return model.RunStatus(actual), nil
+	return &finishedRun{
+		ID: runID, TaskID: taskID, TaskName: taskName,
+		TaskType: model.TaskType(taskType), Status: model.RunStatus(actual),
+		Error: errText, Reason: reason, FinishedAt: finish.FinishedAt,
+	}, nil
 }
 
 // FinishRun writes the terminal state of a running attempt. A pending cancel
 // request wins over the executor result.
 func (s *SQLiteStore) FinishRun(ctx context.Context, runID string, finish RunFinish) (model.RunStatus, error) {
-	return finishRunTx(ctx, s.db, runID, finish)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", fmt.Errorf("begin finish run: %w", err)
+	}
+	defer tx.Rollback()
+	finished, err := finishRunTx(ctx, tx, runID, finish)
+	if err != nil {
+		return "", err
+	}
+	if err := applyFailurePoolFinishTx(ctx, tx, finished); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("commit finish run: %w", err)
+	}
+	return finished.Status, nil
 }
 
 // FinishRunWithRetry writes the terminal state and optionally inserts the
@@ -525,13 +562,13 @@ func (s *SQLiteStore) FinishRunWithRetry(ctx context.Context, runID string, fini
 	if err != nil {
 		return "", false, fmt.Errorf("begin finish run: %w", err)
 	}
-	status, err := finishRunTx(ctx, tx, runID, finish)
+	finished, err := finishRunTx(ctx, tx, runID, finish)
 	if err != nil {
 		tx.Rollback()
 		return "", false, err
 	}
 	retryQueued := false
-	if retry != nil && (status == model.RunFailed || status == model.RunTimedOut) {
+	if retry != nil && (finished.Status == model.RunFailed || finished.Status == model.RunTimedOut) {
 		created, retryStatus, err := queueRetryTx(ctx, tx, retry, maxQueue)
 		if err != nil {
 			tx.Rollback()
@@ -539,10 +576,16 @@ func (s *SQLiteStore) FinishRunWithRetry(ctx context.Context, runID string, fini
 		}
 		retryQueued = created && retryStatus == model.RunQueued
 	}
+	if !retryQueued {
+		if err := applyFailurePoolFinishTx(ctx, tx, finished); err != nil {
+			tx.Rollback()
+			return "", false, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return "", false, fmt.Errorf("commit finish run: %w", err)
 	}
-	return status, retryQueued, nil
+	return finished.Status, retryQueued, nil
 }
 
 // RequestCancel cancels a queued run or requests cancellation of a running one.
