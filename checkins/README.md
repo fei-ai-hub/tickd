@@ -9,6 +9,11 @@
 ```text
 checkins/
 ├── README.md
+├── musopia/
+│   ├── checkin.py
+│   ├── plugin.json
+│   ├── test_checkin.py
+│   └── README.md
 ├── nodeseek/
 │   ├── checkin.py
 │   ├── plugin.json

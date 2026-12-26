@@ -357,6 +357,7 @@ tickd 可以选择启用原生 notify-hub 告警，与现有环境变量配置�
 
 - [`checkins/v2ex/`](checkins/v2ex/)：领取 V2EX 每日登录奖励。
 - [`checkins/nodeseek/`](checkins/nodeseek/)：领取 NodeSeek 每日签到鸡腿。
+- [`checkins/musopia/`](checkins/musopia/)：音乐乌托邦（Musopia）每日签到。
 
 部署方式和安全说明见各目录 README；插件开发规范见 [`checkins/PLUGIN_GUIDE.md`](checkins/PLUGIN_GUIDE.md)。
 
@@ -366,6 +367,9 @@ V2EX_COOKIE='A2=...; PB3_SESSION=...' \
 
 NODESEEK_COOKIE='session=...; pjwt=...; smac=...' \
   python3 checkins/nodeseek/checkin.py --dry-run
+
+MUSOPIA_COOKIE='c_secure_pass=...; PHPSESSID=...' \
+  python3 checkins/musopia/checkin.py --dry-run
 ```
 
 ## 本地开发

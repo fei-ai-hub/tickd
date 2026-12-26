@@ -1,0 +1,33 @@
+{
+  "id": "musopia",
+  "name": "音乐乌托邦 / Musopia",
+  "description": "每天签到音乐乌托邦（Musopia / NexusPHP），支持自定义 Cookie",
+  "entry": "checkin.py",
+  "interpreter": "python3",
+  "args": ["--json"],
+  "timeout_seconds": 120,
+  "schedule": {
+    "cron": "20 8,9 * * *",
+    "timezone": "Asia/Shanghai"
+  },
+  "fields": [
+    {
+      "key": "MUSOPIA_COOKIE",
+      "label": "Musopia Cookie",
+      "type": "textarea",
+      "placeholder": "c_secure_pass=...; PHPSESSID=...",
+      "help": "浏览器登录音乐乌托邦后，从开发者工具 Network → 任意请求 → Request Headers 复制完整 Cookie。Cookie 等同登录凭证，会保存到 0600 的本地 secret 文件，不进入任务配置。",
+      "required": true,
+      "secret": true,
+      "file": true
+    },
+    {
+      "key": "MUSOPIA_USER_AGENT",
+      "label": "User-Agent（可选）",
+      "type": "text",
+      "placeholder": "留空使用内置 Chrome UA",
+      "help": "如果站点风控要求与浏览器一致，可填入复制 Cookie 的浏览器 User-Agent；留空使用内置 Chrome UA。",
+      "required": false
+    }
+  ]
+}
