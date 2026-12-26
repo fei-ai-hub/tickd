@@ -59,6 +59,23 @@ func TestDispatcherTargetsOrder(t *testing.T) {
 	})
 }
 
+func TestDispatcherWaitStopsAfterContextCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	d := New(config.Config{}, nil, nil)
+	d.Start(ctx)
+	d.Start(ctx)
+	cancel()
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), time.Second)
+	defer cancelWait()
+	if !d.Wait(waitCtx) {
+		t.Fatal("dispatcher did not stop after context cancellation")
+	}
+	var nilDispatcher *Dispatcher
+	if !nilDispatcher.Wait(waitCtx) {
+		t.Fatal("nil dispatcher should report stopped")
+	}
+}
+
 func TestSetResultHandlerReceivesDeliveryOutcomes(t *testing.T) {
 	t.Run("all targets succeed", func(t *testing.T) {
 		webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

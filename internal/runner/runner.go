@@ -140,8 +140,12 @@ func (r *Runner) wait(ctx context.Context, ticker *time.Ticker) bool {
 func (r *Runner) Wait(ctx context.Context) bool {
 	select {
 	case <-r.done:
-	case <-ctx.Done():
-		return false
+	default:
+		select {
+		case <-r.done:
+		case <-ctx.Done():
+			return false
+		}
 	}
 	r.workersOnce.Do(func() {
 		go func() {
@@ -149,6 +153,11 @@ func (r *Runner) Wait(ctx context.Context) bool {
 			close(r.workersDone)
 		}()
 	})
+	select {
+	case <-r.workersDone:
+		return true
+	default:
+	}
 	select {
 	case <-r.workersDone:
 		return true
