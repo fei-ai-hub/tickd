@@ -463,6 +463,9 @@ func (s *SQLiteStore) SoftDeleteTask(ctx context.Context, id string, now time.Ti
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate run log paths: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM failure_pool WHERE task_id = ?`, id); err != nil {
+		return nil, fmt.Errorf("delete failure pool item: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM task_runs WHERE task_id = ?`, id); err != nil {
 		return nil, fmt.Errorf("delete task runs: %w", err)
 	}
