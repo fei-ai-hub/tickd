@@ -466,7 +466,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 
 查询参数：`task_id`、`status`、`trigger`、`from`、`to`（RFC3339）、`page`、`page_size`。
 
-列表项为运行对象（字段与运行详情相同），包含汇总告警状态 `alert_status`，**不包含** `alert_deliveries` 明细，避免列表变重。
+列表项为运行对象（字段与运行详情相同），包含通知/告警投递汇总状态 `alert_status`，**不包含** `alert_deliveries` 明细，避免列表变重。
 
 ```json
 {
@@ -565,7 +565,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 }
 ```
 
-`alert_status` 为告警汇总状态，含义如下：
+`alert_status` 为通知/告警投递汇总状态（`alert_status` 字段名保持兼容），含义如下：
 
 | 值 | 说明 |
 |---|---|

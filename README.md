@@ -11,7 +11,7 @@
 - 镜像内置 Python 3 和 git，可直接调度 Python 脚本和需要拉取仓库的任务
 - `checkins/` 目录附带可由 tickd 调度的网站每日签到脚本（V2EX、NodeSeek）
 - 内置同源 Web 管理界面：任务创建/编辑/暂停/触发、任务组管理与按组筛选、运行列表、日志查看、取消和告警设置
-- 任务级「失败/中断时发送告警」与「成功时也发送通知」开关（前者默认开启，后者默认关闭）；运行列表「告警」列展示汇总状态，运行详情展示 Webhook / notify-hub 逐目标投递结果
+- 任务级「失败/中断时发送告警」与「成功时也发送通知」开关（前者默认开启，后者默认关闭）；运行列表「通知」列展示汇总投递状态，运行详情展示通知类型与 Webhook / notify-hub 逐目标投递结果
 - 调度方式：5 字段 cron、固定间隔、一次性
 - 任务时区、misfire（错过触发）策略
 - 全局 worker 池、任务级并发策略、队列上限
@@ -306,12 +306,12 @@ tickd 可以选择启用原生 notify-hub 告警，与现有环境变量配置�
 - 升级兼容：旧数据库 `alert_settings.notify_hub_channels` 列保留但不再读写，历史保存的渠道选择不参与投递；升级后渠道以 notify-hub 任务路由为准。
 - 告警设置 API 仅管理员可访问：`GET /api/v1/settings/alerts` 读取设置，`PUT /api/v1/settings/alerts` 保存设置（字段仅 `enabled`/`url`/`timeout_seconds`/`send_key`，不再接受 `channels`），`GET /api/v1/settings/alerts/notify-hub/channels` 使用已保存的 notify-hub 地址和发送密钥只读拉取当前路由可用渠道（未保存配置返回 400，上游失败返回 502 `upstream_error`）；运维角色和未认证请求会被拒绝。
 
-## 任务告警开关与运行告警状态
+## 任务告警/通知开关与运行通知状态
 
 - 任务表单提供「失败/中断时发送告警」和「成功时也发送通知」两个复选框。「失败/中断时发送告警」对应 `alert_enabled`（默认勾选）并作为告警总开关，关闭时后者置灰且不发送任何通知；「成功时也发送通知」对应 `alert_on_success`（默认不勾选），仅在总开关开启时让最终成功运行发送 `run_succeeded` 通知。编辑任务时按当前值回显，任务详情显示告警开关与成功通知状态。只有重试次数耗尽仍未成功的终态（失败/超时为 `run_failed`，中断为 `run_interrupted`）或最终成功终态（`run_succeeded`）才触发通知；中间失败和已排入自动恢复重试的中断运行不告警，等待重试链最终终态时发送对应事件。关闭总开关后，该任务最终失败、超时或中断不再触发告警；`interrupted` 告警仍同时受全局 `TICKD_ALERT_ON_INTERRUPTED` 约束。
 - API 字段为 `alert_enabled`（创建省略默认 `true`）和 `alert_on_success`（创建省略默认 `false`），任务列表/详情始终返回，`PATCH` 可修改；Checkin 生成的任务沿用相同默认值。修改只影响之后新建的运行，已排队/运行中的运行沿用原快照；旧快照缺少 `alert_on_success` 时按不发送成功通知处理。
-- 运行列表在「状态」列后增加「告警」列，显示每次运行的汇总告警状态：空值显示 `—`，`disabled` 已关闭、`unconfigured` 未配置告警、`pending` 发送中、`sent` 已发送、`partial` 部分失败、`failed` 发送失败、`dropped` 队列已满丢弃。
-- 运行详情显示「告警发送情况」，按目标列出 `webhook` / `notify_hub` 的投递结果（`success` 已发送、`failed` 发送失败、`dropped` 已丢弃）及失败错误；无目标明细时说明已关闭、未配置告警或队列丢弃。切换运行或登出时清空该区块，避免残留上一运行内容。
+- 运行列表在「状态」列后增加「通知」列，显示每次运行的通知/告警投递汇总状态：空值显示 `—`，`disabled` 通知关闭、`unconfigured` 未配置通知、`pending` 发送中、`sent` 已发送、`partial` 部分失败、`failed` 发送失败、`dropped` 队列已满丢弃。
+- 运行详情显示「通知类型」与「通知发送情况」，按目标列出 `webhook` / `notify_hub` 的投递结果（`success` 已发送、`failed` 发送失败、`dropped` 已丢弃）及失败错误；无目标明细时说明通知关闭、未配置通知或队列丢弃。切换运行或登出时清空该区块，避免残留上一运行内容。
 - 告警仍为异步、非阻塞、有界重试，不改变运行状态、日志和重试逻辑；任务开启告警但未配置任何启用目标时记录 `unconfigured`，不会入队。
 
 ## 任务组（纯分组管理）
