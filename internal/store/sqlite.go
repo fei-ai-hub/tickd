@@ -308,6 +308,39 @@ func (s *SQLiteStore) ListTasks(ctx context.Context, filter TaskFilter) (Page[mo
 	return Page[model.Task]{Items: items, Total: total, Page: filter.Page, PageSize: filter.PageSize}, nil
 }
 
+// ListAllTasks returns all active task summaries, optionally filtered to one
+// task group or "none" for ungrouped tasks.
+func (s *SQLiteStore) ListAllTasks(ctx context.Context, groupID string) ([]model.Task, error) {
+	query := taskSummarySelect + ` WHERE deleted_at IS NULL`
+	args := make([]any, 0, 1)
+	switch groupID {
+	case "":
+	case "none":
+		query += ` AND group_id IS NULL`
+	default:
+		query += ` AND group_id = ?`
+		args = append(args, groupID)
+	}
+	query += ` ORDER BY created_at DESC, id DESC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list all tasks: %w", err)
+	}
+	defer rows.Close()
+	items := make([]model.Task, 0)
+	for rows.Next() {
+		task, err := scanTaskSummary(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan task: %w", err)
+		}
+		items = append(items, *task)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list all tasks: %w", err)
+	}
+	return items, nil
+}
+
 // UpdateTask updates a task only if its revision and next_run_at still match.
 // If skipQueuedReason is non-empty, queued runs are skipped in the same
 // transaction so pausing/disabling cannot race a dispatcher claim.

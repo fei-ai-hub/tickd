@@ -98,6 +98,27 @@ type taskGroupListResponse struct {
 	Items []taskGroupDTO `json:"items"`
 }
 
+type taskGroupWithTasksDTO struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	TaskCount   int       `json:"task_count"`
+	CreatedAt   string    `json:"created_at"`
+	UpdatedAt   string    `json:"updated_at"`
+	Tasks       []taskDTO `json:"tasks"`
+}
+
+type ungroupedTasksDTO struct {
+	TaskCount int       `json:"task_count"`
+	Tasks     []taskDTO `json:"tasks"`
+}
+
+type groupedTaskListResponse struct {
+	Groups    []taskGroupWithTasksDTO `json:"groups"`
+	Ungrouped ungroupedTasksDTO       `json:"ungrouped"`
+	Total     int                     `json:"total"`
+}
+
 type scheduleDTO struct {
 	Kind            string  `json:"kind"`
 	Cron            string  `json:"cron,omitempty"`

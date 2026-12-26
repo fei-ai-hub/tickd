@@ -22,6 +22,42 @@ func (h *Handlers) listTaskGroups(c *gin.Context) {
 	c.JSON(http.StatusOK, taskGroupListResponse{Items: items})
 }
 
+func (h *Handlers) listGroupedTasks(c *gin.Context) {
+	view, err := h.service.ListGroupedTasks(c.Request.Context(), c.Query("group_id"))
+	if err != nil {
+		h.fail(c, err)
+		return
+	}
+	response := groupedTaskListResponse{
+		Groups: make([]taskGroupWithTasksDTO, 0, len(view.Groups)),
+		Ungrouped: ungroupedTasksDTO{
+			TaskCount: len(view.Ungrouped),
+			Tasks:     make([]taskDTO, 0, len(view.Ungrouped)),
+		},
+		Total: view.Total,
+	}
+	for i := range view.Groups {
+		group := &view.Groups[i]
+		tasks := make([]taskDTO, 0, len(group.Tasks))
+		for j := range group.Tasks {
+			tasks = append(tasks, taskSummaryToDTO(&group.Tasks[j]))
+		}
+		response.Groups = append(response.Groups, taskGroupWithTasksDTO{
+			ID:          group.Group.ID,
+			Name:        group.Group.Name,
+			Description: group.Group.Description,
+			TaskCount:   group.Group.TaskCount,
+			CreatedAt:   formatTime(group.Group.CreatedAt),
+			UpdatedAt:   formatTime(group.Group.UpdatedAt),
+			Tasks:       tasks,
+		})
+	}
+	for i := range view.Ungrouped {
+		response.Ungrouped.Tasks = append(response.Ungrouped.Tasks, taskSummaryToDTO(&view.Ungrouped[i]))
+	}
+	c.JSON(http.StatusOK, response)
+}
+
 func (h *Handlers) createTaskGroup(c *gin.Context) {
 	var req taskGroupRequest
 	if err := bindJSON(c, &req); err != nil {

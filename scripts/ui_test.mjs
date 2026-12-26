@@ -517,7 +517,7 @@ try {
     'task group filter should include the created group');
   let filterResponse = page.waitForResponse((response) => {
     const url = new URL(response.url());
-    return url.pathname === '/api/v1/tasks' &&
+    return url.pathname === '/api/v1/tasks/grouped' &&
       response.request().method() === 'GET' &&
       url.searchParams.get('group_id') === group.id;
   });
@@ -531,7 +531,7 @@ try {
   assert.equal((await page.locator('#tasks-body .task-group-name').textContent()).trim(), taskGroupName);
   filterResponse = page.waitForResponse((response) => {
     const url = new URL(response.url());
-    return url.pathname === '/api/v1/tasks' &&
+    return url.pathname === '/api/v1/tasks/grouped' &&
       response.request().method() === 'GET' &&
       url.searchParams.get('group_id') === 'none';
   });
@@ -545,7 +545,7 @@ try {
   assert.equal((await ungroupedHeader.locator('.task-group-name').textContent()).trim(), '未分组');
   filterResponse = page.waitForResponse((response) => {
     const url = new URL(response.url());
-    return url.pathname === '/api/v1/tasks' &&
+    return url.pathname === '/api/v1/tasks/grouped' &&
       response.request().method() === 'GET' &&
       !url.searchParams.has('group_id');
   });
@@ -614,7 +614,7 @@ try {
   // to all groups and tasks reload with the surviving task shown as ungrouped.
   const selectedFilterResponse = page.waitForResponse((response) => {
     const url = new URL(response.url());
-    return url.pathname === '/api/v1/tasks' &&
+    return url.pathname === '/api/v1/tasks/grouped' &&
       response.request().method() === 'GET' &&
       url.searchParams.get('group_id') === group.id;
   });
@@ -631,7 +631,7 @@ try {
   );
   const deleteTasksReloadPromise = page.waitForResponse((response) => {
     const url = new URL(response.url());
-    return url.pathname === '/api/v1/tasks' &&
+    return url.pathname === '/api/v1/tasks/grouped' &&
       response.request().method() === 'GET' &&
       !url.searchParams.has('group_id');
   });
@@ -652,7 +652,10 @@ try {
   assert.equal(reloadedTasksResponse.status(), 200,
     'tasks should reload after deleting the selected group');
   const reloadedTasks = await reloadedTasksResponse.json();
-  const reloadedTask = (reloadedTasks.items || []).find((item) => item.id === task.id);
+  const reloadedTask = [
+    ...(reloadedTasks.groups || []).flatMap((groupItem) => groupItem.tasks || []),
+    ...((reloadedTasks.ungrouped && reloadedTasks.ungrouped.tasks) || []),
+  ].find((item) => item.id === task.id);
   assert.ok(reloadedTask, 'reloaded tasks should include the surviving task');
   assert.equal(reloadedTask.group_id, null, 'reloaded surviving task should be ungrouped');
   assert.equal(reloadedTask.group_name, '', 'reloaded ungrouped task should have empty group_name');
@@ -1027,7 +1030,7 @@ try {
     );
     const operatorFilterPromise = page.waitForResponse((response) => {
       const url = new URL(response.url());
-      return url.pathname === '/api/v1/tasks' &&
+      return url.pathname === '/api/v1/tasks/grouped' &&
         response.request().method() === 'GET' &&
         url.searchParams.get('group_id') === operatorGroup.id;
     });

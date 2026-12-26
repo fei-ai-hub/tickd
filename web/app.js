@@ -4,6 +4,7 @@
   const API = '/api/v1';
   const PAGE_SIZE = 20;
   const POLL_MS = 5000;
+  const TASKS_POLL_MS = 15000;
 
   const state = {
     csrf: '',
@@ -14,6 +15,9 @@
     tasks: [],
     taskGroups: [],
     taskGroupsLoaded: false,
+    taskGroupsSignature: '',
+    tasksRenderSignature: '',
+    lastTasksPollAt: 0,
     taskOptions: [],
     tasksGroup: '',
     tasksRequestId: 0,
@@ -283,6 +287,9 @@
         });
         return;
       }
+      const now = Date.now();
+      if (now - state.lastTasksPollAt < TASKS_POLL_MS) return;
+      state.lastTasksPollAt = now;
       loadTasks().catch((err) => {
         if (err.message !== 'unauthorized') console.error(err);
       });
@@ -302,6 +309,9 @@
     state.tasks = [];
     state.taskGroups = [];
     state.taskGroupsLoaded = false;
+    state.taskGroupsSignature = '';
+    state.tasksRenderSignature = '';
+    state.lastTasksPollAt = 0;
     state.tasksGroup = '';
     state.editingGroupId = null;
     state.taskOptions = [];
@@ -644,7 +654,7 @@
     }
   }
 
-  function showView(view) {
+  function showView(view, options = {}) {
     if ((view === 'checkins' || view === 'alerts') && !isAdmin()) view = 'tasks';
     state.currentView = view;
     $('tab-tasks').classList.toggle('active', view === 'tasks');
@@ -659,7 +669,7 @@
     $('view-runs').hidden = view !== 'runs';
     $('view-checkins').hidden = view !== 'checkins';
     $('view-alerts').hidden = view !== 'alerts';
-    if (view === 'tasks') {
+    if (view === 'tasks' && !options.skipLoad) {
       loadTasks().catch((err) => {
         if (err.message !== 'unauthorized') toast(err.message, true);
       });
@@ -786,54 +796,88 @@
     if (changed) renderTaskDetail(detail);
   }
 
+  function taskGroupMeta(groups) {
+    return (groups || []).map((group) => ({
+      id: group.id,
+      name: group.name,
+      description: group.description || '',
+      task_count: Number(group.task_count) || 0,
+      created_at: group.created_at || '',
+      updated_at: group.updated_at || '',
+    }));
+  }
+
+  function applyTaskGroups(groups) {
+    const meta = taskGroupMeta(groups);
+    const signature = JSON.stringify(meta);
+    if (state.taskGroupsLoaded && signature === state.taskGroupsSignature) return false;
+    state.taskGroups = meta;
+    state.taskGroupsLoaded = true;
+    state.taskGroupsSignature = signature;
+    renderTaskGroups();
+    return true;
+  }
+
   async function loadTaskGroups() {
     const data = await api('/task-groups');
-    state.taskGroups = Array.isArray(data && data.items) ? data.items : [];
-    state.taskGroupsLoaded = true;
-    if (state.tasksGroup && state.tasksGroup !== 'none' &&
-      !state.taskGroups.some((group) => group.id === state.tasksGroup)) {
-      state.tasksGroup = '';
-    }
-    renderTaskGroups();
-    if (state.tasks.length > 0 || $('tasks-body').childElementCount > 0) {
+    const groups = Array.isArray(data && data.items) ? data.items : [];
+    const changed = applyTaskGroups(groups);
+    if (changed && (state.tasks.length > 0 || $('tasks-body').childElementCount > 0)) {
       renderTasks();
     }
     return state.taskGroups;
   }
 
-  async function ensureTaskGroups() {
-    if (!state.taskGroupsLoaded) {
-      await loadTaskGroups();
-    }
-  }
-
-  async function fetchTasksForGroup() {
-    const all = [];
-    let total = 0;
-    for (let page = 1; page <= 1000; page += 1) {
-      const params = new URLSearchParams({
-        page: String(page),
-        page_size: '100',
-      });
-      if (state.tasksGroup) params.set('group_id', state.tasksGroup);
-      const data = await api(`/tasks?${params.toString()}`);
-      const items = data.items || [];
-      total = data.total || 0;
-      all.push(...items);
-      if (items.length === 0 || all.length >= total) break;
-    }
-    return { items: all, total };
+  async function fetchGroupedTasks() {
+    const params = new URLSearchParams();
+    if (state.tasksGroup) params.set('group_id', state.tasksGroup);
+    const suffix = params.toString() ? `?${params.toString()}` : '';
+    return api(`/tasks/grouped${suffix}`);
   }
 
   async function loadTasks() {
     const requestId = ++state.tasksRequestId;
+    state.lastTasksPollAt = Date.now();
     state.loading = true;
     try {
-      await ensureTaskGroups();
-      const data = await fetchTasksForGroup();
+      const requestedGroup = state.tasksGroup;
+      const data = await fetchGroupedTasks();
       if (requestId !== state.tasksRequestId) return;
-      state.tasks = data.items;
-      renderTasks();
+      const groups = Array.isArray(data && data.groups) ? data.groups : [];
+      const groupsChanged = applyTaskGroups(groups);
+      if (state.tasksGroup !== requestedGroup) {
+        state.loading = false;
+        return loadTasks();
+      }
+      const tasks = [];
+      for (const group of groups) {
+        if (Array.isArray(group.tasks)) tasks.push(...group.tasks);
+      }
+      const ungrouped = data && data.ungrouped && typeof data.ungrouped === 'object'
+        ? data.ungrouped
+        : { task_count: 0, tasks: [] };
+      if (Array.isArray(ungrouped.tasks)) tasks.push(...ungrouped.tasks);
+      state.tasks = tasks;
+      const renderSignature = JSON.stringify({
+        filter: state.tasksGroup,
+        groups: groups.map((group) => ({
+          id: group.id,
+          name: group.name,
+          description: group.description || '',
+          task_count: Number(group.task_count) || 0,
+          created_at: group.created_at || '',
+          updated_at: group.updated_at || '',
+          tasks: Array.isArray(group.tasks) ? group.tasks : [],
+        })),
+        ungrouped: {
+          task_count: Number(ungrouped.task_count) || 0,
+          tasks: Array.isArray(ungrouped.tasks) ? ungrouped.tasks : [],
+        },
+      });
+      if (groupsChanged || renderSignature !== state.tasksRenderSignature) {
+        state.tasksRenderSignature = renderSignature;
+        renderTasks();
+      }
     } finally {
       if (requestId === state.tasksRequestId) state.loading = false;
     }
@@ -2030,7 +2074,7 @@
   async function openTaskFromRun(taskId) {
     try {
       const task = await api(`/tasks/${encodeURIComponent(taskId)}`);
-      showView('tasks');
+      showView('tasks', { skipLoad: true });
       await loadTasks();
       state.detailTask = task;
       renderTaskDetail(task);
