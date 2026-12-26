@@ -179,6 +179,15 @@ type runListResponse struct {
 	Total    int      `json:"total"`
 }
 
+type runSummaryDTO struct {
+	Total         int   `json:"total"`
+	Running       int   `json:"running"`
+	Succeeded     int   `json:"succeeded"`
+	Failed        int   `json:"failed"`
+	AlertAbnormal int   `json:"alert_abnormal"`
+	AvgDurationMS int64 `json:"avg_duration_ms"`
+}
+
 type runIDResponse struct {
 	RunID  string `json:"run_id"`
 	Status string `json:"status,omitempty"`

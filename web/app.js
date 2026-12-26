@@ -23,6 +23,16 @@
     runsTotal: 0,
     runsTask: '',
     runsStatus: '',
+    runsAlertStatus: '',
+    runsTrigger: '',
+    runsRange: '',
+    runsFrom: '',
+    runsTo: '',
+    runsPageSize: PAGE_SIZE,
+    runsAutoRefreshPaused: false,
+    runsLoaded: false,
+    runsRequestId: 0,
+    runSummaryRequestId: 0,
     checkins: [],
     checkinsLoaded: false,
     checkinsLoading: false,
@@ -30,6 +40,16 @@
     editingTaskId: null,
     detailTask: null,
     currentRun: null,
+    runRequestId: 0,
+    runRefreshInFlight: false,
+    runLogRunId: '',
+    runLogLoaded: false,
+    runLogText: '',
+    runLogLines: 500,
+    runLogSearch: '',
+    runLogMatchIndex: 0,
+    runLogMatchCount: 0,
+    runLogWrap: true,
     pollHandle: null,
     loading: false,
     alertChannelOptions: [],
@@ -69,6 +89,53 @@
     if (ms < 1000) return `${ms} ms`;
     if (ms < 60000) return `${(ms / 1000).toFixed(1)} s`;
     return `${Math.floor(ms / 60000)}m ${Math.round((ms % 60000) / 1000)}s`;
+  }
+
+  function fmtBytes(bytes) {
+    if (bytes === undefined || bytes === null) return '—';
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  }
+
+  const RUN_STATUS_LABELS = {
+    queued: '排队中',
+    running: '运行中',
+    succeeded: '成功',
+    failed: '失败',
+    timed_out: '超时',
+    canceled: '已取消',
+    skipped: '已跳过',
+    interrupted: '已中断',
+  };
+
+  const TRIGGER_LABELS = {
+    schedule: '定时',
+    manual: '手动',
+    retry: '重试',
+  };
+
+  const REASON_LABELS = {
+    queue_full: '队列已满',
+    task_disabled: '任务已停用',
+    misfire: '错过触发',
+    manual_cancel: '手动取消',
+    shutdown: '进程关闭',
+    process_restart: '进程重启',
+    timeout: '执行超时',
+    log_write_failed: '日志写入失败',
+  };
+
+  function runStatusLabel(status) {
+    return RUN_STATUS_LABELS[status] || String(status || '未知');
+  }
+
+  function triggerLabel(trigger) {
+    return TRIGGER_LABELS[trigger] || String(trigger || '—');
+  }
+
+  function reasonLabel(reason) {
+    return REASON_LABELS[reason] || String(reason || '—');
   }
 
   const ALERT_STATUS_LABELS = {
@@ -113,10 +180,17 @@
     return ALERT_DELIVERY_STATUS_LABELS[status] || String(status || '—');
   }
 
-  function alertStatusBadge(status) {
-    if (!status) return el('span', 'muted', '—');
+  function alertStatusBadge(status, run) {
+    if (!status) {
+      const dash = el('span', 'muted', '—');
+      dash.title = '无通知事件';
+      return dash;
+    }
     const safe = String(status).replace(/[^a-z_]/g, '');
-    return el('span', `badge alert-${safe}`, alertStatusLabel(status));
+    const badge = el('span', `badge alert-${safe}`, alertStatusLabel(status));
+    const type = notificationTypeLabel(run);
+    badge.title = type ? `${type}：${alertStatusLabel(status)}` : alertStatusLabel(status);
+    return badge;
   }
 
   function alertSummaryNote(status) {
@@ -125,7 +199,37 @@
 
   function statusBadge(status) {
     const safe = String(status || 'unknown').replace(/[^a-z_]/g, '');
-    return el('span', `badge ${safe}`, status);
+    const badge = el('span', `badge ${safe}`, runStatusLabel(status));
+    if (status) badge.title = String(status);
+    return badge;
+  }
+
+  function metaItem(label, value) {
+    const item = el('span');
+    item.appendChild(el('strong', '', `${label}: `));
+    item.appendChild(document.createTextNode(value));
+    return item;
+  }
+
+  async function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } finally {
+      document.body.removeChild(area);
+    }
+    if (!ok) throw new Error('浏览器不支持剪贴板复制');
   }
 
   function taskState(task) {
@@ -169,8 +273,17 @@
     state.pollHandle = window.setInterval(() => {
       if (document.hidden || state.loading) return;
       if (state.currentView === 'checkins' || state.currentView === 'alerts') return;
-      const job = state.currentView === 'runs' ? loadRuns() : loadTasks();
-      job.catch((err) => {
+      if (state.currentView === 'runs') {
+        if (state.runsAutoRefreshPaused) return;
+        loadRuns().catch((err) => {
+          if (err.message !== 'unauthorized') console.error(err);
+        });
+        refreshCurrentRunIfActive().catch((err) => {
+          if (err.message !== 'unauthorized') console.error(err);
+        });
+        return;
+      }
+      loadTasks().catch((err) => {
         if (err.message !== 'unauthorized') console.error(err);
       });
     }, POLL_MS);
@@ -198,6 +311,27 @@
     state.runsTotal = 0;
     state.runsTask = '';
     state.runsStatus = '';
+    state.runsAlertStatus = '';
+    state.runsTrigger = '';
+    state.runsRange = '';
+    state.runsFrom = '';
+    state.runsTo = '';
+    state.runsPageSize = PAGE_SIZE;
+    state.runsAutoRefreshPaused = false;
+    state.runsLoaded = false;
+    state.runsRequestId += 1;
+    state.runSummaryRequestId += 1;
+    state.runRequestId += 1;
+    state.runRefreshInFlight = false;
+    state.runLogRunId = '';
+    state.runLogLoaded = false;
+    state.runLogText = '';
+    state.runLogLines = 500;
+    state.runLogSearch = '';
+    state.runLogMatchIndex = 0;
+    state.runLogMatchCount = 0;
+    state.runLogWrap = true;
+    state.loading = false;
     state.checkins = [];
     state.checkinsLoaded = false;
     state.checkinsLoading = false;
@@ -222,10 +356,15 @@
     $('checkins-empty').hidden = true;
     $('tasks-empty').hidden = true;
     $('runs-empty').hidden = true;
+    $('runs-empty-text').textContent = '没有运行记录。';
+    $('runs-clear-filters').hidden = true;
     $('tasks-page-label').textContent = '';
     $('runs-page-label').textContent = '';
-    $('runs-task-filter').value = '';
-    $('runs-status-filter').value = '';
+    syncRunFilterControls();
+    $('runs-last-refresh').textContent = '';
+    $('runs-auto-refresh-toggle').textContent = '暂停自动刷新';
+    $('runs-auto-refresh-toggle').setAttribute('aria-pressed', 'true');
+    clearRunSummary();
     $('task-form-panel').hidden = true;
     $('task-form-error').hidden = true;
     $('task-form-error').textContent = '';
@@ -236,7 +375,20 @@
     $('task-detail-config').textContent = '';
     $('run-detail-title').textContent = '运行详情';
     clear($('run-detail-meta'));
+    $('run-result-detail').hidden = true;
+    clear($('run-result-list'));
     $('run-log').textContent = '';
+    $('run-log').classList.remove('nowrap');
+    $('run-log-search').value = '';
+    $('run-log-match-count').textContent = '';
+    $('run-log-prev-match').disabled = true;
+    $('run-log-next-match').disabled = true;
+    $('run-log-lines').value = '500';
+    $('run-log-wrap').checked = true;
+    $('run-log-copy-btn').disabled = true;
+    $('run-log-download-btn').disabled = true;
+    $('run-log-refresh-btn').disabled = true;
+    $('run-cancel-btn').hidden = true;
     $('run-alert-detail').hidden = true;
     clear($('run-alert-list'));
     $('task-form').reset();
@@ -714,12 +866,7 @@
         actions.append(pause, edit, del);
       }
       const history = el('button', 'small ghost', '记录');
-      history.addEventListener('click', () => {
-        state.runsTask = task.id;
-        $('runs-task-filter').value = task.id;
-        state.runsPage = 1;
-        showView('runs');
-      });
+      history.addEventListener('click', () => showTaskRuns(task.id));
       actions.appendChild(history);
       row.append(name, group, type, schedule, status, next, actions);
       body.appendChild(row);
@@ -798,10 +945,7 @@
     try {
       const result = await api(`/tasks/${task.id}/run`, { method: 'POST' });
       toast(`已触发 ${task.name}（${result.run_id.slice(0, 8)}）`);
-      state.runsTask = task.id;
-      $('runs-task-filter').value = task.id;
-      state.runsPage = 1;
-      showView('runs');
+      showTaskRuns(task.id);
     } catch (err) {
       if (err.message !== 'unauthorized') toast(err.message, true);
     }
@@ -1076,60 +1220,324 @@
     }
   }
 
-  async function loadRuns(page = state.runsPage) {
-    state.loading = true;
-    try {
-      const params = new URLSearchParams({
-        page: String(page),
-        page_size: String(PAGE_SIZE),
-      });
-      if (state.runsTask) params.set('task_id', state.runsTask);
+  function activeRunQuickView() {
+    if (!state.runsAlertStatus) {
+      if (state.runsStatus === 'queued,running') return 'running';
+      if (state.runsStatus === 'succeeded') return 'succeeded';
+      if (state.runsStatus === 'failed,timed_out') return 'failed';
+      if (state.runsStatus === 'canceled') return 'canceled';
+    }
+    if (!state.runsStatus && state.runsAlertStatus === 'failed,partial,dropped') return 'alert_abnormal';
+    if (!state.runsStatus && !state.runsAlertStatus) return 'all';
+    return '';
+  }
+
+  function updateRunQuickChips() {
+    const active = activeRunQuickView();
+    document.querySelectorAll('[data-runs-quick]').forEach((chip) => {
+      const isActive = chip.dataset.runsQuick === active;
+      chip.classList.toggle('active', isActive);
+      chip.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+    });
+  }
+
+  function syncRunFilterControls() {
+    const taskFilter = $('runs-task-filter');
+    taskFilter.value = state.runsTask;
+    if (taskFilter.value !== state.runsTask) {
+      state.runsTask = '';
+      taskFilter.value = '';
+    }
+    const statusFilter = $('runs-status-filter');
+    statusFilter.value = state.runsStatus;
+    if (statusFilter.value !== state.runsStatus) statusFilter.value = '';
+    const alertFilter = $('runs-alert-status-filter');
+    alertFilter.value = state.runsAlertStatus;
+    if (alertFilter.value !== state.runsAlertStatus) alertFilter.value = '';
+    $('runs-trigger-filter').value = state.runsTrigger;
+    $('runs-range-filter').value = state.runsRange;
+    $('runs-custom-range').hidden = state.runsRange !== 'custom';
+    $('runs-from-filter').value = state.runsFrom;
+    $('runs-to-filter').value = state.runsTo;
+    $('runs-page-size-filter').value = String(state.runsPageSize);
+    updateRunQuickChips();
+  }
+
+  function hasActiveRunFilters() {
+    return !!(state.runsTask || state.runsStatus || state.runsAlertStatus ||
+      state.runsTrigger || state.runsRange);
+  }
+
+  function buildRunQueryParams(options = {}) {
+    const { page = 1, includeStatus = true, includePaging = true } = options;
+    const params = new URLSearchParams();
+    if (includePaging) {
+      params.set('page', String(page));
+      params.set('page_size', String(state.runsPageSize));
+    }
+    if (state.runsTask) params.set('task_id', state.runsTask);
+    if (state.runsTrigger) params.set('trigger', state.runsTrigger);
+    let from = null;
+    let to = null;
+    if (state.runsRange === '1h' || state.runsRange === '24h' || state.runsRange === '7d') {
+      const hours = state.runsRange === '1h' ? 1 : state.runsRange === '24h' ? 24 : 24 * 7;
+      from = new Date(Date.now() - hours * 3600 * 1000);
+    } else if (state.runsRange === 'custom') {
+      if (state.runsFrom) {
+        const value = new Date(state.runsFrom);
+        if (Number.isNaN(value.getTime())) throw new Error('开始时间不合法');
+        from = value;
+      }
+      if (state.runsTo) {
+        const value = new Date(state.runsTo);
+        if (Number.isNaN(value.getTime())) throw new Error('结束时间不合法');
+        value.setSeconds(59, 999);
+        to = value;
+      }
+      if (from && to && from.getTime() > to.getTime()) throw new Error('开始时间不能晚于结束时间');
+    }
+    if (from) params.set('from', from.toISOString());
+    if (to) params.set('to', to.toISOString());
+    if (includeStatus) {
       if (state.runsStatus) params.set('status', state.runsStatus);
+      if (state.runsAlertStatus) params.set('alert_status', state.runsAlertStatus);
+    }
+    return params;
+  }
+
+  function renderRunSummary(summary) {
+    $('run-summary-total').textContent = String(summary.total || 0);
+    $('run-summary-running').textContent = String(summary.running || 0);
+    $('run-summary-succeeded').textContent = String(summary.succeeded || 0);
+    $('run-summary-failed').textContent = String(summary.failed || 0);
+    $('run-summary-avg').textContent = fmtDuration(summary.avg_duration_ms || 0);
+    $('run-summary-alert-abnormal').textContent = String(summary.alert_abnormal || 0);
+  }
+
+  function clearRunSummary() {
+    ['run-summary-total', 'run-summary-running', 'run-summary-succeeded',
+      'run-summary-failed', 'run-summary-avg', 'run-summary-alert-abnormal']
+      .forEach((id) => { $(id).textContent = '—'; });
+  }
+
+  function loadRunSummary() {
+    const requestId = ++state.runSummaryRequestId;
+    let params;
+    try {
+      params = buildRunQueryParams({ includeStatus: false, includePaging: false });
+    } catch (err) {
+      return Promise.resolve();
+    }
+    return api(`/runs/summary?${params.toString()}`).then((data) => {
+      if (requestId !== state.runSummaryRequestId) return;
+      renderRunSummary(data || {});
+    }).catch((err) => {
+      if (err.message !== 'unauthorized') console.error(err);
+    });
+  }
+
+  function updateRunsLastRefresh() {
+    let label = `上次刷新 ${new Date().toLocaleTimeString()}`;
+    if (state.runsAutoRefreshPaused) label += ' · 自动刷新已暂停';
+    $('runs-last-refresh').textContent = label;
+  }
+
+  function updateAutoRefreshButton() {
+    const paused = state.runsAutoRefreshPaused;
+    const button = $('runs-auto-refresh-toggle');
+    button.textContent = paused ? '继续自动刷新' : '暂停自动刷新';
+    button.setAttribute('aria-pressed', paused ? 'false' : 'true');
+    if ($('runs-last-refresh').textContent) updateRunsLastRefresh();
+  }
+
+  function setRunsAutoRefreshPaused(paused) {
+    state.runsAutoRefreshPaused = !!paused;
+    updateAutoRefreshButton();
+    if (!state.runsAutoRefreshPaused) {
+      loadRuns().catch((err) => {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+      });
+      refreshCurrentRunIfActive().catch((err) => {
+        if (err.message !== 'unauthorized') console.error(err);
+      });
+    }
+  }
+
+  function showTaskRuns(taskId) {
+    state.runsTask = taskId || '';
+    state.runsStatus = '';
+    state.runsAlertStatus = '';
+    state.runsTrigger = '';
+    state.runsRange = '';
+    state.runsFrom = '';
+    state.runsTo = '';
+    state.runsPage = 1;
+    syncRunFilterControls();
+    showView('runs');
+  }
+
+  function applyRunQuickView(view) {
+    const presets = {
+      all: ['', ''],
+      running: ['queued,running', ''],
+      succeeded: ['succeeded', ''],
+      failed: ['failed,timed_out', ''],
+      canceled: ['canceled', ''],
+      alert_abnormal: ['', 'failed,partial,dropped'],
+    };
+    if (!Object.prototype.hasOwnProperty.call(presets, view)) return Promise.resolve();
+    const [status, alertStatus] = presets[view];
+    state.runsStatus = status;
+    state.runsAlertStatus = alertStatus;
+    state.runsPage = 1;
+    syncRunFilterControls();
+    return loadRuns(1);
+  }
+
+  function resetRunFilters() {
+    state.runsTask = '';
+    state.runsStatus = '';
+    state.runsAlertStatus = '';
+    state.runsTrigger = '';
+    state.runsRange = '';
+    state.runsFrom = '';
+    state.runsTo = '';
+    state.runsPageSize = PAGE_SIZE;
+    state.runsPage = 1;
+    syncRunFilterControls();
+    return loadRuns(1);
+  }
+
+  async function loadRuns(page = state.runsPage) {
+    const requestId = ++state.runsRequestId;
+    const params = buildRunQueryParams({ page });
+    state.loading = true;
+    if (!state.runsLoaded && !$('runs-body').childElementCount) {
+      $('runs-empty-text').textContent = '加载中…';
+      $('runs-clear-filters').hidden = true;
+      $('runs-empty').hidden = false;
+    }
+    const summaryJob = loadRunSummary();
+    try {
       const data = await api(`/runs?${params.toString()}`);
+      if (requestId !== state.runsRequestId) return;
       state.runsPage = data.page || page;
       state.runsTotal = data.total || 0;
       if ((data.items || []).length === 0 && state.runsPage > 1 && state.runsTotal > 0) {
         state.loading = false;
         return loadRuns(state.runsPage - 1);
       }
+      state.runsLoaded = true;
       renderRuns(data.items || []);
+      updateRunsLastRefresh();
+    } catch (err) {
+      if (requestId === state.runsRequestId && !state.runsLoaded) {
+        $('runs-empty-text').textContent = '加载运行记录失败。';
+        $('runs-empty').hidden = false;
+      }
+      throw err;
     } finally {
-      state.loading = false;
+      if (requestId === state.runsRequestId) state.loading = false;
     }
+    await summaryJob;
   }
 
   function renderRuns(runs) {
     const body = $('runs-body');
     clear(body);
+    const hasFilters = hasActiveRunFilters();
     for (const run of runs) {
       const row = document.createElement('tr');
+      row.className = 'run-row';
+      row.tabIndex = 0;
+      row.dataset.runId = run.id;
+      const openDetail = () => showRun(run.id);
+      row.addEventListener('click', (event) => {
+        if (event.target.closest('button, a')) return;
+        openDetail();
+      });
+      row.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        if (event.target.closest('button, a')) return;
+        event.preventDefault();
+        openDetail();
+      });
+
       const time = el('td', '', fmtDate(run.created_at));
+      time.title = fmtDate(run.created_at);
       const task = el('td');
       task.appendChild(el('strong', '', run.task_name || run.task_id));
-      task.appendChild(el('div', 'muted', run.task_type));
+      const taskMeta = el('div', 'muted');
+      taskMeta.appendChild(document.createTextNode(`${run.task_type} · `));
+      const idButton = el('button', 'run-id-copy', `#${String(run.id).slice(0, 8)}`);
+      idButton.type = 'button';
+      idButton.title = '点击复制完整 Run ID';
+      idButton.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        try {
+          await copyText(run.id);
+          toast('已复制 Run ID');
+        } catch (err) {
+          toast(`复制失败：${err.message}`, true);
+        }
+      });
+      taskMeta.appendChild(idButton);
+      task.appendChild(taskMeta);
+      const noteText = run.error || (run.reason ? reasonLabel(run.reason) : '');
+      if (noteText) {
+        const note = el('div', `run-note${run.error ? ' error-text' : ''}`, noteText);
+        note.title = run.error || run.reason || noteText;
+        task.appendChild(note);
+      }
+
       const status = el('td');
       status.appendChild(statusBadge(run.status));
       const alert = el('td');
-      alert.appendChild(alertStatusBadge(run.alert_status));
-      const trigger = el('td', '', run.trigger);
+      alert.appendChild(alertStatusBadge(run.alert_status, run));
+      const trigger = el('td', '', triggerLabel(run.trigger));
+      trigger.title = run.trigger || '';
       const attempt = el('td', '', String(run.attempt));
       const duration = el('td', '', fmtDuration(run.duration_ms));
-      const actions = el('td', 'right');
+      const actions = el('td', 'right run-actions');
       const log = el('button', 'small ghost', '日志');
-      log.addEventListener('click', () => showRun(run.id));
-      actions.appendChild(log);
+      log.addEventListener('click', (event) => {
+        event.stopPropagation();
+        showRun(run.id);
+      });
+      const rerun = el('button', 'small ghost', '再次运行');
+      rerun.title = '再次手动运行任务';
+      rerun.addEventListener('click', (event) => {
+        event.stopPropagation();
+        rerunTask(run);
+      });
+      actions.append(log, rerun);
       if (run.status === 'queued' || run.status === 'running') {
         const cancel = el('button', 'small danger', '取消');
-        cancel.addEventListener('click', () => cancelRun(run.id));
+        cancel.addEventListener('click', (event) => {
+          event.stopPropagation();
+          cancelRun(run.id);
+        });
         actions.appendChild(cancel);
       }
       row.append(time, task, status, alert, trigger, attempt, duration, actions);
       body.appendChild(row);
     }
     $('runs-empty').hidden = runs.length !== 0;
-    $('runs-page-label').textContent = `${state.runsPage} / ${Math.max(1, Math.ceil(state.runsTotal / PAGE_SIZE))} 页 · 共 ${state.runsTotal} 条`;
+    $('runs-empty-text').textContent = hasFilters ? '当前筛选条件下没有运行记录。' : '没有运行记录。';
+    $('runs-clear-filters').hidden = !hasFilters;
+    $('runs-page-label').textContent = `${state.runsPage} / ${Math.max(1, Math.ceil(state.runsTotal / state.runsPageSize))} 页 · 共 ${state.runsTotal} 条`;
     $('runs-prev').disabled = state.runsPage <= 1;
-    $('runs-next').disabled = state.runsPage * PAGE_SIZE >= state.runsTotal;
+    $('runs-next').disabled = state.runsPage * state.runsPageSize >= state.runsTotal;
+  }
+
+  async function rerunTask(run) {
+    try {
+      const result = await api(`/tasks/${encodeURIComponent(run.task_id)}/run`, { method: 'POST' });
+      toast(`已触发 ${run.task_name || run.task_id}（${String(result.run_id || '').slice(0, 8)}）`);
+      await loadRuns();
+    } catch (err) {
+      if (err.message !== 'unauthorized') toast(err.message, true);
+    }
   }
 
   function clearRunAlertDetail() {
@@ -1137,83 +1545,394 @@
     clear($('run-alert-list'));
   }
 
-  async function showRun(id) {
+  function clearRunResultDetail() {
+    $('run-result-detail').hidden = true;
+    clear($('run-result-list'));
+  }
+
+  function clearRunDetail() {
+    clear($('run-detail-meta'));
+    clearRunResultDetail();
     clearRunAlertDetail();
+    $('run-log').textContent = '';
+    $('run-log').classList.toggle('nowrap', !state.runLogWrap);
+    $('run-log-search').value = '';
+    $('run-log-match-count').textContent = '';
+    $('run-log-prev-match').disabled = true;
+    $('run-log-next-match').disabled = true;
+    $('run-cancel-btn').hidden = true;
+    state.runLogRunId = '';
+    state.runLogLoaded = false;
+    state.runLogText = '';
+    state.runLogSearch = '';
+    state.runLogMatchIndex = 0;
+    state.runLogMatchCount = 0;
+    syncRunLogButtons();
+  }
+
+  function closeRunDetail() {
+    state.runRequestId += 1;
+    state.currentRun = null;
+    state.runRefreshInFlight = false;
+    $('run-detail').hidden = true;
+    $('run-detail-title').textContent = '运行详情';
+    clearRunDetail();
+  }
+
+  function renderRunDetail(run, nextRetry) {
+    const meta = $('run-detail-meta');
+    clear(meta);
+
+    const taskItem = el('span');
+    taskItem.appendChild(el('strong', '', '任务: '));
+    const taskButton = el('button', 'name-link', run.task_name || run.task_id);
+    taskButton.type = 'button';
+    taskButton.title = '查看任务详情';
+    taskButton.addEventListener('click', () => openTaskFromRun(run.task_id));
+    taskItem.appendChild(taskButton);
+    taskItem.appendChild(document.createTextNode(`（${run.task_type}）`));
+    meta.appendChild(taskItem);
+
+    const idItem = el('span');
+    idItem.appendChild(el('strong', '', 'Run ID: '));
+    idItem.appendChild(el('code', '', run.id));
+    const copyButton = el('button', 'small ghost', '复制');
+    copyButton.type = 'button';
+    copyButton.id = 'run-copy-id-btn';
+    copyButton.style.marginLeft = '6px';
+    copyButton.addEventListener('click', async () => {
+      try {
+        await copyText(run.id);
+        toast('已复制 Run ID');
+      } catch (err) {
+        toast(`复制失败：${err.message}`, true);
+      }
+    });
+    idItem.appendChild(copyButton);
+    meta.appendChild(idItem);
+
+    const add = (label, value) => meta.appendChild(metaItem(label, value));
+    add('状态', runStatusLabel(run.status));
+    if (run.alert_status) add('通知类型', notificationTypeLabel(run));
+    add('通知', alertStatusLabel(run.alert_status));
+    add('触发', triggerLabel(run.trigger));
+    add('尝试', String(run.attempt));
+    if (run.retry_of_run_id || nextRetry) {
+      const chain = el('span');
+      chain.appendChild(el('strong', '', '重试链: '));
+      if (run.retry_of_run_id) {
+        const previous = el('button', 'small ghost', `上一次 #${run.retry_of_run_id.slice(0, 8)}`);
+        previous.type = 'button';
+        previous.addEventListener('click', () => showRun(run.retry_of_run_id));
+        chain.appendChild(previous);
+      }
+      if (nextRetry) {
+        if (run.retry_of_run_id) chain.appendChild(document.createTextNode(' '));
+        const next = el('button', 'small ghost', `下一次 #${nextRetry.id.slice(0, 8)}`);
+        next.type = 'button';
+        next.addEventListener('click', () => showRun(nextRetry.id));
+        chain.appendChild(next);
+      }
+      meta.appendChild(chain);
+    }
+    if (run.misfire) add('错过调度', '是');
+    add('计划时间', fmtDate(run.scheduled_at));
+    add('开始', fmtDate(run.started_at));
+    add('结束', fmtDate(run.finished_at));
+    add('耗时', fmtDuration(run.duration_ms));
+
+    const resultList = $('run-result-list');
+    clear(resultList);
+    const resultAdd = (label, value) => resultList.appendChild(metaItem(label, value));
+    let hasResult = false;
+    if (run.exit_code !== undefined && run.exit_code !== null) {
+      resultAdd('退出码', String(run.exit_code));
+      hasResult = true;
+    }
+    if (run.http_status !== undefined && run.http_status !== null) {
+      resultAdd('HTTP 状态', String(run.http_status));
+      hasResult = true;
+    }
+    if (run.reason) {
+      resultAdd('原因', reasonLabel(run.reason));
+      hasResult = true;
+    }
+    if (run.error) {
+      resultAdd('错误', run.error);
+      hasResult = true;
+    }
+    if (run.log_available) {
+      resultAdd('日志大小', fmtBytes(run.log_size));
+      hasResult = true;
+      if (run.log_truncated) resultAdd('日志截断', '是');
+    }
+    $('run-result-detail').hidden = !hasResult;
+
+    const alertDetail = $('run-alert-detail');
+    const alertList = $('run-alert-list');
+    clear(alertList);
+    const deliveries = Array.isArray(run.alert_deliveries) ? run.alert_deliveries : [];
+    if (run.alert_status || deliveries.length) {
+      if (deliveries.length) {
+        for (const delivery of deliveries) {
+          const item = el('span');
+          item.appendChild(el('strong', '', `${delivery.target || '—'}: `));
+          item.appendChild(document.createTextNode(alertDeliveryStatusLabel(delivery.status)));
+          if (delivery.status === 'failed' && delivery.error) {
+            item.appendChild(document.createTextNode(`（${delivery.error}）`));
+          }
+          alertList.appendChild(item);
+        }
+      } else {
+        alertList.appendChild(el('span', '', alertSummaryNote(run.alert_status)));
+      }
+      alertDetail.hidden = false;
+    } else {
+      alertDetail.hidden = true;
+    }
+    $('run-cancel-btn').hidden = !(run.status === 'queued' || run.status === 'running');
+    $('run-log-lines').value = String(state.runLogLines);
+    $('run-log-wrap').checked = state.runLogWrap;
+    $('run-log').classList.toggle('nowrap', !state.runLogWrap);
+  }
+
+  function updateRunLogMatchUI(count, current, capped) {
+    state.runLogMatchCount = count;
+    const label = $('run-log-match-count');
+    const previous = $('run-log-prev-match');
+    const next = $('run-log-next-match');
+    if (!state.runLogSearch.trim()) {
+      label.textContent = '';
+      previous.disabled = true;
+      next.disabled = true;
+      return;
+    }
+    if (count === 0) {
+      label.textContent = '无匹配';
+      previous.disabled = true;
+      next.disabled = true;
+      return;
+    }
+    label.textContent = `${current} / ${count}${capped ? '+' : ''}`;
+    previous.disabled = count <= 1;
+    next.disabled = count <= 1;
+  }
+
+  function renderRunLog() {
+    const pre = $('run-log');
+    clear(pre);
+    const text = state.runLogText;
+    if (!text) {
+      pre.textContent = '（无日志）';
+      updateRunLogMatchUI(0, 0, false);
+      return;
+    }
+    const query = state.runLogSearch.trim();
+    if (!query) {
+      pre.textContent = text;
+      updateRunLogMatchUI(0, 0, false);
+      return;
+    }
+    const lower = text.toLowerCase();
+    const needle = query.toLowerCase();
+    const maxMatches = 1000;
+    let cursor = 0;
+    let count = 0;
+    let capped = false;
+    while (cursor < text.length) {
+      const index = lower.indexOf(needle, cursor);
+      if (index === -1) break;
+      if (index > cursor) pre.appendChild(document.createTextNode(text.slice(cursor, index)));
+      pre.appendChild(el('mark', '', text.slice(index, index + needle.length)));
+      count += 1;
+      cursor = index + needle.length;
+      if (count >= maxMatches) {
+        capped = true;
+        break;
+      }
+    }
+    if (cursor < text.length) pre.appendChild(document.createTextNode(text.slice(cursor)));
+    if (count === 0) {
+      pre.textContent = text;
+      updateRunLogMatchUI(0, 0, false);
+      return;
+    }
+    if (state.runLogMatchIndex >= count) state.runLogMatchIndex = 0;
+    if (state.runLogMatchIndex < 0) state.runLogMatchIndex = count - 1;
+    const marks = pre.querySelectorAll('mark');
+    if (marks[state.runLogMatchIndex]) marks[state.runLogMatchIndex].classList.add('current');
+    updateRunLogMatchUI(count, state.runLogMatchIndex + 1, capped);
+  }
+
+  function scrollToRunLogMatch() {
+    const mark = $('run-log').querySelector('mark.current');
+    if (mark) mark.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
+  function stepRunLogMatch(delta) {
+    const count = state.runLogMatchCount;
+    if (count <= 0) return;
+    state.runLogMatchIndex = (state.runLogMatchIndex + delta + count) % count;
+    renderRunLog();
+    scrollToRunLogMatch();
+  }
+
+  function syncRunLogButtons() {
+    const hasLog = !!state.runLogText;
+    $('run-log-copy-btn').disabled = !hasLog;
+    $('run-log-download-btn').disabled = !hasLog;
+    $('run-log-refresh-btn').disabled = !state.currentRun || state.currentRun.log_available === false;
+  }
+
+  function setRunLogContent(text) {
+    state.runLogText = text || '';
+    renderRunLog();
+    syncRunLogButtons();
+  }
+
+  async function fetchRunLogText(id) {
+    const resp = await fetch(
+      `${API}/runs/${encodeURIComponent(id)}/log?tail_lines=${state.runLogLines}`,
+      { credentials: 'same-origin' },
+    );
+    if (resp.status === 401) {
+      showLogin('会话已失效，请重新登录。');
+      throw new Error('unauthorized');
+    }
+    if (!resp.ok) {
+      const text = await resp.text();
+      let message = `日志读取失败（HTTP ${resp.status}）`;
+      try {
+        const data = JSON.parse(text);
+        if (data.error && data.error.message) message = data.error.message;
+      } catch { /* text response */ }
+      throw new Error(message);
+    }
+    return resp.text();
+  }
+
+  async function refreshRunLog() {
+    if (!state.currentRun) return;
+    const run = state.currentRun;
+    if (run.log_available === false) {
+      setRunLogContent('');
+      return;
+    }
+    const token = state.runRequestId;
+    $('run-log').textContent = '加载日志中…';
+    syncRunLogButtons();
     try {
-      const run = await api(`/runs/${id}`);
+      const text = await fetchRunLogText(run.id);
+      if (token !== state.runRequestId || !state.currentRun || state.currentRun.id !== run.id) return;
+      state.runLogRunId = run.id;
+      state.runLogLoaded = true;
+      setRunLogContent(text);
+    } catch (err) {
+      if (err.message === 'unauthorized') return;
+      if (token === state.runRequestId && state.currentRun && state.currentRun.id === run.id) {
+        renderRunLog();
+        syncRunLogButtons();
+        toast(err.message, true);
+      }
+    }
+  }
+
+  async function refreshCurrentRunIfActive() {
+    const run = state.currentRun;
+    if (!run || state.runRefreshInFlight) return;
+    if (!(run.status === 'queued' || run.status === 'running' || run.alert_status === 'pending')) return;
+    await showRun(run.id, { silent: true });
+  }
+
+  async function showRun(id, opts = {}) {
+    const silent = !!opts.silent;
+    if (silent && state.runRefreshInFlight) return;
+    const token = ++state.runRequestId;
+    if (silent) state.runRefreshInFlight = true;
+    const previousRunId = state.currentRun ? state.currentRun.id : '';
+    const isNewRun = previousRunId !== id;
+    if (!silent && isNewRun) {
+      state.runLogSearch = '';
+      state.runLogMatchIndex = 0;
+      state.runLogMatchCount = 0;
+      $('run-log-search').value = '';
+      $('run-log-match-count').textContent = '';
+      $('run-log-prev-match').disabled = true;
+      $('run-log-next-match').disabled = true;
+      state.runLogRunId = '';
+      state.runLogLoaded = false;
+      state.runLogText = '';
+      clearRunAlertDetail();
+      clearRunResultDetail();
+    }
+    try {
+      const [run, retryPage] = await Promise.all([
+        api(`/runs/${encodeURIComponent(id)}`),
+        api(`/runs?retry_of_run_id=${encodeURIComponent(id)}&page_size=1`).catch((err) => {
+          if (err.message === 'unauthorized') throw err;
+          return null;
+        }),
+      ]);
+      if (token !== state.runRequestId) return;
+      const nextRetry = retryPage && Array.isArray(retryPage.items) ? retryPage.items[0] : null;
       state.currentRun = run;
       $('run-detail').hidden = false;
       $('run-detail-title').textContent = `运行 ${run.id.slice(0, 8)}`;
-      const meta = $('run-detail-meta');
-      clear(meta);
-      const add = (label, value) => {
-        const item = el('span');
-        item.appendChild(el('strong', '', `${label}: `));
-        item.appendChild(document.createTextNode(value));
-        meta.appendChild(item);
-      };
-      add('任务', `${run.task_name}（${run.task_type}）`);
-      add('状态', run.status);
-      if (run.alert_status) add('通知类型', notificationTypeLabel(run));
-      add('通知', alertStatusLabel(run.alert_status));
-      add('触发', run.trigger);
-      add('尝试', String(run.attempt));
-      add('计划时间', fmtDate(run.scheduled_at));
-      add('开始', fmtDate(run.started_at));
-      add('结束', fmtDate(run.finished_at));
-      add('耗时', fmtDuration(run.duration_ms));
-      if (run.exit_code !== undefined) add('退出码', String(run.exit_code));
-      if (run.http_status !== undefined) add('HTTP', String(run.http_status));
-      if (run.reason) add('原因', run.reason);
-      if (run.error) add('错误', run.error);
-      const alertDetail = $('run-alert-detail');
-      const alertList = $('run-alert-list');
-      clear(alertList);
-      const deliveries = Array.isArray(run.alert_deliveries) ? run.alert_deliveries : [];
-      if (run.alert_status || deliveries.length) {
-        if (deliveries.length) {
-          for (const delivery of deliveries) {
-            const item = el('span');
-            item.appendChild(el('strong', '', `${delivery.target || '—'}: `));
-            item.appendChild(document.createTextNode(alertDeliveryStatusLabel(delivery.status)));
-            if (delivery.status === 'failed' && delivery.error) {
-              item.appendChild(document.createTextNode(`（${delivery.error}）`));
-            }
-            alertList.appendChild(item);
-          }
-        } else {
-          alertList.appendChild(el('span', '', alertSummaryNote(run.alert_status)));
-        }
-        alertDetail.hidden = false;
-      } else {
-        alertDetail.hidden = true;
-      }
-      const cancel = $('run-cancel-btn');
-      cancel.hidden = !(run.status === 'queued' || run.status === 'running');
+      renderRunDetail(run, nextRetry);
       const log = $('run-log');
+      const oldScroll = log.scrollTop;
+      const wasAtBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 8;
+      if (!silent) {
+        log.textContent = '加载日志中…';
+        syncRunLogButtons();
+      }
       if (run.log_available === false) {
-        log.textContent = '（无日志）';
-        $('run-detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
-        return;
-      }
-      log.textContent = '加载日志中…';
-      const resp = await fetch(`${API}/runs/${id}/log?tail_lines=500`, { credentials: 'same-origin' });
-      if (resp.status === 401) {
-        showLogin('会话已失效，请重新登录。');
-        return;
-      }
-      if (!resp.ok) {
-        const text = await resp.text();
-        let message = `日志读取失败（HTTP ${resp.status}）`;
+        state.runLogRunId = id;
+        state.runLogLoaded = true;
+        setRunLogContent('');
+      } else {
         try {
-          const data = JSON.parse(text);
-          if (data.error && data.error.message) message = data.error.message;
-        } catch { /* text response */ }
-        throw new Error(message);
+          const text = await fetchRunLogText(id);
+          if (token !== state.runRequestId) return;
+          state.runLogRunId = id;
+          state.runLogLoaded = true;
+          setRunLogContent(text);
+          if (silent) {
+            if (wasAtBottom) log.scrollTop = log.scrollHeight;
+            else log.scrollTop = oldScroll;
+          }
+        } catch (err) {
+          if (err.message === 'unauthorized') return;
+          if (token !== state.runRequestId) return;
+          state.runLogRunId = id;
+          state.runLogLoaded = true;
+          state.runLogText = '';
+          log.textContent = `日志加载失败：${err.message}`;
+          syncRunLogButtons();
+          if (!silent) throw err;
+          console.error(err);
+        }
       }
-      log.textContent = await resp.text();
-      if (!log.textContent) log.textContent = '（无日志）';
-      $('run-detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (!silent) $('run-detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (err) {
+      if (err.message !== 'unauthorized') {
+        if (silent) console.error(err);
+        else toast(err.message, true);
+      }
+    } finally {
+      if (silent) state.runRefreshInFlight = false;
+    }
+  }
+
+  async function openTaskFromRun(taskId) {
+    try {
+      const task = await api(`/tasks/${encodeURIComponent(taskId)}`);
+      showView('tasks');
+      await loadTasks();
+      state.detailTask = task;
+      renderTaskDetail(task);
+      $('task-detail').hidden = false;
+      $('task-detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
     } catch (err) {
       if (err.message !== 'unauthorized') toast(err.message, true);
     }
@@ -1448,19 +2167,13 @@
     const result = await api(`/checkins/${encodeURIComponent(plugin.id)}/run`, { method: 'POST' });
     toast(`已触发 ${plugin.name}（${result.run_id.slice(0, 8)}）`);
     await refreshTaskOptions();
-    state.runsTask = plugin.task_id || '';
-    $('runs-task-filter').value = state.runsTask;
-    state.runsPage = 1;
-    showView('runs');
+    showTaskRuns(plugin.task_id || '');
   }
 
   async function showCheckinRuns(plugin) {
     if (!plugin.task_id) return;
     await refreshTaskOptions();
-    state.runsTask = plugin.task_id;
-    $('runs-task-filter').value = plugin.task_id;
-    state.runsPage = 1;
-    showView('runs');
+    showTaskRuns(plugin.task_id);
   }
 
   function syncAlertOnSuccessOption() {
@@ -1655,12 +2368,26 @@
         if (err.message !== 'unauthorized') toast(err.message, true);
       });
     });
-    $('refresh-runs-btn').addEventListener('click', () => loadRuns().catch((err) => {
-      if (err.message !== 'unauthorized') toast(err.message, true);
-    }));
+    $('refresh-runs-btn').addEventListener('click', () => {
+      loadRuns().catch((err) => {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+      });
+      if (state.currentRun) showRun(state.currentRun.id, { silent: true });
+    });
+    $('runs-auto-refresh-toggle').addEventListener('click', () => {
+      setRunsAutoRefreshPaused(!state.runsAutoRefreshPaused);
+    });
+    document.querySelectorAll('[data-runs-quick]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        applyRunQuickView(chip.dataset.runsQuick).catch((err) => {
+          if (err.message !== 'unauthorized') toast(err.message, true);
+        });
+      });
+    });
     $('runs-task-filter').addEventListener('change', () => {
       state.runsTask = $('runs-task-filter').value;
       state.runsPage = 1;
+      updateRunQuickChips();
       loadRuns(1).catch((err) => {
         if (err.message !== 'unauthorized') toast(err.message, true);
       });
@@ -1668,26 +2395,124 @@
     $('runs-status-filter').addEventListener('change', () => {
       state.runsStatus = $('runs-status-filter').value;
       state.runsPage = 1;
+      updateRunQuickChips();
       loadRuns(1).catch((err) => {
         if (err.message !== 'unauthorized') toast(err.message, true);
       });
     });
+    $('runs-alert-status-filter').addEventListener('change', () => {
+      state.runsAlertStatus = $('runs-alert-status-filter').value;
+      state.runsPage = 1;
+      updateRunQuickChips();
+      loadRuns(1).catch((err) => {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+      });
+    });
+    $('runs-trigger-filter').addEventListener('change', () => {
+      state.runsTrigger = $('runs-trigger-filter').value;
+      state.runsPage = 1;
+      loadRuns(1).catch((err) => {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+      });
+    });
+    $('runs-range-filter').addEventListener('change', () => {
+      state.runsRange = $('runs-range-filter').value;
+      $('runs-custom-range').hidden = state.runsRange !== 'custom';
+      if (state.runsRange !== 'custom') {
+        state.runsFrom = '';
+        state.runsTo = '';
+        $('runs-from-filter').value = '';
+        $('runs-to-filter').value = '';
+      }
+      state.runsPage = 1;
+      loadRuns(1).catch((err) => {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+      });
+    });
+    const onCustomRangeChange = () => {
+      state.runsFrom = $('runs-from-filter').value;
+      state.runsTo = $('runs-to-filter').value;
+      state.runsPage = 1;
+      loadRuns(1).catch((err) => {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+      });
+    };
+    $('runs-from-filter').addEventListener('change', onCustomRangeChange);
+    $('runs-to-filter').addEventListener('change', onCustomRangeChange);
+    $('runs-page-size-filter').addEventListener('change', () => {
+      const value = Number($('runs-page-size-filter').value);
+      state.runsPageSize = Number.isFinite(value) && value > 0 ? value : PAGE_SIZE;
+      state.runsPage = 1;
+      loadRuns(1).catch((err) => {
+        if (err.message !== 'unauthorized') toast(err.message, true);
+      });
+    });
+    const resetFiltersAction = () => resetRunFilters().catch((err) => {
+      if (err.message !== 'unauthorized') toast(err.message, true);
+    });
+    $('runs-reset-filters').addEventListener('click', resetFiltersAction);
+    $('runs-clear-filters').addEventListener('click', resetFiltersAction);
     $('runs-prev').addEventListener('click', () => {
       if (state.runsPage > 1) loadRuns(state.runsPage - 1).catch((err) => {
         if (err.message !== 'unauthorized') toast(err.message, true);
       });
     });
     $('runs-next').addEventListener('click', () => {
-      if (state.runsPage * PAGE_SIZE < state.runsTotal) loadRuns(state.runsPage + 1).catch((err) => {
+      if (state.runsPage * state.runsPageSize < state.runsTotal) loadRuns(state.runsPage + 1).catch((err) => {
         if (err.message !== 'unauthorized') toast(err.message, true);
       });
     });
-    $('run-close-btn').addEventListener('click', () => {
-      $('run-detail').hidden = true;
-      state.currentRun = null;
-    });
+    $('run-close-btn').addEventListener('click', closeRunDetail);
     $('run-cancel-btn').addEventListener('click', () => {
       if (state.currentRun) cancelRun(state.currentRun.id);
+    });
+    $('run-log-search').addEventListener('input', () => {
+      state.runLogSearch = $('run-log-search').value;
+      state.runLogMatchIndex = 0;
+      renderRunLog();
+      scrollToRunLogMatch();
+    });
+    $('run-log-prev-match').addEventListener('click', () => stepRunLogMatch(-1));
+    $('run-log-next-match').addEventListener('click', () => stepRunLogMatch(1));
+    $('run-log-lines').addEventListener('change', () => {
+      const value = Number($('run-log-lines').value);
+      state.runLogLines = Number.isFinite(value) && value > 0 ? value : 500;
+      refreshRunLog();
+    });
+    $('run-log-refresh-btn').addEventListener('click', () => {
+      refreshRunLog();
+    });
+    $('run-log-copy-btn').addEventListener('click', async () => {
+      if (!state.runLogText) {
+        toast('没有可复制的日志', true);
+        return;
+      }
+      try {
+        await copyText(state.runLogText);
+        toast('日志已复制');
+      } catch (err) {
+        toast(`复制失败：${err.message}`, true);
+      }
+    });
+    $('run-log-download-btn').addEventListener('click', () => {
+      if (!state.runLogText) {
+        toast('没有可下载的日志', true);
+        return;
+      }
+      const blob = new Blob([state.runLogText], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `run-${state.currentRun ? state.currentRun.id : 'log'}.log`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      toast('日志已开始下载');
+    });
+    $('run-log-wrap').addEventListener('change', () => {
+      state.runLogWrap = $('run-log-wrap').checked;
+      $('run-log').classList.toggle('nowrap', !state.runLogWrap);
     });
   }
 

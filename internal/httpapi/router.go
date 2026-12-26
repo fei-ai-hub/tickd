@@ -113,6 +113,7 @@ func NewRouter(cfg config.Config, svc *service.Service, credentials *auth.Manage
 	operatorAPI.POST("/tasks/:id/run", h.triggerTask)
 	operatorAPI.GET("/task-groups", h.listTaskGroups)
 	operatorAPI.GET("/runs", h.listRuns)
+	operatorAPI.GET("/runs/summary", h.runSummary)
 	operatorAPI.GET("/runs/:id", h.getRun)
 	operatorAPI.GET("/runs/:id/log", h.runLog)
 	operatorAPI.POST("/runs/:id/cancel", h.cancelRun)

@@ -30,6 +30,11 @@ func (s *Service) ListRuns(ctx context.Context, filter store.RunFilter) (store.P
 	return s.store.ListRuns(ctx, filter)
 }
 
+// RunSummary aggregates run counts and duration for the given scope filters.
+func (s *Service) RunSummary(ctx context.Context, filter store.RunFilter) (store.RunSummary, error) {
+	return s.store.RunSummary(ctx, filter)
+}
+
 // CancelRun cancels a queued run or requests cancellation of a running one.
 func (s *Service) CancelRun(ctx context.Context, id string) (model.RunStatus, error) {
 	status, err := s.store.RequestCancel(ctx, id, s.clock.Now().UTC())

@@ -69,6 +69,7 @@ const context = await browser.newContext({
   baseURL: base,
   viewport: { width: 1440, height: 960 },
 });
+await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: base });
 const page = await context.newPage();
 const pageErrors = [];
 page.on('pageerror', (err) => pageErrors.push(String(err)));
@@ -105,6 +106,18 @@ async function waitForRun(runID, timeoutMs = 20000) {
     if (!['queued', 'running'].includes(data.status)) return data;
     if (Date.now() > deadline) throw new Error(`run ${runID} did not finish: ${data.status}`);
     await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
+async function waitForRunAlertStatus(runID, wantStatus, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const { data } = await api('GET', `/api/v1/runs/${runID}`);
+    if (!['queued', 'running'].includes(data.status) && data.alert_status === wantStatus) return data;
+    if (Date.now() > deadline) {
+      throw new Error(`run ${runID} alert_status=${JSON.stringify(data.alert_status)} did not become ${wantStatus}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
 }
 
@@ -147,6 +160,17 @@ async function taskRow(name) {
   const row = page.locator('#tasks-body tr', { hasText: name });
   await row.waitFor({ state: 'visible' });
   return row;
+}
+
+function waitForRunsList(expected = {}) {
+  return page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    if (url.pathname !== '/api/v1/runs' || response.request().method() !== 'GET') return false;
+    return Object.entries(expected).every(([key, value]) => {
+      if (value === null) return !url.searchParams.has(key);
+      return url.searchParams.get(key) === value;
+    });
+  });
 }
 
 try {
@@ -669,8 +693,41 @@ try {
   await page.click('#refresh-runs-btn');
   const runRow = page.locator('#runs-body tr', { hasText: taskName }).first();
   await runRow.waitFor({ state: 'visible' });
+  assert.equal((await runRow.locator('.badge.succeeded').textContent()).trim(), '成功',
+    'run status should use a Chinese label');
+  assert.equal((await runRow.locator('td').nth(4).textContent()).trim(), '手动',
+    'run trigger should use a Chinese label');
+  assert.equal((await runRow.locator('.run-id-copy').textContent()).trim(), `#${run.run_id.slice(0, 8)}`,
+    'run row should show a short run id');
   await runRow.getByRole('button', { name: '日志', exact: true }).click();
   await page.locator('#run-detail').waitFor({ state: 'visible' });
+  await page.waitForFunction(
+    () => (document.querySelector('#run-log')?.textContent || '').includes('ui-e2e-ok'),
+    null,
+    { timeout: 10000 },
+  );
+  const firstRunMeta = await page.locator('#run-detail-meta').textContent();
+  assert.match(firstRunMeta, new RegExp(`Run ID: ${run.run_id}`), 'run detail should show the full run id');
+  assert.match(firstRunMeta, /状态: 成功/);
+  assert.match(firstRunMeta, /触发: 手动/);
+  assert.match(await page.locator('#run-result-detail').textContent(), /退出码: 0/,
+    'run detail should show the execution result block');
+  await page.fill('#run-log-search', 'ui-e2e-ok');
+  assert.match(await page.locator('#run-log-match-count').textContent(), /^\d+ \/ \d+$/,
+    'log search should report match count');
+  assert.ok(await page.locator('#run-log mark').count() >= 1, 'log search should highlight matches');
+  await page.fill('#run-log-search', '');
+  await page.uncheck('#run-log-wrap');
+  assert.equal(await page.locator('#run-log').evaluate((node) => node.classList.contains('nowrap')), true,
+    'disabling auto wrap should switch log to no-wrap mode');
+  await page.check('#run-log-wrap');
+  const logTailPromise = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === `/api/v1/runs/${run.run_id}/log` &&
+      url.searchParams.get('tail_lines') === '200';
+  });
+  await page.selectOption('#run-log-lines', '200');
+  assert.equal((await logTailPromise).status(), 200, 'changing log tail size should reload the log');
   await page.waitForFunction(
     () => (document.querySelector('#run-log')?.textContent || '').includes('ui-e2e-ok'),
     null,
@@ -692,7 +749,9 @@ try {
   const alertTrigger = await api('POST', `/api/v1/tasks/${alertTask.id}/run`);
   const alertRun = await waitForRun(alertTrigger.data.run_id);
   assert.equal(alertRun.status, 'failed', `alert test run should fail, got ${alertRun.status}`);
-  assert.equal(alertRun.alert_status, 'disabled', `alert test run alert_status should be disabled, got ${alertRun.alert_status}`);
+  const settledAlertRun = await waitForRunAlertStatus(alertTrigger.data.run_id, 'disabled');
+  assert.equal(settledAlertRun.alert_status, 'disabled',
+    `alert test run alert_status should be disabled, got ${settledAlertRun.alert_status}`);
 
   const runsResponse = page.waitForResponse(
     (response) => {
@@ -708,13 +767,126 @@ try {
   await alertRunRow.waitFor({ state: 'visible' });
   await alertRunRow.locator('.badge.alert-disabled', { hasText: '通知关闭' }).waitFor();
   assert.match(await alertRunRow.textContent(), /通知关闭/, 'notification-disabled run row should show 通知关闭');
-  await alertRunRow.getByRole('button', { name: '日志', exact: true }).click();
-  await page.locator('#run-detail').waitFor({ state: 'visible' });
+  assert.equal(await alertRunRow.locator('.badge.alert-disabled').getAttribute('title'), '失败告警：通知关闭',
+    'notification badge should include notification type in title');
+  assert.equal((await alertRunRow.locator('.badge.failed').textContent()).trim(), '失败');
+  assert.equal((await alertRunRow.locator('td').nth(4).textContent()).trim(), '手动');
+  assert.equal((await alertRunRow.locator('.run-id-copy').textContent()).trim(), `#${alertRun.id.slice(0, 8)}`);
+  assert.equal(await alertRunRow.getByRole('button', { name: '再次运行', exact: true }).count(), 1,
+    'run row should provide a rerun action');
+  const errorNote = alertRunRow.locator('.run-note');
+  assert.equal((await errorNote.textContent()).trim(), alertRun.error, 'run row should show an error summary');
+  assert.equal(await errorNote.getAttribute('title'), alertRun.error);
+
+  await page.waitForFunction(() => document.querySelector('#run-summary-total')?.textContent === '2');
+  assert.equal((await page.locator('#run-summary-running').textContent()).trim(), '0');
+  assert.equal((await page.locator('#run-summary-succeeded').textContent()).trim(), '1');
+  assert.equal((await page.locator('#run-summary-failed').textContent()).trim(), '1');
+  assert.equal((await page.locator('#run-summary-alert-abnormal').textContent()).trim(), '0');
+
+  // Clicking the row opens details; the task name navigates back to the task page.
+  await alertRunRow.locator('td').first().click();
+  await page.waitForFunction((id) => {
+    const meta = document.querySelector('#run-detail-meta')?.textContent || '';
+    return meta.includes(`Run ID: ${id}`) && meta.includes('通知类型: 失败告警');
+  }, alertRun.id);
   await page.locator('#run-alert-detail').waitFor({ state: 'visible' });
   assert.match(await page.locator('#run-alert-list').textContent(), /任务未开启通知/,
     'run notification detail should explain notifications are disabled');
-  assert.match(await page.locator('#run-detail-meta').textContent(), /通知类型: 失败告警/);
   assert.match(await page.locator('#run-detail-meta').textContent(), /通知: 通知关闭/);
+  await page.click('#run-copy-id-btn');
+  await page.waitForFunction(() => {
+    const toast = document.querySelector('#toast');
+    return toast && !toast.hidden && toast.textContent.includes('已复制 Run ID');
+  });
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), alertRun.id,
+    'copy run id button should copy the full run id');
+  await page.locator('#run-detail-meta .name-link').click();
+  await page.locator('#view-tasks').waitFor({ state: 'visible' });
+  await page.locator('#task-detail').waitFor({ state: 'visible' });
+  assert.equal((await page.locator('#task-detail-title').textContent()).trim(), alertTaskName,
+    'task name in run detail should open the task detail');
+  await page.click('#tab-runs');
+  await page.locator('#view-runs').waitFor({ state: 'visible' });
+
+  // Quick status views, filters, summary and auto-refresh controls.
+  let runsPromise = waitForRunsList({ status: 'failed,timed_out' });
+  await page.click('[data-runs-quick="failed"]');
+  assert.equal((await runsPromise).status(), 200, 'failed quick view should load');
+  assert.equal(await page.inputValue('#runs-status-filter'), 'failed,timed_out');
+  assert.equal(await page.locator('[data-runs-quick="failed"]').getAttribute('aria-pressed'), 'true');
+  await page.waitForFunction((name) => {
+    const rows = [...document.querySelectorAll('#runs-body tr')];
+    return rows.length === 1 && rows[0].textContent.includes(name);
+  }, alertTaskName);
+
+  runsPromise = waitForRunsList({ status: 'queued,running' });
+  await page.click('[data-runs-quick="running"]');
+  assert.equal((await runsPromise).status(), 200);
+  await page.locator('#runs-empty').waitFor({ state: 'visible' });
+  assert.equal((await page.locator('#runs-empty-text').textContent()).trim(), '当前筛选条件下没有运行记录。');
+  assert.equal(await page.locator('#runs-clear-filters').isVisible(), true);
+
+  runsPromise = waitForRunsList({ status: null, alert_status: null, trigger: null, from: null, page_size: '20' });
+  await page.click('#runs-clear-filters');
+  assert.equal((await runsPromise).status(), 200);
+  await page.locator('#runs-empty').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#runs-body tr').count(), 2);
+  assert.equal(await page.locator('[data-runs-quick="all"]').getAttribute('aria-pressed'), 'true');
+
+  runsPromise = waitForRunsList({ alert_status: 'failed,partial,dropped', status: null });
+  await page.click('[data-runs-quick="alert_abnormal"]');
+  assert.equal((await runsPromise).status(), 200);
+  assert.equal(await page.inputValue('#runs-alert-status-filter'), 'failed,partial,dropped');
+  await page.locator('#runs-empty').waitFor({ state: 'visible' });
+
+  runsPromise = waitForRunsList({ alert_status: null, status: null, trigger: null, from: null, page_size: '20' });
+  await page.click('#runs-reset-filters');
+  assert.equal((await runsPromise).status(), 200);
+  await page.waitForFunction(() => document.querySelectorAll('#runs-body tr').length === 2);
+  assert.equal(await page.inputValue('#runs-alert-status-filter'), '');
+
+  runsPromise = waitForRunsList({ trigger: 'manual' });
+  await page.selectOption('#runs-trigger-filter', 'manual');
+  assert.equal((await runsPromise).status(), 200);
+  await page.waitForFunction(() => document.querySelectorAll('#runs-body tr').length === 2);
+  runsPromise = waitForRunsList({ trigger: null, page_size: '20' });
+  await page.click('#runs-reset-filters');
+  await runsPromise;
+
+  runsPromise = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/v1/runs' && response.request().method() === 'GET' &&
+      !url.searchParams.has('trigger') && url.searchParams.has('from');
+  });
+  await page.selectOption('#runs-range-filter', '1h');
+  assert.equal((await runsPromise).status(), 200);
+  runsPromise = waitForRunsList({ from: null, page_size: '20' });
+  await page.selectOption('#runs-range-filter', 'custom');
+  assert.equal((await runsPromise).status(), 200);
+  await page.locator('#runs-custom-range').waitFor({ state: 'visible' });
+  runsPromise = waitForRunsList({ from: null, page_size: '20' });
+  await page.click('#runs-reset-filters');
+  await runsPromise;
+  await page.locator('#runs-custom-range').waitFor({ state: 'hidden' });
+
+  runsPromise = waitForRunsList({ page_size: '50' });
+  await page.selectOption('#runs-page-size-filter', '50');
+  assert.equal((await runsPromise).status(), 200);
+  assert.match((await page.locator('#runs-page-label').textContent()).trim(), /^1 \/ /);
+  runsPromise = waitForRunsList({ page_size: '20' });
+  await page.click('#runs-reset-filters');
+  await runsPromise;
+
+  await page.click('#runs-auto-refresh-toggle');
+  assert.equal((await page.locator('#runs-auto-refresh-toggle').textContent()).trim(), '继续自动刷新');
+  assert.equal(await page.locator('#runs-auto-refresh-toggle').getAttribute('aria-pressed'), 'false');
+  assert.match(await page.locator('#runs-last-refresh').textContent(), /自动刷新已暂停/);
+  runsPromise = waitForRunsList({ page_size: '20' });
+  await page.click('#runs-auto-refresh-toggle');
+  assert.equal((await page.locator('#runs-auto-refresh-toggle').textContent()).trim(), '暂停自动刷新');
+  assert.equal(await page.locator('#runs-auto-refresh-toggle').getAttribute('aria-pressed'), 'true');
+  await runsPromise;
 
   // Cookie-authenticated writes must require the CSRF token.
   const session = await page.evaluate(async () => {
@@ -778,6 +950,13 @@ try {
   assert.equal((await page.locator('#run-detail-meta').textContent()).trim(), '', 'logout must clear run detail meta');
   assert.equal(await page.locator('#run-alert-detail').isHidden(), true, 'logout must hide run alert detail');
   assert.equal((await page.locator('#run-alert-list').textContent()).trim(), '', 'logout must clear run alert list');
+  assert.equal(await page.locator('#run-result-detail').isHidden(), true, 'logout must hide run result detail');
+  assert.equal((await page.locator('#run-result-list').textContent()).trim(), '', 'logout must clear run result list');
+  assert.equal(await page.inputValue('#run-log-search'), '', 'logout must clear run log search');
+  assert.equal((await page.locator('#run-summary-total').textContent()).trim(), '—',
+    'logout must clear run summary');
+  assert.equal((await page.locator('#runs-last-refresh').textContent()).trim(), '',
+    'logout must clear last refresh label');
   assert.equal((await page.locator('#task-groups-list').textContent()).trim(), '', 'logout must clear task groups list');
   assert.equal(await page.locator('#tasks-group-filter option').count(), 0,
     'logout must clear task group filter options');
