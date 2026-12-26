@@ -693,6 +693,17 @@ try {
   await page.click('#task-groups-close');
   await page.locator('#task-groups-panel').waitFor({ state: 'hidden' });
 
+  // External API task group changes are picked up by grouped task polling.
+  const polledGroupName = `ui-poll-group-${suffix}`;
+  const polledGroupCreate = await api('POST', '/api/v1/task-groups', { name: polledGroupName });
+  assert.equal(polledGroupCreate.status, 201, 'polled task group creation should return 201');
+  const polledGroup = polledGroupCreate.data;
+  createdGroupIDs.push(polledGroup.id);
+  await page.waitForFunction(({ id, name }) => {
+    const header = document.querySelector(`#tasks-body .task-group-header-row[data-task-group-key="${id}"]`);
+    return header && header.querySelector('.task-group-name')?.textContent.trim() === name;
+  }, { id: polledGroup.id, name: polledGroupName }, { timeout: 25000 });
+
   // Pause and resume through the UI.
   row = await taskRow(taskName);
   let actionPromise = page.waitForResponse(

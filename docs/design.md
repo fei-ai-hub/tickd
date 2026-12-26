@@ -1169,7 +1169,7 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    # 必须大于 TICKD_SHUTDOWN_TIMEOUT + 进程终止宽限。
+    # 必须大于 TICKD_SHUTDOWN_TIMEOUT 并留出余量，避免 Docker 在标记 interrupted 或关闭数据库前发送 SIGKILL。
     stop_grace_period: 40s
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/readyz"]
@@ -1277,7 +1277,7 @@ tickd/
 4. 错误密钥、限流、非法参数。
 5. 重启容器，验证历史保留和 `queued` 恢复。
 6. v0.2：`scripts/ui_test.mjs` 使用 Playwright 覆盖登录、任务创建、手动触发、日志查看；验证 Cookie 认证的写请求缺少 CSRF 时被拒绝。
-7. 任务组：`scripts/ui_test.mjs` 覆盖管理员创建任务组、空分组占位、给任务分组、任务页按任务组分级展示与折叠/展开、按组/未分组筛选、任务组改名同步分组标题和详情、删除任务组后任务保留并归入未分组分组，以及运维可查看分组和组名、使用筛选但不可管理或编辑任务。
+7. 任务组：`scripts/ui_test.mjs` 覆盖管理员创建任务组、空分组占位、给任务分组、任务页按任务组分级展示与折叠/展开、`/tasks/grouped` 单次刷新与外部 API 新建分组后的轮询同步、按组/未分组筛选、任务组改名同步分组标题和详情、删除任务组后任务保留并归入未分组分组，以及运维可查看分组和组名、使用筛选但不可管理或编辑任务。
 
 ### 14.4 质量门禁
 
