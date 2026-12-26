@@ -962,7 +962,7 @@ Web UI 不改变 v1 的 API 契约，只新增同源会话接口和静态资源�
 
 - 插件目录由 `TICKD_CHECKIN_DIR` 指定，默认 `./checkins`，生产 Compose 使用 `/data/jobs/checkins`。
 - 每个插件是宿主机上的一个子目录，包含 `plugin.json` 和入口脚本；运行时不通过 API 上传插件，新增目录后下一次请求自动扫描。
-- Web UI 仅管理员显示“签到”页签；插件 manifest 的 `fields` 定义自定义输入，支持 `text`/`password`/`textarea`/`select`/`checkbox`、`options` 与 `default`，按类型渲染原生控件并由后端校验枚举/布尔/必填/默认值；`secret` 字段在 API 和页面中脱敏。
+- Web UI 仅管理员显示“签到”页签；签到页按插件展示折叠卡片：默认只显示插件标题和展开箭头，点击标题展开描述、状态/调度/下次运行/最近运行 meta、配置表单以及保存/立即签到/运行记录操作；使用原生 `<details>`/`<summary>` 实现键盘和屏幕阅读器可访问性，支持同时展开多个插件，保存或刷新后保留已展开插件的展开状态，收起时保留未提交的表单值，登出时清空展开状态。插件 manifest 的 `fields` 定义自定义输入，支持 `text`/`password`/`textarea`/`select`/`checkbox`、`options` 与 `default`，按类型渲染原生控件并由后端校验枚举/布尔/必填/默认值；`secret` 字段在 API 和页面中脱敏。
 - 保存配置会创建/更新名为 `checkin-<id>` 的 Shell 任务，并通过 `checkin_sites(plugin_id, task_id)` 映射表按任务 ID 关联，任务重命名不会导致签到页失联；生成的签到任务配置不再显式写入 `workdir`，使用任务默认独立工作目录 `<TICKD_WORK_DIR>/tasks/<task-id>`。
 - 字段值作为任务环境变量传入插件；保存时发送空字符串或 `***` 表示保留已有密钥。`select` 保存值必须在 `options` 内，`checkbox` 规范化为 `"true"`/`"false"`，非 secret 空值使用 `default`；manifest 的 `options` 仅用于 select，secret/file 字段禁止默认值。
 - `file: true` 的敏感字段写入 `TICKD_CHECKIN_DIR/.secrets/<plugin>/` 下以 `<key>.` 为前缀的唯一文件（目录 `0700`、文件 `0600`），任务只拿到 `<KEY>_FILE` 路径；这样 Cookie 等明文不会进入任务配置或运行快照。V2EX、NodeSeek 插件使用该模式。

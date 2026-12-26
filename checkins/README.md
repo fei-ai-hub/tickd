@@ -77,8 +77,8 @@ TICKD_CHECKIN_DIR=/data/jobs/checkins
 
 然后登录 Web UI → **签到**：
 
-1. 页面自动发现插件并按 `plugin.json` 渲染自定义输入。
-2. 填写 Cookie 等字段，点击“保存并启用”。
+1. 页面自动发现插件并默认按插件标题折叠展示。
+2. 点击站点标题展开描述、状态和自定义输入，填写 Cookie 等字段，点击“保存并启用”。
 3. tickd 自动创建/更新 `checkin-<id>` Shell 任务，调度来自插件 manifest。
 4. 点击“立即签到”或“运行记录”查看结果。
 
