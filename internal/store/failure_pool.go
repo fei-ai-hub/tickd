@@ -28,15 +28,16 @@ type FailurePoolFilter struct {
 
 // FailurePoolActionInput describes a user or system state transition.
 type FailurePoolActionInput struct {
-	ID            string
-	Action        model.FailurePoolAction
-	ExpectedRunID string
-	Source        string
-	Actor         string
-	ClientIP      string
-	UserAgent     string
-	RequestID     string
-	Now           time.Time
+	ID                 string
+	Action             model.FailurePoolAction
+	ExpectedRunID      string
+	CheckExpectedRunID bool
+	Source             string
+	Actor              string
+	ClientIP           string
+	UserAgent          string
+	RequestID          string
+	Now                time.Time
 }
 
 // FailurePoolActionResult reports whether an action changed state or was
@@ -228,7 +229,7 @@ func (s *SQLiteStore) ApplyFailurePoolAction(ctx context.Context, input FailureP
 	if item.LatestRunID != nil {
 		effectiveRunID = *item.LatestRunID
 	}
-	if input.ExpectedRunID != "" && effectiveRunID != input.ExpectedRunID {
+	if (input.CheckExpectedRunID || input.ExpectedRunID != "") && effectiveRunID != input.ExpectedRunID {
 		return item, FailurePoolActionStaleRun, nil
 	}
 	if item.State == model.FailurePoolResolved {

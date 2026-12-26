@@ -224,7 +224,7 @@ func (s *Service) ApplyFailureActionLink(ctx context.Context, token string, meta
 		return view, nil
 	}
 	updated, result, err := s.store.ApplyFailurePoolAction(ctx, store.FailurePoolActionInput{
-		ID: item.ID, Action: claims.Action, ExpectedRunID: claims.RunID,
+		ID: item.ID, Action: claims.Action, ExpectedRunID: claims.RunID, CheckExpectedRunID: true,
 		Source: "digest_link", Actor: "link",
 		ClientIP: meta.ClientIP, UserAgent: meta.UserAgent, RequestID: meta.RequestID, Now: now,
 	})

@@ -337,7 +337,6 @@
 
   function showLogin(message) {
     stopPolling();
-    if (window.location.search) window.history.replaceState(null, '', '/ui/');
     state.csrf = '';
     state.role = '';
     state.username = '';
@@ -669,6 +668,7 @@
         return;
       }
     }
+    if (window.location.search) window.history.replaceState(null, '', '/ui/');
     showLogin('');
   }
 
@@ -2655,7 +2655,10 @@
       if (item.latest_run_id) {
         const runButton = el('button', 'small ghost', '运行详情');
         runButton.type = 'button';
-        runButton.addEventListener('click', () => showRun(item.latest_run_id));
+        runButton.addEventListener('click', () => {
+          showView('runs');
+          showRun(item.latest_run_id);
+        });
         actions.appendChild(runButton);
       }
       if (item.state === 'open') {
