@@ -15,9 +15,9 @@
     taskGroups: [],
     taskGroupsLoaded: false,
     taskOptions: [],
-    tasksPage: 1,
-    tasksTotal: 0,
     tasksGroup: '',
+    tasksRequestId: 0,
+    collapsedTaskGroups: new Set(),
     editingGroupId: null,
     runsPage: 1,
     runsTotal: 0,
@@ -305,8 +305,8 @@
     state.tasksGroup = '';
     state.editingGroupId = null;
     state.taskOptions = [];
-    state.tasksPage = 1;
-    state.tasksTotal = 0;
+    state.tasksRequestId += 1;
+    state.collapsedTaskGroups = new Set();
     state.runsPage = 1;
     state.runsTotal = 0;
     state.runsTask = '';
@@ -358,7 +358,6 @@
     $('runs-empty').hidden = true;
     $('runs-empty-text').textContent = '没有运行记录。';
     $('runs-clear-filters').hidden = true;
-    $('tasks-page-label').textContent = '';
     $('runs-page-label').textContent = '';
     syncRunFilterControls();
     $('runs-last-refresh').textContent = '';
@@ -722,7 +721,6 @@
     filter.value = state.tasksGroup;
     if (filter.value !== state.tasksGroup) {
       state.tasksGroup = '';
-      state.tasksPage = 1;
       filter.value = '';
     }
 
@@ -795,9 +793,11 @@
     if (state.tasksGroup && state.tasksGroup !== 'none' &&
       !state.taskGroups.some((group) => group.id === state.tasksGroup)) {
       state.tasksGroup = '';
-      state.tasksPage = 1;
     }
     renderTaskGroups();
+    if (state.tasks.length > 0 || $('tasks-body').childElementCount > 0) {
+      renderTasks();
+    }
     return state.taskGroups;
   }
 
@@ -807,74 +807,177 @@
     }
   }
 
-  async function loadTasks(page = state.tasksPage) {
+  async function fetchTasksForGroup() {
+    const all = [];
+    let total = 0;
+    for (let page = 1; page <= 1000; page += 1) {
+      const params = new URLSearchParams({
+        page: String(page),
+        page_size: '100',
+      });
+      if (state.tasksGroup) params.set('group_id', state.tasksGroup);
+      const data = await api(`/tasks?${params.toString()}`);
+      const items = data.items || [];
+      total = data.total || 0;
+      all.push(...items);
+      if (items.length === 0 || all.length >= total) break;
+    }
+    return { items: all, total };
+  }
+
+  async function loadTasks() {
+    const requestId = ++state.tasksRequestId;
     state.loading = true;
     try {
       await ensureTaskGroups();
-      let path = `/tasks?page=${page}&page_size=${PAGE_SIZE}`;
-      if (state.tasksGroup) {
-        path += `&group_id=${encodeURIComponent(state.tasksGroup)}`;
-      }
-      const data = await api(path);
-      state.tasksPage = data.page || page;
-      state.tasksTotal = data.total || 0;
-      state.tasks = data.items || [];
-      if (state.tasks.length === 0 && state.tasksPage > 1 && state.tasksTotal > 0) {
-        state.loading = false;
-        return loadTasks(state.tasksPage - 1);
-      }
+      const data = await fetchTasksForGroup();
+      if (requestId !== state.tasksRequestId) return;
+      state.tasks = data.items;
       renderTasks();
     } finally {
-      state.loading = false;
+      if (requestId === state.tasksRequestId) state.loading = false;
     }
+  }
+
+  function toggleTaskGroupCollapsed(key) {
+    if (state.collapsedTaskGroups.has(key)) {
+      state.collapsedTaskGroups.delete(key);
+    } else {
+      state.collapsedTaskGroups.add(key);
+    }
+    renderTasks();
+  }
+
+  function buildTaskSections() {
+    const knownGroups = new Map(state.taskGroups.map((group) => [group.id, group]));
+    const byGroup = new Map();
+    const ungrouped = [];
+    for (const task of state.tasks) {
+      if (task.group_id && knownGroups.has(task.group_id)) {
+        if (!byGroup.has(task.group_id)) byGroup.set(task.group_id, []);
+        byGroup.get(task.group_id).push(task);
+      } else {
+        ungrouped.push(task);
+      }
+    }
+    if (state.tasksGroup === 'none') {
+      return [{ key: 'none', name: '未分组', description: '', tasks: ungrouped }];
+    }
+    if (state.tasksGroup) {
+      const group = knownGroups.get(state.tasksGroup);
+      if (!group) return [];
+      return [{
+        key: group.id,
+        name: group.name,
+        description: group.description || '',
+        tasks: byGroup.get(group.id) || [],
+      }];
+    }
+    const sections = state.taskGroups.map((group) => ({
+      key: group.id,
+      name: group.name,
+      description: group.description || '',
+      tasks: byGroup.get(group.id) || [],
+    }));
+    if (ungrouped.length > 0) {
+      sections.push({ key: 'none', name: '未分组', description: '', tasks: ungrouped });
+    }
+    return sections;
+  }
+
+  function renderTaskRow(task) {
+    const row = document.createElement('tr');
+    row.className = 'task-row';
+    row.dataset.taskId = task.id;
+    row.dataset.groupId = task.group_id || 'none';
+    const name = el('td');
+    const nameButton = el('button', 'name-link', task.name);
+    nameButton.type = 'button';
+    nameButton.title = '查看任务详情';
+    nameButton.addEventListener('click', () => showTaskDetail(task));
+    name.appendChild(nameButton);
+    if (task.description) {
+      name.appendChild(el('div', 'muted', task.description));
+    }
+    const type = el('td', '', task.type);
+    const schedule = el('td', '', scheduleText(task.schedule));
+    const status = el('td');
+    status.appendChild(el('span', `badge ${taskState(task)}`, taskState(task)));
+    const next = el('td', '', task.enabled ? fmtDate(task.next_run_at) : '—');
+    const actions = el('td', 'right run-actions');
+    const run = el('button', 'small ghost', '运行');
+    run.addEventListener('click', () => runTask(task));
+    actions.appendChild(run);
+    if (isAdmin()) {
+      const exhaustedOnce = task.schedule && task.schedule.kind === 'once' && !task.enabled && !task.paused;
+      const pause = el('button', 'small ghost', task.paused ? '恢复' : task.enabled ? '暂停' : '启用');
+      pause.disabled = exhaustedOnce;
+      pause.title = exhaustedOnce ? '一次性任务已执行，无法再次启用' : '';
+      pause.addEventListener('click', () => toggleTask(task));
+      const edit = el('button', 'small ghost', '编辑');
+      edit.addEventListener('click', () => openTaskForm(task));
+      const del = el('button', 'small danger', '删除');
+      del.addEventListener('click', () => deleteTask(task));
+      actions.append(pause, edit, del);
+    }
+    const history = el('button', 'small ghost', '记录');
+    history.addEventListener('click', () => showTaskRuns(task.id));
+    actions.appendChild(history);
+    row.append(name, type, schedule, status, next, actions);
+    return row;
   }
 
   function renderTasks() {
     const body = $('tasks-body');
     clear(body);
-    for (const task of state.tasks) {
-      const row = document.createElement('tr');
-      const name = el('td');
-      const nameButton = el('button', 'name-link', task.name);
-      nameButton.type = 'button';
-      nameButton.title = '查看任务详情';
-      nameButton.addEventListener('click', () => showTaskDetail(task));
-      name.appendChild(nameButton);
-      if (task.description) {
-        name.appendChild(el('div', 'muted', task.description));
+    const sections = buildTaskSections();
+    for (const section of sections) {
+      const collapsed = state.collapsedTaskGroups.has(section.key);
+      const headerRow = document.createElement('tr');
+      headerRow.className = 'task-group-header-row';
+      headerRow.dataset.taskGroupKey = section.key;
+      const headerCell = document.createElement('td');
+      headerCell.colSpan = 6;
+      const header = el('div', 'task-group-header');
+      const toggle = el('button', 'task-group-toggle');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      toggle.title = collapsed ? '展开任务组' : '折叠任务组';
+      toggle.append(
+        el('span', 'task-group-arrow', collapsed ? '▸' : '▾'),
+        el('strong', 'task-group-name', section.name),
+      );
+      toggle.addEventListener('click', () => toggleTaskGroupCollapsed(section.key));
+      header.appendChild(toggle);
+      header.appendChild(el('span', 'badge task-group-count', `${section.tasks.length} 个任务`));
+      if (section.description) {
+        const description = el('span', 'muted task-group-description', section.description);
+        description.title = section.description;
+        header.appendChild(description);
       }
-      const group = el('td', '', taskGroupLabel(task));
-      const type = el('td', '', task.type);
-      const schedule = el('td', '', scheduleText(task.schedule));
-      const status = el('td');
-      status.appendChild(el('span', `badge ${taskState(task)}`, taskState(task)));
-      const next = el('td', '', task.enabled ? fmtDate(task.next_run_at) : '—');
-      const actions = el('td', 'right');
-      const run = el('button', 'small ghost', '运行');
-      run.addEventListener('click', () => runTask(task));
-      actions.appendChild(run);
-      if (isAdmin()) {
-        const exhaustedOnce = task.schedule && task.schedule.kind === 'once' && !task.enabled && !task.paused;
-        const pause = el('button', 'small ghost', task.paused ? '恢复' : task.enabled ? '暂停' : '启用');
-        pause.disabled = exhaustedOnce;
-        pause.title = exhaustedOnce ? '一次性任务已执行，无法再次启用' : '';
-        pause.addEventListener('click', () => toggleTask(task));
-        const edit = el('button', 'small ghost', '编辑');
-        edit.addEventListener('click', () => openTaskForm(task));
-        const del = el('button', 'small danger', '删除');
-        del.addEventListener('click', () => deleteTask(task));
-        actions.append(pause, edit, del);
+      headerCell.appendChild(header);
+      headerRow.appendChild(headerCell);
+      body.appendChild(headerRow);
+
+      if (section.tasks.length === 0) {
+        const emptyRow = document.createElement('tr');
+        emptyRow.className = 'task-group-empty-row';
+        emptyRow.dataset.taskGroupKey = section.key;
+        emptyRow.hidden = collapsed;
+        const emptyCell = el('td', 'task-group-empty',
+          section.key === 'none' ? '没有未分组任务。' : '该任务组暂无任务。');
+        emptyCell.colSpan = 6;
+        emptyRow.appendChild(emptyCell);
+        body.appendChild(emptyRow);
+        continue;
       }
-      const history = el('button', 'small ghost', '记录');
-      history.addEventListener('click', () => showTaskRuns(task.id));
-      actions.appendChild(history);
-      row.append(name, group, type, schedule, status, next, actions);
-      body.appendChild(row);
+      for (const task of section.tasks) {
+        const row = renderTaskRow(task);
+        row.hidden = collapsed;
+        body.appendChild(row);
+      }
     }
-    $('tasks-empty').hidden = state.tasks.length !== 0;
-    $('tasks-page-label').textContent = `${state.tasksPage} / ${Math.max(1, Math.ceil(state.tasksTotal / PAGE_SIZE))} 页 · 共 ${state.tasksTotal} 条`;
-    $('tasks-prev').disabled = state.tasksPage <= 1;
-    $('tasks-next').disabled = state.tasksPage * PAGE_SIZE >= state.tasksTotal;
+    $('tasks-empty').hidden = sections.length !== 0;
 
     if (state.detailTask) {
       const current = state.tasks.find((task) => task.id === state.detailTask.id);
@@ -2322,8 +2425,8 @@
     });
     $('tasks-group-filter').addEventListener('change', () => {
       state.tasksGroup = $('tasks-group-filter').value;
-      state.tasksPage = 1;
-      loadTasks(1).catch((err) => {
+      if (state.tasksGroup) state.collapsedTaskGroups.delete(state.tasksGroup);
+      loadTasks().catch((err) => {
         if (err.message !== 'unauthorized') toast(err.message, true);
       });
     });
@@ -2357,16 +2460,6 @@
     $('task-schedule-kind').addEventListener('change', syncScheduleFields);
     $('task-type').addEventListener('change', () => {
       if (!state.editingTaskId) $('task-config').value = configText($('task-type').value);
-    });
-    $('tasks-prev').addEventListener('click', () => {
-      if (state.tasksPage > 1) loadTasks(state.tasksPage - 1).catch((err) => {
-        if (err.message !== 'unauthorized') toast(err.message, true);
-      });
-    });
-    $('tasks-next').addEventListener('click', () => {
-      if (state.tasksPage * PAGE_SIZE < state.tasksTotal) loadTasks(state.tasksPage + 1).catch((err) => {
-        if (err.message !== 'unauthorized') toast(err.message, true);
-      });
     });
     $('refresh-runs-btn').addEventListener('click', () => {
       loadRuns().catch((err) => {
