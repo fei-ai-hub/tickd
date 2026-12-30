@@ -312,7 +312,7 @@ tickd 可以选择启用原生 notify-hub 告警，与现有环境变量配置�
 - 非 loopback 的 HTTP 基础地址默认拒绝，需显式设置 `TICKD_ALERT_ALLOW_INSECURE_HTTP=true`；基础地址不能包含 userinfo、查询串或 fragment。
 - 生产环境推荐把主密钥放入权限 600 的文件或 Docker Secret，并设置 `TICKD_SECRET_KEY_FILE=/run/secrets/tickd_secret_key`（与 `TICKD_SECRET_KEY` 二选一）。主密钥不要与数据库备份放在一起；丢失主密钥后无法解密已保存的发送密钥，需要重新录入。
 - tickd 向 notify-hub 发送告警时只提交 `title`、`content`、`severity` 和 `metadata`，不提交 `channels`；`run_failed` 使用 `critical`，`run_succeeded` 使用 `info`，`run_interrupted` 及其他事件使用 `warning`。目标渠道按 notify-hub 任务路由和 `min_severity` 过滤；全部渠道被跳过时 notify-hub 返回 `201` 且 `status=skipped`，tickd 将其视为已按路由策略处理成功，不会重试。
-- 渠道只读列表由 tickd 后端使用已保存并解密的发送密钥请求 notify-hub `GET /api/v1/send/channels` 获取，不把发送密钥返回浏览器；列表请求最多等待 25 秒（低于 HTTP 写超时；实际告警投递仍使用保存的超时）。返回项包含 `id`、`name`、`type` 和 `min_severity`；如果发送密钥未绑定或绑定的路由不可用/已禁用，notify-hub 返回 `403`，页面显示脱敏的路由错误码（如 `route_not_configured`）。查询失败时只读列表会清空并提示错误，不会保留过期渠道。
+- 渠道只读列表由 tickd 后端使用已保存并解密的发送密钥请求 notify-hub `GET /api/v1/send/context` 获取，不把发送密钥返回浏览器；列表请求最多等待 25 秒（低于 HTTP 写超时；实际告警投递仍使用保存的超时）。tickd 读取响应中的 `channels` 并返回 `id`、`name`、`type` 和 `min_severity`；如果发送密钥未绑定、绑定的路由不可用或已禁用，notify-hub 仍返回 `200` 且 `route_enabled=false`、`channels=[]`，tickd 按 `route_id`/`route_name` 是否为空映射为 `route_not_configured`/`route_unavailable`/`route_disabled` 并返回 `502 upstream_error`，页面显示脱敏的路由错误码。查询失败时只读列表会清空并提示错误，不会保留过期渠道。
 - 升级兼容：旧数据库 `alert_settings.notify_hub_channels` 列保留但不再读写，历史保存的渠道选择不参与投递；升级后渠道以 notify-hub 任务路由为准。
 - 告警设置 API 仅管理员可访问：`GET /api/v1/settings/alerts` 读取设置，`PUT /api/v1/settings/alerts` 保存设置（字段仅 `enabled`/`url`/`timeout_seconds`/`send_key`，不再接受 `channels`），`GET /api/v1/settings/alerts/notify-hub/channels` 使用已保存的 notify-hub 地址和发送密钥只读拉取当前路由可用渠道（未保存配置返回 400，上游失败返回 502 `upstream_error`）；运维角色和未认证请求会被拒绝。
 

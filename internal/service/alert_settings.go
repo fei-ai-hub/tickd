@@ -45,9 +45,9 @@ type UpstreamError struct {
 
 func (e *UpstreamError) Error() string { return e.Message }
 
-// ListNotifyHubChannels loads the channels available to the stored notify-hub
-// send key without exposing the key or changing stored settings. Channels and
-// minimum severities are determined by the task route bound to the key.
+// ListNotifyHubChannels loads the enabled channels in the task route bound to
+// the stored notify-hub send key using the send-key context endpoint, without
+// exposing the key or changing stored settings.
 func (s *Service) ListNotifyHubChannels(ctx context.Context) ([]alert.NotifyHubChannel, error) {
 	settings, err := s.store.GetAlertSettings(ctx)
 	if err != nil {

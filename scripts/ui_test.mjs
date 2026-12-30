@@ -44,11 +44,14 @@ const mockNotifyHubRequests = [];
 let mockNotifyHubFail = false;
 const mockNotifyHub = createServer((req, res) => {
   mockNotifyHubRequests.push({ method: req.method, url: req.url, key: req.headers['x-api-key'] });
-  if (!mockNotifyHubFail && req.method === 'GET' && req.url === '/api/v1/send/channels' &&
+  if (!mockNotifyHubFail && req.method === 'GET' && req.url === '/api/v1/send/context' &&
       req.headers['x-api-key'] === 'nh_send_ui_test_secret') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
-      items: [
+      route_id: 'route-ui-main',
+      route_name: 'UI alerts',
+      route_enabled: true,
+      channels: [
         { id: 'ch-ui-mail', name: 'ops-mail', type: 'email', min_severity: 'warning' },
         { id: 'ch-ui-webhook', name: 'ops-webhook', type: 'webhook', min_severity: 'info' },
       ],
@@ -268,8 +271,8 @@ try {
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0,
     'alert settings must not be written to browser storage');
   assert.ok(mockNotifyHubRequests.some((req) =>
-    req.method === 'GET' && req.url === '/api/v1/send/channels' && req.key === 'nh_send_ui_test_secret'),
-    'backend must request notify-hub route channels with the stored send key');
+    req.method === 'GET' && req.url === '/api/v1/send/context' && req.key === 'nh_send_ui_test_secret'),
+    'backend must request notify-hub send context with the stored send key');
 
   // A failed channel reload clears the read-only list and shows a sanitized error.
   mockNotifyHubFail = true;

@@ -679,7 +679,7 @@ Web UI 位于 `/ui/`，访问 `/` 会重定向到 `/ui/`。静态资源由同一
 - GET 响应额外包含 `updated_at`；未配置发送密钥时 `send_key` 为空字符串。
 - PUT 中 `send_key` 省略、为空或 `***` 保留已有密钥；提供非空且不是 `***` 的值表示替换。请求体不接受 `channels` 字段（返回 `400 invalid_request`）。
 - `enabled=true` 时 `url` 和发送密钥必填；`timeout_seconds` 范围 5~300，省略或 0 默认 25。
-- 渠道查询响应：`{"items":[{"id":"...","name":"...","type":"...","min_severity":"warning"}]}`。未保存地址或发送密钥返回 `400 invalid_request`；上游失败返回 `502 upstream_error`，消息仅包含脱敏分类/状态码或路由错误码（`route_not_configured`、`route_unavailable`、`route_disabled`），不包含发送密钥、地址或响应体。
+- 渠道查询响应：`{"items":[{"id":"...","name":"...","type":"...","min_severity":"warning"}]}`。tickd 后端使用已保存发送密钥请求 notify-hub `GET /api/v1/send/context` 并读取 `channels`；`route_enabled=false` 按 `route_id`/`route_name` 是否为空映射为 `route_not_configured`/`route_unavailable`/`route_disabled`，接口返回 `502 upstream_error` 且不返回过期渠道。未保存地址或发送密钥返回 `400 invalid_request`；上游失败返回 `502 upstream_error`，消息仅包含脱敏分类/状态码或白名单路由错误码（`route_not_configured`、`route_unavailable`、`route_disabled`），不包含发送密钥、地址或响应体。
 
 ## 失败任务池接口
 

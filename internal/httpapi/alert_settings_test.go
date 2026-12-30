@@ -382,11 +382,11 @@ func TestAlertSettingsListNotifyHubChannels(t *testing.T) {
 
 	const sendKey = "nh_send_http_channels_secret"
 	notifyHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/send/channels" || r.Header.Get("X-API-Key") != sendKey {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/send/context" || r.Header.Get("X-API-Key") != sendKey {
 			t.Errorf("unexpected notify-hub request method=%s path=%s key=%q", r.Method, r.URL.Path, r.Header.Get("X-API-Key"))
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[{"id":"ch-1","name":"ops-mail","type":"email","min_severity":"warning"},{"id":"ch-2","name":"ops-webhook","type":"webhook","min_severity":"info"}]}`))
+		_, _ = w.Write([]byte(`{"route_id":"route-1","route_name":"production","route_enabled":true,"channels":[{"id":"ch-1","name":"ops-mail","type":"email","min_severity":"warning"},{"id":"ch-2","name":"ops-webhook","type":"webhook","min_severity":"info"}]}`))
 	}))
 	defer notifyHub.Close()
 	ctx := context.Background()
@@ -449,5 +449,39 @@ func TestAlertSettingsListNotifyHubChannelsUpstreamFailure(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), sendKey) {
 		t.Fatalf("upstream failure leaked send key: %s", rec.Body.String())
+	}
+}
+
+func TestAlertSettingsListNotifyHubChannelsDisabledRoute(t *testing.T) {
+	router, svc := newTestRouter(t)
+	notifyHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/send/context" {
+			t.Errorf("unexpected notify-hub request method=%s path=%s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"route_id":"route-1","route_name":"production","route_enabled":false,"channels":[]}`))
+	}))
+	defer notifyHub.Close()
+	const sendKey = "nh_send_http_disabled_route_secret"
+	if _, err := svc.SaveAlertSettings(context.Background(), service.SaveAlertSettingsInput{
+		NotifyHubEnabled:        false,
+		NotifyHubURL:            notifyHub.URL,
+		NotifyHubTimeoutSeconds: 25,
+		NotifyHubSendKey:        sendKey,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := doJSON(t, router, http.MethodGet, "/api/v1/settings/alerts/notify-hub/channels", testAdminKey, nil)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("disabled route status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	errResp := decodeErrorResponseBody(t, rec.Body.Bytes())
+	if errResp.Error.Code != "upstream_error" || !strings.Contains(errResp.Error.Message, "route_disabled") {
+		t.Fatalf("disabled route error = %+v", errResp.Error)
+	}
+	for _, leaked := range []string{sendKey, notifyHub.URL, "production"} {
+		if strings.Contains(rec.Body.String(), leaked) {
+			t.Fatalf("disabled route response leaked %q: %s", leaked, rec.Body.String())
+		}
 	}
 }
