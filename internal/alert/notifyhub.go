@@ -21,7 +21,7 @@ const (
 	notifyHubTitleMaxRunes       = 200
 	notifyHubContentMaxRunes     = 100000
 	notifyHubResponseMaxBytes    = 64 << 10
-	notifyHubChannelsMaxBytes    = 1 << 20
+	notifyHubContextMaxBytes     = 1 << 20
 	notifyHubRetryAfterMax       = 30 * time.Second
 	notifyHubIdempotencyKeyLimit = 200
 )
@@ -163,18 +163,19 @@ func truncateRunes(s string, max int) string {
 	return string([]rune(s)[:max])
 }
 
-// ListNotifyHubChannels fetches the enabled channels the given send key may
-// target from notify-hub without following redirects or leaking credentials.
+// ListNotifyHubChannels fetches the send-key context from notify-hub and
+// returns the enabled channels in the bound task route. Inactive routes are
+// mapped to the same sanitized route error codes used by send authorization.
 func ListNotifyHubChannels(ctx context.Context, baseURL, sendKey string, timeout time.Duration) ([]NotifyHubChannel, error) {
 	if timeout <= 0 {
 		timeout = defaultNotifyHubTimeout
 	}
-	endpoint := strings.TrimRight(baseURL, "/") + "/api/v1/send/channels"
+	endpoint := strings.TrimRight(baseURL, "/") + "/api/v1/send/context"
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, errors.New("build notify-hub channels request failed")
+		return nil, errors.New("build notify-hub context request failed")
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "tickd/0.1")
@@ -190,30 +191,43 @@ func ListNotifyHubChannels(ctx context.Context, baseURL, sendKey string, timeout
 	if err != nil {
 		var netErr net.Error
 		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
-			return nil, errors.New("notify-hub channels request timed out")
+			return nil, errors.New("notify-hub context request timed out")
 		}
-		return nil, errors.New("notify-hub channels request failed")
+		return nil, errors.New("notify-hub context request failed")
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, notifyHubChannelsMaxBytes+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, notifyHubContextMaxBytes+1))
 	if err != nil {
-		return nil, errors.New("read notify-hub channels response failed")
+		return nil, errors.New("read notify-hub context response failed")
 	}
-	if len(body) > notifyHubChannelsMaxBytes {
-		return nil, errors.New("notify-hub channels response too large")
+	if len(body) > notifyHubContextMaxBytes {
+		return nil, errors.New("notify-hub context response too large")
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, notifyHubHTTPError(resp.StatusCode, body)
 	}
 	var payload struct {
-		Items *[]NotifyHubChannel `json:"items"`
+		RouteID      string              `json:"route_id"`
+		RouteName    string              `json:"route_name"`
+		RouteEnabled *bool               `json:"route_enabled"`
+		Channels     *[]NotifyHubChannel `json:"channels"`
 	}
-	if err := json.Unmarshal(body, &payload); err != nil || payload.Items == nil {
+	if err := json.Unmarshal(body, &payload); err != nil || payload.RouteEnabled == nil || payload.Channels == nil {
 		return nil, errors.New("notify-hub returned invalid response body")
 	}
-	channels := make([]NotifyHubChannel, 0, len(*payload.Items))
-	for _, channel := range *payload.Items {
+	if !*payload.RouteEnabled {
+		code := "route_disabled"
+		switch {
+		case strings.TrimSpace(payload.RouteID) == "":
+			code = "route_not_configured"
+		case strings.TrimSpace(payload.RouteName) == "":
+			code = "route_unavailable"
+		}
+		return nil, fmt.Errorf("notify-hub returned %s (route_enabled=false)", code)
+	}
+	channels := make([]NotifyHubChannel, 0, len(*payload.Channels))
+	for _, channel := range *payload.Channels {
 		channel.ID = strings.TrimSpace(channel.ID)
 		channel.Name = strings.TrimSpace(channel.Name)
 		channel.Type = strings.TrimSpace(channel.Type)

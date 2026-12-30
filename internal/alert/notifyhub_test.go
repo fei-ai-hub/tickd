@@ -640,7 +640,7 @@ func TestListNotifyHubChannels(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests <- captured{method: r.Method, path: r.URL.Path, key: r.Header.Get("X-API-Key"), accept: r.Header.Get("Accept")}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[{"id":"ch-1","name":"ops-mail","type":"email","min_severity":"warning"},{"id":"ch-2","name":"ops-webhook","type":"webhook","min_severity":"info"}]}`))
+		_, _ = w.Write([]byte(`{"route_id":"route-1","route_name":"production","route_enabled":true,"channels":[{"id":"ch-1","name":"ops-mail","type":"email","min_severity":"warning"},{"id":"ch-2","name":"ops-webhook","type":"webhook","min_severity":"info"}]}`))
 	}))
 	defer server.Close()
 
@@ -656,7 +656,7 @@ func TestListNotifyHubChannels(t *testing.T) {
 		t.Fatalf("channels = %+v, want %+v", channels, want)
 	}
 	req := <-requests
-	if req.method != http.MethodGet || req.path != "/api/v1/send/channels" ||
+	if req.method != http.MethodGet || req.path != "/api/v1/send/context" ||
 		req.key != "nh_send_channels_secret" || req.accept != "application/json" {
 		t.Fatalf("request = %+v", req)
 	}
@@ -667,11 +667,11 @@ func TestListNotifyHubChannelsDoesNotFollowRedirect(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		targetHits.Add(1)
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"items":[]}`))
+		_, _ = w.Write([]byte(`{"route_enabled":true,"channels":[]}`))
 	}))
 	defer target.Close()
 	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, target.URL+"/api/v1/send/channels", http.StatusFound)
+		http.Redirect(w, r, target.URL+"/api/v1/send/context", http.StatusFound)
 	}))
 	defer redirect.Close()
 
@@ -699,9 +699,13 @@ func TestListNotifyHubChannelsErrorsAreSanitized(t *testing.T) {
 		{name: "http 403 route code", status: http.StatusForbidden, body: `{"error":{"code":"route_not_configured","message":"` + secret + `"}}`, wantErrSub: "route_not_configured (HTTP 403)"},
 		{name: "http 403 unknown code", status: http.StatusForbidden, body: `{"error":{"code":"secret_` + secret + `"}}`, wantErrSub: "HTTP 403"},
 		{name: "invalid json", status: http.StatusOK, body: `not-json`, wantErrSub: "invalid response body"},
-		{name: "missing items", status: http.StatusOK, body: `{}`, wantErrSub: "invalid response body"},
+		{name: "empty object", status: http.StatusOK, body: `{}`, wantErrSub: "invalid response body"},
 		{name: "null body", status: http.StatusOK, body: `null`, wantErrSub: "invalid response body"},
-		{name: "null items", status: http.StatusOK, body: `{"items":null}`, wantErrSub: "invalid response body"},
+		{name: "missing route_enabled", status: http.StatusOK, body: `{"channels":[]}`, wantErrSub: "invalid response body"},
+		{name: "missing channels", status: http.StatusOK, body: `{"route_enabled":true}`, wantErrSub: "invalid response body"},
+		{name: "null route_enabled", status: http.StatusOK, body: `{"route_enabled":null,"channels":[]}`, wantErrSub: "invalid response body"},
+		{name: "null channels", status: http.StatusOK, body: `{"route_enabled":true,"channels":null}`, wantErrSub: "invalid response body"},
+		{name: "non-bool route_enabled", status: http.StatusOK, body: `{"route_enabled":"yes","channels":[]}`, wantErrSub: "invalid response body"},
 		{name: "too large", status: http.StatusOK, body: strings.Repeat("x", (1<<20)+1), wantErrSub: "too large"},
 	}
 	for _, tc := range cases {
@@ -722,10 +726,10 @@ func TestListNotifyHubChannelsErrorsAreSanitized(t *testing.T) {
 	}
 }
 
-func TestListNotifyHubChannelsAcceptsEmptyItems(t *testing.T) {
+func TestListNotifyHubChannelsAcceptsEmptyChannels(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[]}`))
+		_, _ = w.Write([]byte(`{"route_enabled":true,"route_id":"route-1","route_name":"production","channels":[]}`))
 	}))
 	defer server.Close()
 	channels, err := ListNotifyHubChannels(context.Background(), server.URL, "nh_send_empty_secret", 2*time.Second)
@@ -734,6 +738,57 @@ func TestListNotifyHubChannelsAcceptsEmptyItems(t *testing.T) {
 	}
 	if channels == nil || len(channels) != 0 {
 		t.Fatalf("channels = %#v, want non-nil empty slice", channels)
+	}
+}
+
+func TestListNotifyHubChannelsInactiveRouteCodes(t *testing.T) {
+	const secret = "nh_send_inactive_route_secret"
+	cases := []struct {
+		name     string
+		body     string
+		wantCode string
+	}{
+		{
+			name:     "unbound legacy key",
+			body:     `{"route_id":"","route_name":"","route_enabled":false,"channels":[]}`,
+			wantCode: "route_not_configured",
+		},
+		{
+			name:     "missing or foreign route",
+			body:     `{"route_id":"route-1","route_name":"","route_enabled":false,"channels":[]}`,
+			wantCode: "route_unavailable",
+		},
+		{
+			name:     "disabled route",
+			body:     `{"route_id":"route-1","route_name":"production","route_enabled":false,"channels":[]}`,
+			wantCode: "route_disabled",
+		},
+		{
+			name:     "disabled route ignores stale channels",
+			body:     `{"route_id":"route-1","route_name":"production","route_enabled":false,"channels":[{"id":"ch-1","name":"ops-mail","type":"email","min_severity":"warning"}]}`,
+			wantCode: "route_disabled",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			channels, err := ListNotifyHubChannels(context.Background(), server.URL, secret, 2*time.Second)
+			if err == nil || !strings.Contains(err.Error(), tc.wantCode) ||
+				!strings.Contains(err.Error(), "route_enabled=false") {
+				t.Fatalf("error = %v, want code %q and route_enabled=false", err, tc.wantCode)
+			}
+			if channels != nil {
+				t.Fatalf("channels = %#v, want nil for inactive route", channels)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("error leaked secret: %v", err)
+			}
+		})
 	}
 }
 

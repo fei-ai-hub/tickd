@@ -735,7 +735,7 @@ func TestListNotifyHubChannelsUsesStoredSettings(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests <- captured{method: r.Method, path: r.URL.Path, key: r.Header.Get("X-API-Key")}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[{"id":"ch-1","name":" ops-mail ","type":"email","min_severity":"warning"},{"id":"ch-2","name":"ops-webhook","type":"webhook","min_severity":"info"}]}`))
+		_, _ = w.Write([]byte(`{"route_id":"route-1","route_name":"production","route_enabled":true,"channels":[{"id":"ch-1","name":" ops-mail ","type":"email","min_severity":"warning"},{"id":"ch-2","name":"ops-webhook","type":"webhook","min_severity":"info"}]}`))
 	}))
 	defer server.Close()
 
@@ -759,7 +759,7 @@ func TestListNotifyHubChannelsUsesStoredSettings(t *testing.T) {
 		t.Fatalf("channels = %+v, want %+v", channels, want)
 	}
 	req := <-requests
-	if req.method != http.MethodGet || req.path != "/api/v1/send/channels" || req.key != "nh_send_stored_list_secret" {
+	if req.method != http.MethodGet || req.path != "/api/v1/send/context" || req.key != "nh_send_stored_list_secret" {
 		t.Fatalf("request = %+v", req)
 	}
 }
@@ -801,8 +801,8 @@ func TestListNotifyHubChannelsErrors(t *testing.T) {
 	})
 	t.Run("route binding error code preserved", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"error":{"code":"route_not_configured","message":"no route"}}`))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"route_id":"","route_name":"","route_enabled":false,"channels":[]}`))
 		}))
 		defer server.Close()
 		svc, _ := newTestService(t)
@@ -815,9 +815,12 @@ func TestListNotifyHubChannelsErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err := svc.ListNotifyHubChannels(ctx)
-		if err == nil || !strings.Contains(err.Error(), "route_not_configured") ||
-			!strings.Contains(err.Error(), "HTTP 403") {
-			t.Fatalf("err = %v, want route_not_configured HTTP 403", err)
+		var upstream *UpstreamError
+		if !errors.As(err, &upstream) {
+			t.Fatalf("err = %v (%T), want *UpstreamError", err, err)
+		}
+		if !strings.Contains(err.Error(), "route_not_configured") {
+			t.Fatalf("err = %v, want route_not_configured", err)
 		}
 	})
 }
